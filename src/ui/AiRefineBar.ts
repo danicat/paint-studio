@@ -32,34 +32,21 @@ export interface AiRefineController {
 export function mountAiRefineBar(
   bar: HTMLElement,
   engine: CanvasEngine,
-  options: { onVisibilityChange?: (open: boolean) => void } = {}
+  options: {
+    onVisibilityChange?: (open: boolean) => void;
+  } = {}
 ): AiRefineController {
   bar.innerHTML = `
     <div class="ai-refine-row">
       <div class="ai-preset-group" role="group" aria-label="Local Gemini style presets">
-        <button type="button" class="ai-preset-btn" data-ai-preset="beautify" title="Beautify sketch" aria-label="Beautify sketch" data-tip="Beautify" data-axis="block-end">
-          ${ICONS.aiWand}<span>Beautify</span>
-        </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="apply-notes" title="Apply redlines and notes" aria-label="Apply notes" data-tip="Apply Notes" data-axis="block-end">
-          ${ICONS.presetNotes}<span>Notes</span>
+        <button type="button" class="ai-preset-btn" data-ai-preset="polish" title="Polish image without adding external elements" aria-label="Polish Image" data-tip="Polish Image" data-axis="block-end">
+          ${ICONS.aiWand}<span>Polish Image</span>
         </button>
         <button type="button" class="ai-preset-btn" data-ai-preset="watercolor" title="Watercolor style" aria-label="Watercolor" data-tip="Watercolor" data-axis="block-end">
           ${ICONS.presetWater}<span>Watercolor</span>
         </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="concept-art" title="Concept Art style" aria-label="Concept Art" data-tip="Concept Art" data-axis="block-end">
-          ${ICONS.presetConcept}<span>Concept</span>
-        </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="vector" title="Flat Vector style" aria-label="Vector" data-tip="Vector" data-axis="block-end">
-          ${ICONS.presetVector}<span>Vector</span>
-        </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="pixel-art" title="16-bit Pixel Art" aria-label="Pixel Art" data-tip="Pixel Art" data-axis="block-end">
-          ${ICONS.presetPixel}<span>Pixel</span>
-        </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="3d-clay" title="3D Clay miniature" aria-label="3D Clay" data-tip="3D Clay" data-axis="block-end">
-          ${ICONS.presetClay}<span>3D Clay</span>
-        </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="anime" title="Anime illustration" aria-label="Anime" data-tip="Anime" data-axis="block-end">
-          ${ICONS.presetAnime}<span>Anime</span>
+        <button type="button" class="ai-preset-btn" data-ai-preset="2d-anime" title="2D Anime illustration" aria-label="2D Anime" data-tip="2D Anime" data-axis="block-end">
+          ${ICONS.presetAnime}<span>2D Anime</span>
         </button>
       </div>
       <button type="button" id="btn-ai-refine-close" class="icon-btn" title="Close Local Gemini Refine (Esc)" aria-label="Close Local Gemini Refine" data-tip="Close" data-kbd="Esc" data-axis="block-end">
@@ -71,7 +58,7 @@ export function mountAiRefineBar(
         type="text"
         id="ai-refine-prompt"
         class="ai-prompt-input"
-        placeholder="Local Gemini image edit or click a style preset..."
+        placeholder="Describe an edit, then press Enter..."
         aria-label="Local Gemini refinement prompt"
       />
       <button type="button" id="btn-ai-refine-generate" class="btn-ai-refine-submit" title="Refine canvas as new layer (Enter)">
@@ -100,9 +87,9 @@ export function mountAiRefineBar(
   const triggerAiRefine = async (presetOverride?: string) => {
     if (!promptInput || !generateBtn) return;
     const prompt = promptInput.value.trim();
-    const stylePreset = presetOverride || 'beautify';
+    const preset = presetOverride || 'polish';
     if (!presetOverride && !prompt) {
-      NotificationManager.info('Type a refinement prompt or click a style preset.');
+      NotificationManager.info('Describe an edit in the prompt box, then press Enter.');
       promptInput.focus();
       return;
     }
@@ -122,7 +109,7 @@ export function mountAiRefineBar(
       const staged = await stageBinary(pngBlob, 'ai-input.png', 'image/png');
       const resultBlob = await refineStagedImage(
         staged.stagedId,
-        stylePreset,
+        preset,
         prompt || undefined,
         {
           onprogress: ({ progress, total }) => {

@@ -333,6 +333,31 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     );
     assertPlainTextEnvelope(selectionMsg);
 
+    // Linked worktree includes Worktree: <branch> (linked); primary omits it
+    const linkedWorktreeMsg = formatAgentArtworkMessage({
+      filePath: '/data/staged/art.png',
+      resourceUri: 'paint-studio://staged/art.png',
+      comment: 'Review branch sketch',
+      width: 800,
+      height: 600,
+      worktree: { kind: 'linked', repo: 'paint-studio', branch: 'feat/v023' },
+    });
+    assert.equal(
+      linkedWorktreeMsg,
+      '[Paint Studio · Canvas PNG]\nReview branch sketch\n\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: 800x600 PNG (flattened visible layers)\nWorktree: feat/v023 (linked)'
+    );
+    assertPlainTextEnvelope(linkedWorktreeMsg);
+
+    const primaryWorktreeMsg = formatAgentArtworkMessage({
+      filePath: '/data/staged/art.png',
+      resourceUri: 'paint-studio://staged/art.png',
+      width: 800,
+      height: 600,
+      worktree: { kind: 'primary', repo: 'paint-studio', branch: 'main' },
+    });
+    assert.equal(primaryWorktreeMsg.includes('Worktree:'), false);
+    assertPlainTextEnvelope(primaryWorktreeMsg);
+
     // Reject markdown formatting tokens explicitly
     for (const bad of ['### Heading\nBody', '**bold** text', '```png\ncode\n```', 'inline `code`']) {
       assert.equal(PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE.test(bad), true);
@@ -370,10 +395,12 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
 
     const calls = { send: [], attach: [], clear: 0 };
     let currentCaps = { message: { text: {} }, updateModelContext: { text: {}, resourceLink: {} } };
+    let currentWorktree = { kind: 'linked', repo: 'paint-studio', branch: 'feat/v023' };
 
     const dock = new AgentDock(fakeEngine, dockEls.container, {
       getCapabilities: () => currentCaps,
       getDocumentName: () => 'hero-wireframe.psd',
+      getWorktree: () => currentWorktree,
       stagePng: async (_blob, filename) => ({
         stagedId: 's1',
         resourceUri: `paint-studio://staged/${filename}`,
@@ -408,9 +435,13 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     assert.match(calls.send[0].text, /^\[Paint Studio · Canvas PNG\]/);
     assert.match(calls.send[0].text, /Adjust sidebar padding/);
     assert.match(calls.send[0].text, /Target: 800x600 PNG \(flattened visible layers\)/);
+    assert.match(calls.send[0].text, /Worktree: feat\/v023 \(linked\)/);
     assertPlainTextEnvelope(calls.send[0].text);
     assert.equal(dockEls.input.value, '');
     assert.equal(dockEls.banner.hidden, true);
+
+    // Primary worktree omits Worktree line
+    currentWorktree = { kind: 'primary', repo: 'paint-studio', branch: 'main' };
 
     // 2. Attach MUST call attachContext, show Attached Banner, and NOT call sendMessage
     dockEls.input.value = 'Keep this for my next prompt';
@@ -420,6 +451,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     assert.equal(calls.attach.length, 1);
     assert.equal(calls.send.length, 1, 'Attach must NOT fire sendMessage');
     assert.match(calls.attach[0].text, /^\[Paint Studio · Canvas PNG\]/);
+    assert.equal(calls.attach[0].text.includes('Worktree:'), false);
     assertPlainTextEnvelope(calls.attach[0].text);
     assert.equal(dockEls.banner.hidden, false, 'Attached Banner must appear after Attach');
     assert.match(dockEls.bannerLabel.textContent, /Canvas 800×600 PNG/);

@@ -18,6 +18,8 @@ import './style.css';
 import { CanvasEngine } from './engine/CanvasEngine.ts';
 import { AgentDock } from './ui/AgentDock.ts';
 import { mountAiRefineBar } from './ui/AiRefineBar.ts';
+import { createAuthSetupScreen } from './ui/AuthSetupScreen.ts';
+import { createConnectWorkspaceView } from './ui/ConnectWorkspaceView.ts';
 import { Header } from './ui/Header.ts';
 import { LayerPanel } from './ui/LayerPanel.ts';
 import { NotificationManager } from './ui/Notification.ts';
@@ -26,35 +28,48 @@ import { SettingsDialog } from './ui/SettingsDialog.ts';
 import { Toolbar } from './ui/Toolbar.ts';
 import { installClipboardAndDropHandlers } from './utils/clipboard.ts';
 import { loadBlobOrFileIntoEngine } from './utils/imageIO.ts';
-import { parsePsd, serializePsd } from './utils/psd.ts';
+import { parsePsd } from './utils/psd.ts';
 import {
   FileOpenError,
+  callAppGetSettings,
+  callConfigureEnterpriseAuth,
+  callGetState,
+  callRefreshAuth,
   callSavePreferences,
-  clearDraftBinary,
-  ensureAppState,
+  callWaitWorkspaceBind,
+  extractWorkspaceFromPayload,
+  formatErrorMessage,
+  generateBindToken,
+  getActiveWorkspace,
+  getActiveWorktree,
+  getAppState,
+  getAuthSettings,
+  getHostCapabilities,
   getHostContext,
-  getStudioMode,
   initMcpApp,
-  loadDraftBinary,
   openFileBinary,
-  saveDraftBinary,
+  sendChatMessage,
+  setActiveWorkspaceState,
+  setAuthSettings,
   setUserThemePreference,
+  type CanvasPreset,
   type InitialFileSpec,
   type PaintStudioOpenPayload,
-  type StudioMode,
+  type PaintStudioPreferences,
 } from './utils/api.ts';
 
-function applyStudioModeClasses(mode: StudioMode): void {
-  const modeClass = mode === 'preview' ? 'studio-mode-preview' : 'studio-mode-full';
-  for (const el of [
-    document.body,
-    document.getElementById('app'),
-    document.getElementById('app-root'),
-  ]) {
-    if (!el) continue;
-    el.classList.remove('studio-mode-preview', 'studio-mode-full');
-    el.classList.add('studio-container', modeClass);
+function parseCanvasPreset(
+  preset?: CanvasPreset | null
+): { width: number; height: number } | null {
+  if (!preset) return null;
+  const match = /^(\d+)x(\d+)$/.exec(preset);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
+    return null;
   }
+  return { width, height };
 }
 
 async function loadInitialFile(engine: CanvasEngine, fileSpec: InitialFileSpec): Promise<void> {
@@ -82,33 +97,37 @@ async function loadInitialFile(engine: CanvasEngine, fileSpec: InitialFileSpec):
 
 async function initStudio(): Promise<void> {
   try {
-    const mode = getStudioMode();
-    applyStudioModeClasses(mode);
-
     const viewportContainer = document.getElementById('canvas-viewport-container');
     const workspaceBody = document.getElementById('workspace-body');
     const headerBar = document.getElementById('header-bar');
+    const zoneStrip = document.getElementById('zone-strip');
     const propertyBarContainer = document.getElementById('property-bar');
     const aiRefineBarContainer = document.getElementById('ai-refine-bar');
     const toolbarContainer = document.getElementById('toolbar-container');
     const layersContainer = document.getElementById('layers-container');
     const agentDockContainer = document.getElementById('agent-dock');
+    const authSetupRoot = document.getElementById('auth-setup-root');
+    const connectWorkspaceRoot = document.getElementById('connect-workspace-view');
 
     if (
       !viewportContainer ||
       !headerBar ||
       !toolbarContainer ||
       !layersContainer ||
-      !agentDockContainer
+      !agentDockContainer ||
+      !authSetupRoot ||
+      !connectWorkspaceRoot
     ) {
       throw new Error(
-        'Required DOM containers not found for Paint Studio. Missing elements: ' +
+        'Required containers not found for Paint Studio. Missing elements: ' +
           [
             !viewportContainer && '#canvas-viewport-container',
             !headerBar && '#header-bar',
             !toolbarContainer && '#toolbar-container',
             !layersContainer && '#layers-container',
             !agentDockContainer && '#agent-dock',
+            !authSetupRoot && '#auth-setup-root',
+            !connectWorkspaceRoot && '#connect-workspace-view',
           ]
             .filter(Boolean)
             .join(', ')
@@ -117,26 +136,34 @@ async function initStudio(): Promise<void> {
 
     let userHasEdited = false;
     let applyingInitialPrefs = false;
-    let suppressDraftAutosave = false;
-    let autosaveEnabled = true;
-    let draftRestored = false;
-    let receivedToolResult = false;
     let connected = false;
+    let startupReady = false;
+
+    let currentFilePath: string | null = null;
+    let currentFileMtimeMs: number | null = null;
+    let pendingToolResultPayload: PaintStudioOpenPayload | null = null;
+    let bindWaitSessionId = 0;
+    let activeBindAbortController: AbortController | null = null;
 
     let prefTimer: ReturnType<typeof setTimeout> | null = null;
-    let draftTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingDraftSave: Promise<unknown> | null = null;
 
-    const clearPendingDraft = () => {
-      if (draftTimer) {
-        clearTimeout(draftTimer);
-        draftTimer = null;
-      }
+    const setTrackedFile = (
+      path: string | null,
+      mtimeMs: number | null = null
+    ) => {
+      currentFilePath = path;
+      currentFileMtimeMs = mtimeMs;
+    };
+
+    const resetDocumentEditState = () => {
       userHasEdited = false;
-      if (connected) {
-        void clearDraftBinary().catch((err) => {
-          console.warn('[Paint Studio] Failed to clear saved draft:', err);
-        });
+    };
+
+    const cancelActiveBindWait = () => {
+      bindWaitSessionId++;
+      if (activeBindAbortController) {
+        activeBindAbortController.abort();
+        activeBindAbortController = null;
       }
     };
 
@@ -144,21 +171,25 @@ async function initStudio(): Promise<void> {
 
     let settingsDialog: SettingsDialog | null = null;
     let agentDock: AgentDock | null = null;
+    let propertyBar: PropertyBar | null = null;
+
+    const resetBlankCanvas = (width: number, height: number) => {
+      engine.resizeDocument(width, height);
+      engine.initDefaultDocument();
+      engine.fitToViewport();
+      userHasEdited = false;
+    };
 
     const header = new Header(engine, headerBar, {
-      onDocumentReset: clearPendingDraft,
+      onDocumentReset: resetDocumentEditState,
       onOpenSettings: () => settingsDialog?.open(),
+      onFileTracked: ({ path, mtimeMs }) => {
+        setTrackedFile(path, mtimeMs ?? null);
+      },
       onNewCanvas: (w, h) => {
-        suppressDraftAutosave = true;
-        try {
-          engine.resizeDocument(w, h);
-          engine.initDefaultDocument();
-          engine.fitToViewport();
-        } finally {
-          suppressDraftAutosave = false;
-        }
+        resetBlankCanvas(w, h);
+        setTrackedFile(null, null);
         header.setCurrentDocumentName(null);
-        clearPendingDraft();
         agentDock?.refreshChips();
         NotificationManager.success(`Created new canvas (${w}×${h})`);
       },
@@ -170,7 +201,6 @@ async function initStudio(): Promise<void> {
       },
     });
 
-    let propertyBar: PropertyBar | null = null;
     const aiRefine = aiRefineBarContainer
       ? mountAiRefineBar(aiRefineBarContainer, engine, {
           onVisibilityChange: (open) => {
@@ -184,7 +214,10 @@ async function initStudio(): Promise<void> {
       dropTarget: workspaceBody ?? viewportContainer,
       getDocumentName: () => header.getCurrentDocumentName(),
       setDocumentName: (name) => header.setCurrentDocumentName(name),
-      onDocumentReplaced: clearPendingDraft,
+      onDocumentReplaced: () => {
+        setTrackedFile(null, null);
+        resetDocumentEditState();
+      },
       onCanvasChanged: () => agentDock?.refreshChips(),
     });
 
@@ -229,21 +262,166 @@ async function initStudio(): Promise<void> {
 
     agentDock = new AgentDock(engine, agentDockContainer, {
       getDocumentName: () => header.getCurrentDocumentName(),
+      getWorktree: () => getActiveWorktree(),
+    });
+
+    const setStageInteractive = (enabled: boolean) => {
+      const inertTargets = [
+        toolbarContainer,
+        viewportContainer,
+        zoneStrip,
+        agentDockContainer,
+      ];
+      for (const el of inertTargets) {
+        if (!el) continue;
+        if (enabled) {
+          el.removeAttribute('inert');
+        } else {
+          el.setAttribute('inert', '');
+        }
+      }
+    };
+
+    const syncWorkspaceGate = () => {
+      const bound = Boolean(getActiveWorkspace());
+      header.refreshWorkspaceHeader();
+
+      if (bound) {
+        connectWorkspaceView.hide();
+        setStageInteractive(true);
+      } else {
+        header.closeAllDrawers();
+        aiRefine?.close();
+        setStageInteractive(false);
+        if (!authSetupScreen.isOpen()) {
+          const canSendMessage = Boolean(getHostCapabilities()?.message);
+          connectWorkspaceView.show({ canSendMessage });
+        } else {
+          connectWorkspaceView.hide();
+        }
+      }
+    };
+
+    const drainPendingToolResult = async (): Promise<void> => {
+      if (pendingToolResultPayload) {
+        const queued = pendingToolResultPayload;
+        pendingToolResultPayload = null;
+        await applyPayload(queued);
+      }
+    };
+
+    const authSetupScreen = createAuthSetupScreen(authSetupRoot, {
+      onConfigureEnterprise: (input) => callConfigureEnterpriseAuth(input),
+      onRefreshAuth: (expectedBackend) => callRefreshAuth(expectedBackend),
+      onContinue: (settings) => {
+        setAuthSettings(settings);
+        void drainPendingToolResult().finally(() => {
+          syncWorkspaceGate();
+        });
+      },
+      onClose: () => {
+        void drainPendingToolResult().finally(() => {
+          syncWorkspaceGate();
+        });
+      },
+    });
+
+    const handleConnectWorkspace = async (): Promise<void> => {
+      cancelActiveBindWait();
+      const sessionId = bindWaitSessionId;
+      const abortController = new AbortController();
+      activeBindAbortController = abortController;
+      const bindToken = generateBindToken();
+      connectWorkspaceView.setConnecting(true);
+
+      try {
+        const envelope = [
+          '[Paint Studio · Connect Workspace]',
+          `Open this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${bindToken}".`,
+        ].join('\n');
+
+        await sendChatMessage(envelope);
+
+        const MAX_BURSTS = 5;
+        const BURST_TIMEOUT_MS = 12_000;
+
+        for (let burst = 0; burst < MAX_BURSTS; burst++) {
+          if (
+            sessionId !== bindWaitSessionId ||
+            abortController.signal.aborted ||
+            getActiveWorkspace()
+          ) {
+            return;
+          }
+          let res: { bound: boolean; payload: PaintStudioOpenPayload | null };
+          try {
+            res = await callWaitWorkspaceBind(
+              bindToken,
+              BURST_TIMEOUT_MS,
+              abortController.signal
+            );
+          } catch (err) {
+            if (
+              abortController.signal.aborted ||
+              sessionId !== bindWaitSessionId ||
+              Boolean(getActiveWorkspace())
+            ) {
+              return;
+            }
+            throw err;
+          }
+          if (
+            sessionId !== bindWaitSessionId ||
+            abortController.signal.aborted ||
+            getActiveWorkspace()
+          ) {
+            return;
+          }
+          if (res.bound && res.payload) {
+            await applyPayload(res.payload);
+            return;
+          }
+        }
+
+        if (
+          sessionId === bindWaitSessionId &&
+          !abortController.signal.aborted &&
+          !getActiveWorkspace()
+        ) {
+          connectWorkspaceView.setConnecting(false);
+          connectWorkspaceView.setError(
+            'Timed out waiting for the workspace to connect. Click Retry or ask your assistant in chat to open Paint Studio.'
+          );
+        }
+      } finally {
+        if (activeBindAbortController === abortController) {
+          activeBindAbortController = null;
+        }
+      }
+    };
+
+    const connectWorkspaceView = createConnectWorkspaceView(connectWorkspaceRoot, {
+      onConnect: handleConnectWorkspace,
     });
 
     settingsDialog = new SettingsDialog({
-      onAutosaveChanged: (enabled) => {
-        autosaveEnabled = enabled;
-        if (!enabled && draftTimer) {
-          clearTimeout(draftTimer);
-          draftTimer = null;
+      onOpenConfigureAi: async () => {
+        try {
+          const fresh = await callAppGetSettings();
+          authSetupScreen.open(fresh, { dismissible: fresh.auth.configured });
+        } catch (err) {
+          const cached = getAuthSettings();
+          if (cached) {
+            authSetupScreen.open(cached, {
+              dismissible: cached.auth.configured,
+            });
+          } else {
+            NotificationManager.error(
+              'Could Not Open AI Setup',
+              formatErrorMessage(err, 'Could not load AI authentication settings.')
+            );
+          }
         }
-      },
-      onDraftCleared: () => {
-        userHasEdited = false;
-      },
-      onSaveDirectoryChanged: (dir) => {
-        header.setDefaultSaveDirectory(dir);
       },
     });
 
@@ -251,172 +429,148 @@ async function initStudio(): Promise<void> {
       engine.fitToViewport();
     });
 
-    let currentMode = mode;
-    window.addEventListener('resize', () => {
-      const nextMode = getStudioMode();
-      if (nextMode !== currentMode) {
-        currentMode = nextMode;
-        applyStudioModeClasses(nextMode);
-        requestAnimationFrame(() => {
-          engine.fitToViewport();
-        });
-      }
-    });
-
-    const persistDraftNow = async (): Promise<void> => {
-      if (!connected || suppressDraftAutosave || !autosaveEnabled || !userHasEdited) return;
-      try {
-        const psdBuffer = serializePsd(engine);
-        const blob = new Blob([psdBuffer], { type: 'image/vnd.adobe.photoshop' });
-        const savePromise = saveDraftBinary(blob, header.getCurrentDocumentName());
-        pendingDraftSave = savePromise;
-        try {
-          await savePromise;
-        } finally {
-          if (pendingDraftSave === savePromise) {
-            pendingDraftSave = null;
-          }
-        }
-      } catch (err) {
-        console.warn('[Paint Studio] Draft autosave failed:', err);
-      }
-    };
-
-    const scheduleDraftAutosave = () => {
-      if (!connected || suppressDraftAutosave || !autosaveEnabled || !userHasEdited) return;
-      if (draftTimer) clearTimeout(draftTimer);
-      draftTimer = setTimeout(() => {
-        draftTimer = null;
-        void persistDraftNow();
-      }, 1200);
-    };
-
     const flushPendingSaves = async (): Promise<void> => {
-      const flushes: Promise<unknown>[] = [];
+      cancelActiveBindWait();
       if (prefTimer) {
         clearTimeout(prefTimer);
         prefTimer = null;
-        flushes.push(persistPreferencesNow().catch(() => {}));
-      }
-      if (draftTimer) {
-        clearTimeout(draftTimer);
-        draftTimer = null;
-        flushes.push(persistDraftNow());
-      } else if (pendingDraftSave) {
-        flushes.push(pendingDraftSave.catch(() => {}));
-      }
-      if (flushes.length > 0) {
-        await Promise.allSettled(flushes);
+        await persistPreferencesNow().catch(() => {});
       }
     };
 
     engine.addHistoryChangeListener(() => {
-      if (suppressDraftAutosave) return;
       if (engine.history.canUndo()) {
         userHasEdited = true;
-        scheduleDraftAutosave();
       }
     });
 
-    const applyPayload = async (payload: PaintStudioOpenPayload) => {
-      const prefs = payload.preferences;
-      if (prefs && !applyingInitialPrefs) {
-        applyingInitialPrefs = true;
-        try {
-          autosaveEnabled = prefs.autosaveDraft !== false;
-          if (prefs.theme === 'host' || prefs.theme === 'light' || prefs.theme === 'dark') {
-            setUserThemePreference(prefs.theme);
-          }
-          header.applySavedDefaults({
-            lastSaveDirectory: prefs.lastSaveDirectory,
-            lastSaveBasename: prefs.lastSaveBasename,
-          });
-          if (!userHasEdited) {
-            if (typeof prefs.brushSize === 'number') {
-              engine.brushSize = prefs.brushSize;
-            }
-            if (typeof prefs.brushOpacity === 'number') {
-              engine.brushOpacity = prefs.brushOpacity;
-            }
-            if (prefs.primaryColor) {
-              engine.primaryColor = prefs.primaryColor;
-            }
-            if (prefs.secondaryColor) {
-              engine.secondaryColor = prefs.secondaryColor;
-            }
-            toolbar.updateColorSwatches();
-            propertyBar?.syncActiveTool(engine.activeTool);
-          }
-        } finally {
-          applyingInitialPrefs = false;
+    const applyPreferences = (prefs?: PaintStudioPreferences | null): void => {
+      if (!prefs || applyingInitialPrefs) return;
+      applyingInitialPrefs = true;
+      try {
+        if (prefs.theme === 'host' || prefs.theme === 'light' || prefs.theme === 'dark') {
+          setUserThemePreference(prefs.theme);
         }
+        header.applySavedDefaults({
+          lastSaveBasename: prefs.lastSaveBasename,
+          lastFormat: prefs.lastFormat,
+        });
+        if (!userHasEdited) {
+          if (typeof prefs.brushSize === 'number') {
+            engine.brushSize = prefs.brushSize;
+          }
+          if (typeof prefs.brushOpacity === 'number') {
+            engine.brushOpacity = prefs.brushOpacity;
+          }
+          if (prefs.primaryColor) {
+            engine.primaryColor = prefs.primaryColor;
+          }
+          if (prefs.secondaryColor) {
+            engine.secondaryColor = prefs.secondaryColor;
+          }
+          const presetDims = parseCanvasPreset(prefs.canvasPreset);
+          if (
+            presetDims &&
+            (presetDims.width !== engine.width || presetDims.height !== engine.height)
+          ) {
+            resetBlankCanvas(presetDims.width, presetDims.height);
+            agentDock?.refreshChips();
+          }
+          toolbar.updateColorSwatches();
+          propertyBar?.syncActiveTool(engine.activeTool);
+        }
+      } finally {
+        applyingInitialPrefs = false;
       }
+    };
+
+    const applyPayload = async (payload: PaintStudioOpenPayload) => {
+      const incomingWorkspace = extractWorkspaceFromPayload(payload);
+      if (incomingWorkspace) {
+        cancelActiveBindWait();
+        setActiveWorkspaceState(incomingWorkspace, payload.worktree ?? null);
+        if (!getAppState()?.transfer?.token) {
+          await callGetState(incomingWorkspace);
+        }
+        syncWorkspaceGate();
+      } else if (payload.needsWorkspace || !getActiveWorkspace()) {
+        syncWorkspaceGate();
+      }
+
+      if (!getActiveWorkspace()) {
+        return;
+      }
+
+      const requestedDims =
+        payload.hasExplicitCanvasDims &&
+        typeof payload.width === 'number' &&
+        typeof payload.height === 'number'
+          ? { width: payload.width, height: payload.height }
+          : null;
 
       if (payload.initialFileError) {
         NotificationManager.fileNotFound({
           displayName: payload.initialFileError.displayName,
           filePath: payload.initialFileError.filePath,
           onOpenBlankCanvas: () => {
-            suppressDraftAutosave = true;
-            try {
-              engine.resizeDocument(
-                payload.canvasDefaults?.width ?? 800,
-                payload.canvasDefaults?.height ?? 600
-              );
-              engine.initDefaultDocument();
-              engine.fitToViewport();
-            } finally {
-              suppressDraftAutosave = false;
-            }
+            resetBlankCanvas(requestedDims?.width ?? 800, requestedDims?.height ?? 600);
+            setTrackedFile(null, null);
             header.setCurrentDocumentName(null);
-            clearPendingDraft();
-            agentDock.refreshChips();
+            agentDock?.refreshChips();
           },
         });
         return;
       }
 
       if (payload.initialFile) {
-        const isLayerInsert = Boolean(payload.initialFile.asLayer);
-        if (!isLayerInsert) {
-          suppressDraftAutosave = true;
+        const isLayerInsert = Boolean(payload.initialFile.asLayer ?? payload.asLayer);
+        const isSameFileUnchanged =
+          !isLayerInsert &&
+          currentFilePath !== null &&
+          currentFilePath === payload.initialFile.path &&
+          currentFileMtimeMs !== null &&
+          payload.initialFile.mtimeMs !== undefined &&
+          currentFileMtimeMs === payload.initialFile.mtimeMs &&
+          userHasEdited;
+
+        if (isSameFileUnchanged) {
+          NotificationManager.info(
+            `Kept your unsaved edits to "${payload.initialFile.name}".`
+          );
+          return;
         }
+
         try {
-          await loadInitialFile(engine, payload.initialFile);
+          await loadInitialFile(engine, {
+            ...payload.initialFile,
+            asLayer: isLayerInsert,
+          });
           if (!isLayerInsert) {
+            setTrackedFile(payload.initialFile.path, payload.initialFile.mtimeMs ?? null);
             header.setCurrentDocumentName(payload.initialFile.name);
-            clearPendingDraft();
+            userHasEdited = false;
+          } else {
+            userHasEdited = true;
           }
-          agentDock.refreshChips();
+          agentDock?.refreshChips();
         } catch (err) {
           if (err instanceof FileOpenError && err.statusCode === 404) {
             NotificationManager.fileNotFound({
               displayName: err.displayName,
               filePath: err.filePath,
               onOpenBlankCanvas: () => {
-                suppressDraftAutosave = true;
-                try {
-                  engine.resizeDocument(800, 600);
-                  engine.initDefaultDocument();
-                  engine.fitToViewport();
-                } finally {
-                  suppressDraftAutosave = false;
-                }
+                resetBlankCanvas(800, 600);
+                setTrackedFile(null, null);
                 header.setCurrentDocumentName(null);
-                clearPendingDraft();
-                agentDock.refreshChips();
+                agentDock?.refreshChips();
               },
             });
           } else {
             NotificationManager.error(
               'Failed to Open File',
-              err instanceof Error ? err.message : String(err)
+              formatErrorMessage(err, 'Could not open file.')
             );
           }
-        } finally {
-          if (!isLayerInsert) {
-            suppressDraftAutosave = false;
-          }
         }
         return;
       }
@@ -424,81 +578,44 @@ async function initStudio(): Promise<void> {
       if (
         !userHasEdited &&
         !payload.initialFile &&
-        payload.canvasDefaults &&
-        (payload.canvasDefaults.width !== engine.width ||
-          payload.canvasDefaults.height !== engine.height)
+        requestedDims &&
+        (requestedDims.width !== engine.width || requestedDims.height !== engine.height)
       ) {
-        suppressDraftAutosave = true;
-        try {
-          engine.resizeDocument(payload.canvasDefaults.width, payload.canvasDefaults.height);
-          engine.initDefaultDocument();
-          engine.fitToViewport();
-        } finally {
-          suppressDraftAutosave = false;
-        }
-        clearPendingDraft();
-        agentDock.refreshChips();
-        return;
-      }
-
-      // Restore autosaved multi-layer draft on clean {} reopen when no file or explicit size was requested
-      if (
-        !userHasEdited &&
-        !draftRestored &&
-        autosaveEnabled &&
-        !payload.initialFile &&
-        !payload.canvasDefaults &&
-        payload.draft
-      ) {
-        draftRestored = true;
-        suppressDraftAutosave = true;
-        try {
-          const loaded = await loadDraftBinary();
-          if (loaded) {
-            parsePsd(loaded.buffer, engine);
-            engine.fitToViewport();
-            if (loaded.documentName) {
-              header.setCurrentDocumentName(loaded.documentName);
-            }
-            agentDock.refreshChips();
-            NotificationManager.info('Restored unsaved canvas draft');
-          }
-        } catch (err) {
-          console.warn('[Paint Studio] Failed to restore canvas draft:', err);
-        } finally {
-          suppressDraftAutosave = false;
-        }
+        resetBlankCanvas(requestedDims.width, requestedDims.height);
+        setTrackedFile(null, null);
+        agentDock?.refreshChips();
       }
     };
 
-    let pendingToolResultPayload: PaintStudioOpenPayload | null = null;
+    // Start in clean unbound state until a bound tool result or bind handshake completes
+    syncWorkspaceGate();
 
     // Register all MCP App v2 listeners and teardown handler BEFORE connect()
     await initMcpApp({
       onToolInput: ({ arguments: args }) => {
-        const fileArg = typeof args?.file === 'string' ? args.file.trim() : '';
-        if (fileArg) {
-          const name = fileArg.split(/[\\/]/).pop() || fileArg;
+        const rawTarget = typeof args?.target === 'string' ? args.target.trim() : '';
+        if (rawTarget) {
+          const name = rawTarget.split(/[\\/]/).pop() || rawTarget;
           NotificationManager.info(`Loading "${name}"...`);
         }
       },
       onToolResult: (result) => {
-        receivedToolResult = true;
         if (result.isError) {
           const textPart = result.content?.find((c) => c.type === 'text');
           const msg =
             textPart && 'text' in textPart && typeof textPart.text === 'string'
               ? textPart.text
-              : 'Tool execution failed.';
+              : 'The action could not be completed.';
           NotificationManager.error('Paint Studio Error', msg);
           return;
         }
         const structured = result.structuredContent as unknown as PaintStudioOpenPayload | undefined;
         if (structured) {
-          if (connected) {
-            void applyPayload(structured);
-          } else {
+          // Never auto-close Configure AI support while it is open; queue until Continue
+          if (!startupReady || authSetupScreen.isOpen()) {
             pendingToolResultPayload = structured;
+          } else {
+            void applyPayload(structured);
           }
         }
       },
@@ -509,7 +626,15 @@ async function initStudio(): Promise<void> {
       },
       onHostContextChanged: (ctx) => {
         header.syncHostContext(ctx);
-        agentDock.syncCapabilities();
+        agentDock?.syncCapabilities();
+        if (!getActiveWorkspace() && !authSetupScreen.isOpen()) {
+          const canSendMessage = Boolean(getHostCapabilities()?.message);
+          if (connectWorkspaceView.isVisible()) {
+            connectWorkspaceView.setCanSendMessage(canSendMessage);
+          } else {
+            connectWorkspaceView.show({ canSendMessage });
+          }
+        }
         if (ctx.displayMode !== undefined) {
           requestAnimationFrame(() => {
             engine.fitToViewport();
@@ -523,20 +648,37 @@ async function initStudio(): Promise<void> {
     header.syncHostContext(getHostContext());
     agentDock.syncCapabilities();
 
-    // Always bootstrap transfer token & state strictly from visibility:["app"] paint_studio_get_state
-    const appState = await ensureAppState();
+    // Single startup RPC bootstrapping transfer, settings, preferences, and staged state
+    const appState = await callGetState();
 
-    // Eagerly persist tool preferences as edits occur (complementing onteardown for hosts without teardown)
+    // Apply saved preferences immediately on boot (before auth gate or pending tool results)
+    applyPreferences(appState.preferences);
+
+    // Eagerly persist tool preferences as edits occur
     engine.addColorChangeListener(schedulePrefPersist);
     propertyBarContainer?.addEventListener('change', schedulePrefPersist);
 
-    if (pendingToolResultPayload) {
-      const queued = pendingToolResultPayload;
-      pendingToolResultPayload = null;
-      await applyPayload(queued);
-    } else if (!receivedToolResult) {
-      await applyPayload(appState);
+    startupReady = true;
+
+    const authSettings = getAuthSettings();
+    if (!authSettings?.auth) {
+      throw new Error(
+        'Could not load AI authentication settings. Reopen Paint Studio and try again.'
+      );
     }
+
+    // Gate 1 (Auth): Require configured AI support before entering the workspace
+    if (!authSettings.auth.configured) {
+      authSetupScreen.open(authSettings, { dismissible: false });
+      syncWorkspaceGate();
+      return;
+    }
+
+    // Apply queued tool result (from open_paint_studio) if any arrived during startup
+    await drainPendingToolResult();
+
+    // Gate 2 (Connect Workspace): Show unbound card if no workspace is pinned
+    syncWorkspaceGate();
   } catch (err: unknown) {
     console.error('[Paint Studio] Initialization error:', err);
     NotificationManager.fatal('Application Initialization Failed', err);

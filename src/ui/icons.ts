@@ -87,6 +87,18 @@ export const ICONS = {
   ),
   close: studioSvg('<path d="M18 6L6 18"/><path d="M6 6l12 12"/>', 14),
   check: studioSvg('<path d="M20 6L9 17l-5-5"/>', 14),
+  copy: studioSvg(
+    '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    14
+  ),
+  link: studioSvg(
+    '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    14
+  ),
+  gitBranch: studioSvg(
+    '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+    14
+  ),
   info: studioSvg('<circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8.25" r="0.8" fill="currentColor" stroke="none"/>', 15),
   alertTriangle: studioSvg(
     '<path d="M10.3 3.9L2.5 18a1.8 1.8 0 0 0 1.6 2.7h15.8a1.8 1.8 0 0 0 1.6-2.7L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z"/><path d="M12 9.5v4.5"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/>',
@@ -131,11 +143,6 @@ export const ICONS = {
   frameCap: studioSvg('<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.5"/><path d="M20.5 15.5l-4.5-4.5-6.5 6.5"/>', 14),
 
   // AI Refine Presets (bespoke 24x24 1.75px strokes)
-  presetNotes: studioSvg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z"/>', 13),
   presetWater: studioSvg('<path d="M12 3l5.5 5.8a7.8 7.8 0 1 1-11 0L12 3Z"/>', 13),
-  presetConcept: studioSvg('<path d="M8 3.5l4 7.5 4.5-4.5 5 14H2.5l5.5-17Z"/>', 13),
-  presetVector: studioSvg('<polygon points="12 3 20 8 12 13 4 8 12 3"/><path d="M4 13l8 5 8-5"/><path d="M4 17.5l8 4.5 8-4.5"/>', 13),
-  presetPixel: studioSvg('<rect x="3.5" y="3.5" width="7" height="7" rx="1"/><rect x="13.5" y="3.5" width="7" height="7" rx="1"/><rect x="13.5" y="13.5" width="7" height="7" rx="1"/><rect x="3.5" y="13.5" width="7" height="7" rx="1"/>', 13),
-  presetClay: studioSvg('<path d="M20.5 16V8a2 2 0 0 0-1-1.7l-6.5-3.8a2 2 0 0 0-2 0L4.5 6.3a2 2 0 0 0-1 1.7v8a2 2 0 0 0 1 1.7l6.5 3.8a2 2 0 0 0 2 0l6.5-3.8a2 2 0 0 0 1-1.7Z"/><path d="M3.8 7.2L12 12l8.2-4.8"/><path d="M12 21.8V12"/>', 13),
   presetAnime: studioSvg('<polygon points="12 2.8 14.9 8.6 21.3 9.5 16.6 14 17.7 20.4 12 17.4 6.3 20.4 7.4 14 2.7 9.5 9.1 8.6 12 2.8"/>', 13),
 } as const;

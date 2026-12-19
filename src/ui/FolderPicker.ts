@@ -14,7 +14,12 @@
  * limitations under the License.
  */
 
-import { callListFiles, ensureAppState, type BrowseEntry } from '../utils/api.ts';
+import {
+  callListFiles,
+  formatWorkspaceRelativePath,
+  getActiveWorkspace,
+  type BrowseEntry,
+} from '../utils/api.ts';
 import { ICONS } from './icons.ts';
 
 export interface FolderPickerOptions {
@@ -28,28 +33,30 @@ export interface FolderPickerController {
   setValue: (dir: string) => void;
 }
 
-function formatCompactPath(fullPath: string): string {
-  if (!fullPath) return 'No folder selected';
-  const parts = fullPath.split(/[\\/]/).filter(Boolean);
-  if (parts.length <= 2) return fullPath;
-  return `…/${parts.slice(-2).join('/')}`;
-}
-
 /**
- * Safe, server-backed folder picker built on `paint_studio_list_files`.
- * Eliminates error-prone raw path text fields by offering one-click permitted
- * root pills (Workspace / Roots / Staged) plus an inline subfolder browser.
+ * Workspace-confined subfolder picker built on `paint_studio_list_files`.
+ * Strictly browses subfolders inside the active workspace (no multi-root
+ * hopping and no raw path text inputs).
  */
 export function mountFolderPicker(options: FolderPickerOptions): FolderPickerController {
   const { container, onChange } = options;
-  let selectedDir = (options.initialDir || '').trim();
+  const workspace = getActiveWorkspace();
+  let selectedDir = (options.initialDir || workspace || '').trim();
+  if (
+    workspace &&
+    selectedDir &&
+    selectedDir !== workspace &&
+    !selectedDir.startsWith(`${workspace}/`) &&
+    !selectedDir.startsWith(`${workspace}\\`)
+  ) {
+    selectedDir = workspace;
+  }
   let browsingDir = selectedDir;
   let parentDir: string | null = null;
   let browserOpen = false;
 
   container.classList.add('folder-picker');
   container.innerHTML = `
-    <div class="folder-picker-pills"></div>
     <div class="folder-picker-current">
       <span class="folder-picker-path"></span>
       <button type="button" class="btn btn-xs btn-outline folder-picker-browse-btn">Browse</button>
@@ -64,7 +71,6 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
     </div>
   `;
 
-  const pillsEl = container.querySelector('.folder-picker-pills') as HTMLElement;
   const pathEl = container.querySelector('.folder-picker-path') as HTMLElement;
   const browseBtn = container.querySelector('.folder-picker-browse-btn') as HTMLButtonElement;
   const browserEl = container.querySelector('.folder-picker-browser') as HTMLElement;
@@ -74,11 +80,10 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
   const listEl = container.querySelector('.folder-picker-list') as HTMLElement;
 
   const syncSelectedDisplay = () => {
-    pathEl.textContent = formatCompactPath(selectedDir);
-    pathEl.title = selectedDir || 'No folder selected';
-    pillsEl.querySelectorAll<HTMLButtonElement>('.folder-root-pill').forEach((btn) => {
-      btn.setAttribute('aria-pressed', String(btn.dataset.dirPath === selectedDir));
-    });
+    const activeWs = getActiveWorkspace();
+    pathEl.textContent = formatWorkspaceRelativePath(selectedDir, activeWs);
+    pathEl.title = selectedDir || 'Connect a workspace first';
+    browseBtn.disabled = !activeWs;
   };
 
   const applySelection = (nextDir: string, notify = true) => {
@@ -99,13 +104,13 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
 
     try {
       const res = await callListFiles(targetDir || undefined);
-      browsingDir = res.listing.currentDir;
-      parentDir = res.listing.parentDir;
-      browsingPathEl.textContent = formatCompactPath(browsingDir);
+      browsingDir = res.currentDir;
+      parentDir = res.parentDir;
+      browsingPathEl.textContent = formatWorkspaceRelativePath(browsingDir, res.workspace);
       browsingPathEl.title = browsingDir;
-      upBtn.disabled = !parentDir;
+      upBtn.disabled = parentDir === null;
 
-      const dirs: BrowseEntry[] = res.listing.entries.filter((e) => e.kind === 'dir');
+      const dirs: BrowseEntry[] = res.entries.filter((e) => e.kind === 'dir');
       listEl.textContent = '';
       if (dirs.length === 0) {
         const empty = document.createElement('div');
@@ -152,6 +157,7 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
   };
 
   browseBtn.addEventListener('click', () => {
+    if (!getActiveWorkspace()) return;
     browserOpen = !browserOpen;
     browserEl.hidden = !browserOpen;
     browseBtn.setAttribute('aria-pressed', String(browserOpen));
@@ -178,61 +184,6 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
   });
 
   syncSelectedDisplay();
-
-  // Populate quick-select permitted root pills from server app state
-  void (async () => {
-    try {
-      const appState = await ensureAppState();
-      const suggested = appState.suggestedDirs;
-      const defaultDir =
-        selectedDir ||
-        appState.preferences.lastSaveDirectory ||
-        appState.workspaceDir ||
-        suggested.stagedDir;
-
-      if (!selectedDir && defaultDir) {
-        applySelection(defaultDir, false);
-      }
-
-      const seen = new Set<string>();
-      const quickDirs: Array<{ label: string; path: string }> = [];
-      if (appState.workspaceDir && !seen.has(appState.workspaceDir)) {
-        seen.add(appState.workspaceDir);
-        quickDirs.push({ label: 'Workspace', path: appState.workspaceDir });
-      }
-      for (const root of appState.workspaceRoots || []) {
-        if (root && !seen.has(root)) {
-          seen.add(root);
-          const label = root.split(/[\\/]/).filter(Boolean).pop() || 'Root';
-          quickDirs.push({ label, path: root });
-        }
-      }
-      if (suggested.stagedDir && !seen.has(suggested.stagedDir)) {
-        seen.add(suggested.stagedDir);
-        quickDirs.push({ label: 'Staged', path: suggested.stagedDir });
-      }
-
-      pillsEl.textContent = '';
-      for (const q of quickDirs) {
-        const pill = document.createElement('button');
-        pill.type = 'button';
-        pill.className = 'btn btn-xs btn-outline folder-root-pill';
-        pill.dataset.dirPath = q.path;
-        pill.textContent = q.label;
-        pill.title = q.path;
-        pill.setAttribute('aria-pressed', String(q.path === selectedDir));
-        pill.addEventListener('click', () => {
-          applySelection(q.path, true);
-          if (browserOpen) {
-            void loadFolderContents(q.path);
-          }
-        });
-        pillsEl.appendChild(pill);
-      }
-    } catch {
-      // Root pills unavailable before bootstrap
-    }
-  })();
 
   return {
     getValue: () => selectedDir,

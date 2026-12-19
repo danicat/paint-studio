@@ -18,12 +18,11 @@ import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import {
   callListFiles,
   callSavePreferences,
-  callSetWorkspace,
-  clearDraftBinary,
+  formatWorkspaceRelativePath,
+  getActiveWorkspace,
   openFileBinary,
   type BrowseEntry,
   type StagedFileInfo,
-  type SuggestedDirs,
 } from '../utils/api.ts';
 import { loadBlobOrFileIntoEngine } from '../utils/imageIO.ts';
 import { parsePsd } from '../utils/psd.ts';
@@ -31,16 +30,19 @@ import { ICONS } from './icons.ts';
 import { NotificationManager } from './Notification.ts';
 
 /**
- * Inline Zone 3 Files & Workspace drawer (zero-popup rule: never blocks canvas
- * with a modal backdrop or covers Zone 4 Agent Dock).
+ * Inline Zone 3 Open File drawer strictly confined to the pinned workspace
+ * and staged artwork. Never blocks the canvas or Zone 4 Agent Dock.
  */
 export class FilesModal {
   private engine: CanvasEngine;
   private drawerEl: HTMLElement | null = null;
   private currentDir = '';
   private parentDir: string | null = null;
+  private viewMode: 'files' | 'staged' = 'files';
+  private staged: StagedFileInfo[] = [];
   private onPickLocalFile: (() => void) | null = null;
-  private onFileOpened: ((filename: string) => void) | null = null;
+  private onFileOpened: ((filename: string, filePath?: string, mtimeMs?: number) => void) | null =
+    null;
   private onVisibilityChange: ((open: boolean) => void) | null = null;
   private onEscKey: ((e: KeyboardEvent) => void) | null = null;
 
@@ -49,7 +51,7 @@ export class FilesModal {
     options: {
       container?: HTMLElement | null;
       onPickLocalFile?: () => void;
-      onFileOpened?: (filename: string) => void;
+      onFileOpened?: (filename: string, filePath?: string, mtimeMs?: number) => void;
       onVisibilityChange?: (open: boolean) => void;
     } = {}
   ) {
@@ -68,6 +70,7 @@ export class FilesModal {
     const drawer = this.drawerEl ?? document.getElementById('files-drawer');
     if (!drawer) return;
     this.drawerEl = drawer;
+    this.viewMode = 'files';
 
     drawer.innerHTML = `
       <div class="drawer-header">
@@ -81,18 +84,16 @@ export class FilesModal {
       </div>
       <div class="drawer-body">
         <div class="files-quick-bar">
-          <div id="files-quick-pills" class="files-quick-pills"></div>
+          <div id="files-view-tabs" class="files-quick-pills" role="group" aria-label="File source">
+            <button type="button" id="files-tab-workspace" class="btn btn-xs btn-outline active" aria-pressed="true">Files</button>
+            <button type="button" id="files-tab-staged" class="btn btn-xs btn-outline" aria-pressed="false">Staged</button>
+          </div>
           <button type="button" id="files-local-picker-btn" class="btn btn-xs btn-outline">Local...</button>
         </div>
 
-        <div class="files-path-bar">
+        <div id="files-nav-bar" class="files-path-bar">
           <button type="button" id="files-up-btn" class="btn btn-xs btn-outline" title="Parent folder" disabled>Up</button>
-          <input type="text" id="files-path-input" class="input-text" placeholder="Workspace folder..." spellcheck="false" aria-label="Folder path" />
-          <button type="button" id="files-go-btn" class="btn btn-xs btn-outline">Go</button>
-        </div>
-
-        <div style="display:flex;justify-content:flex-end;">
-          <button type="button" id="files-set-ws-btn" class="btn btn-xs btn-outline" title="Remember folder as workspace">Set Workspace</button>
+          <span id="files-current-path" class="folder-picker-path"></span>
         </div>
 
         <div id="files-list-container" class="files-list">
@@ -111,29 +112,21 @@ export class FilesModal {
       this.onPickLocalFile?.();
     });
 
+    drawer.querySelector('#files-tab-workspace')?.addEventListener('click', () => {
+      this.viewMode = 'files';
+      this.syncTabs();
+      void this.loadDirectory(getActiveWorkspace() || undefined);
+    });
+
+    drawer.querySelector('#files-tab-staged')?.addEventListener('click', () => {
+      this.viewMode = 'staged';
+      this.syncTabs();
+      this.renderStagedEntries();
+    });
+
     drawer.querySelector('#files-up-btn')?.addEventListener('click', () => {
       if (this.parentDir) {
         void this.loadDirectory(this.parentDir);
-      }
-    });
-
-    const pathInput = drawer.querySelector('#files-path-input') as HTMLInputElement | null;
-    drawer.querySelector('#files-go-btn')?.addEventListener('click', () => {
-      const target = pathInput?.value.trim();
-      if (target) void this.loadDirectory(target);
-    });
-    pathInput?.addEventListener('keydown', (e: KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const target = pathInput.value.trim();
-        if (target) void this.loadDirectory(target);
-      }
-    });
-
-    drawer.querySelector('#files-set-ws-btn')?.addEventListener('click', () => {
-      const target = pathInput?.value.trim() || this.currentDir;
-      if (target) {
-        void this.handleSetWorkspace(target);
       }
     });
 
@@ -146,6 +139,7 @@ export class FilesModal {
     };
     window.addEventListener('keydown', this.onEscKey);
 
+    this.syncTabs();
     void this.loadDirectory(initialDir);
   }
 
@@ -164,68 +158,24 @@ export class FilesModal {
     }
   }
 
-  private renderQuickPills(
-    workspaceDir: string | null,
-    workspaceRoots: string[],
-    suggested: SuggestedDirs,
-    stagedFiles: StagedFileInfo[]
-  ): void {
-    const pillsEl = this.drawerEl?.querySelector('#files-quick-pills');
-    if (!pillsEl) return;
-    pillsEl.textContent = '';
+  private syncTabs(): void {
+    const filesTab = this.drawerEl?.querySelector('#files-tab-workspace');
+    const stagedTab = this.drawerEl?.querySelector('#files-tab-staged');
+    const navBar = this.drawerEl?.querySelector('#files-nav-bar') as HTMLElement | null;
 
-    const seen = new Set<string>();
-    const targets: Array<{ label: string; dir: string }> = [];
-    if (workspaceDir && !seen.has(workspaceDir)) {
-      seen.add(workspaceDir);
-      targets.push({ label: 'Workspace', dir: workspaceDir });
-    }
-    for (const root of workspaceRoots || []) {
-      if (root && !seen.has(root)) {
-        seen.add(root);
-        const label = root.split(/[\\/]/).filter(Boolean).pop() || 'Root';
-        targets.push({ label, dir: root });
-      }
-    }
-    if (suggested.stagedDir && !seen.has(suggested.stagedDir)) {
-      seen.add(suggested.stagedDir);
-      targets.push({
-        label: stagedFiles.length > 0 ? `Staged (${stagedFiles.length})` : 'Staged',
-        dir: suggested.stagedDir,
-      });
-    }
-
-    for (const item of targets) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `btn btn-xs btn-outline${this.currentDir === item.dir ? ' active' : ''}`;
-      btn.textContent = item.label;
-      btn.title = item.dir;
-      btn.addEventListener('click', () => {
-        void this.loadDirectory(item.dir);
-      });
-      pillsEl.appendChild(btn);
-    }
-  }
-
-  private async handleSetWorkspace(directory: string): Promise<void> {
-    try {
-      const result = await callSetWorkspace(directory);
-      this.currentDir = result.listing.currentDir;
-      this.parentDir = result.listing.parentDir;
-      NotificationManager.success(`Workspace set to ${result.workspaceDir}`);
-      await this.loadDirectory(result.workspaceDir);
-    } catch (err: unknown) {
-      NotificationManager.error(
-        'Failed to Set Workspace',
-        err instanceof Error ? err.message : String(err)
-      );
+    const showingFiles = this.viewMode === 'files';
+    filesTab?.classList.toggle('active', showingFiles);
+    filesTab?.setAttribute('aria-pressed', String(showingFiles));
+    stagedTab?.classList.toggle('active', !showingFiles);
+    stagedTab?.setAttribute('aria-pressed', String(!showingFiles));
+    if (navBar) {
+      navBar.hidden = !showingFiles;
     }
   }
 
   private async loadDirectory(directory?: string): Promise<void> {
     const listEl = this.drawerEl?.querySelector('#files-list-container') as HTMLElement | null;
-    const pathInput = this.drawerEl?.querySelector('#files-path-input') as HTMLInputElement | null;
+    const pathEl = this.drawerEl?.querySelector('#files-current-path') as HTMLElement | null;
     const upBtn = this.drawerEl?.querySelector('#files-up-btn') as HTMLButtonElement | null;
     if (!listEl) return;
 
@@ -233,19 +183,23 @@ export class FilesModal {
 
     try {
       const res = await callListFiles(directory);
-      this.currentDir = res.listing.currentDir;
-      this.parentDir = res.listing.parentDir;
+      this.currentDir = res.currentDir;
+      this.parentDir = res.parentDir;
+      this.staged = res.staged;
 
-      if (pathInput) pathInput.value = this.currentDir;
-      if (upBtn) upBtn.disabled = !this.parentDir;
+      if (pathEl) {
+        pathEl.textContent = formatWorkspaceRelativePath(this.currentDir, res.workspace);
+        pathEl.title = this.currentDir;
+      }
+      if (upBtn) {
+        upBtn.disabled = this.parentDir === null;
+      }
 
-      this.renderQuickPills(
-        res.workspaceDir,
-        res.workspaceRoots || [],
-        res.suggestedDirs,
-        res.stagedFiles
-      );
-      this.renderEntries(listEl, res.listing.entries);
+      if (this.viewMode === 'staged') {
+        this.renderStagedEntries();
+      } else {
+        this.renderEntries(listEl, res.entries);
+      }
     } catch (err: unknown) {
       listEl.textContent = '';
       const errEl = document.createElement('div');
@@ -255,12 +209,41 @@ export class FilesModal {
     }
   }
 
+  private renderStagedEntries(): void {
+    const listEl = this.drawerEl?.querySelector('#files-list-container') as HTMLElement | null;
+    if (!listEl) return;
+
+    const entries: BrowseEntry[] = this.staged.map((item) => {
+      const dotIdx = item.filename.lastIndexOf('.');
+      const ext = dotIdx >= 0 ? item.filename.slice(dotIdx).toLowerCase() : '.png';
+      return {
+        name: item.filename,
+        path: item.filePath,
+        kind: 'file',
+        ext,
+        size: item.size,
+        modifiedTime: item.modifiedTime ?? 0,
+      };
+    });
+
+    if (entries.length === 0) {
+      listEl.textContent = '';
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'files-status';
+      emptyEl.textContent = 'No staged images yet.';
+      listEl.appendChild(emptyEl);
+      return;
+    }
+
+    this.renderEntries(listEl, entries);
+  }
+
   private renderEntries(listEl: HTMLElement, entries: BrowseEntry[]): void {
     listEl.textContent = '';
     if (entries.length === 0) {
       const emptyEl = document.createElement('div');
       emptyEl.className = 'files-status';
-      emptyEl.textContent = 'No folders or supported image/PSD files here.';
+      emptyEl.textContent = 'No folders or supported image files here.';
       listEl.appendChild(emptyEl);
       return;
     }
@@ -365,11 +348,7 @@ export class FilesModal {
         );
       }
       if (!asNewLayer) {
-        if (this.onFileOpened) {
-          this.onFileOpened(entry.name);
-        } else {
-          void clearDraftBinary().catch(() => {});
-        }
+        this.onFileOpened?.(entry.name, entry.path, entry.modifiedTime || Date.now());
       }
       void callSavePreferences({ addRecentFile: entry.path }).catch(() => {});
       this.close();

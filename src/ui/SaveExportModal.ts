@@ -17,8 +17,8 @@
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import {
   callSavePreferences,
-  clearDraftBinary,
   downloadViaHostOrBrowser,
+  getActiveWorkspace,
   saveFileBinary,
 } from '../utils/api.ts';
 import { encodeArtworkBytes } from '../utils/imageIO.ts';
@@ -29,8 +29,9 @@ import { NotificationManager } from './Notification.ts';
 export type SaveFormat = 'psd' | 'png' | 'jpg' | 'webp';
 
 export interface SaveExportState {
-  lastSaveDirectory: string;
+  currentDirectory: string;
   lastSaveBasename: string;
+  lastFormat?: SaveFormat | null;
 }
 
 export function triggerBlobBrowserDownload(blob: Blob, filename: string): void {
@@ -66,13 +67,13 @@ export function isSaveExportDrawerOpen(): boolean {
 }
 
 /**
- * Inline Zone 3 Save & Export drawer with safe server-backed folder picker.
+ * Inline Zone 3 Save drawer with workspace-confined folder picker.
  */
 export function openSaveExportModal(options: {
   engine: CanvasEngine;
   initialFormat: SaveFormat;
   state: SaveExportState;
-  onSaved?: (filename: string) => void;
+  onSaved?: (filename: string, filePath: string, mtimeMs: number) => void;
   onVisibilityChange?: (open: boolean) => void;
 }): void {
   const drawer = document.getElementById('save-drawer');
@@ -80,8 +81,16 @@ export function openSaveExportModal(options: {
 
   const { engine, initialFormat, state, onSaved, onVisibilityChange } = options;
   let currentFormat: SaveFormat = initialFormat;
+  const workspace = getActiveWorkspace();
   const baseName = state.lastSaveBasename || `artwork-${Date.now()}`;
-  const initialDir = state.lastSaveDirectory || '';
+  const initialDir =
+    state.currentDirectory &&
+    workspace &&
+    (state.currentDirectory === workspace ||
+      state.currentDirectory.startsWith(`${workspace}/`) ||
+      state.currentDirectory.startsWith(`${workspace}\\`))
+      ? state.currentDirectory
+      : workspace;
 
   const close = () => closeSaveExportDrawer(onVisibilityChange);
 
@@ -89,7 +98,7 @@ export function openSaveExportModal(options: {
     <div class="drawer-header">
       <div class="drawer-title-wrap">
         ${ICONS.save}
-        <span id="save-drawer-title">${initialFormat === 'psd' ? 'Save PSD' : 'Export Image'}</span>
+        <span id="save-drawer-title">Save</span>
       </div>
       <button type="button" id="save-drawer-close" class="icon-btn" title="Close (Esc)" aria-label="Close save drawer">
         ${ICONS.close}
@@ -99,7 +108,7 @@ export function openSaveExportModal(options: {
       <form id="save-drawer-form" style="display:flex;flex-direction:column;gap:10px;">
         <div style="display:flex;flex-direction:column;gap:5px;">
           <span style="font-size:11px;font-weight:600;color:var(--ui-text-secondary);">Format</span>
-          <div style="display:flex;gap:4px;flex-wrap:wrap;" id="save-format-pills" role="group" aria-label="Export format">
+          <div style="display:flex;gap:4px;flex-wrap:wrap;" id="save-format-pills" role="group" aria-label="File format">
             <button type="button" class="btn btn-xs btn-outline save-format-btn" data-format="psd" aria-pressed="${currentFormat === 'psd'}">PSD</button>
             <button type="button" class="btn btn-xs btn-outline save-format-btn" data-format="png" aria-pressed="${currentFormat === 'png'}">PNG</button>
             <button type="button" class="btn btn-xs btn-outline save-format-btn" data-format="jpg" aria-pressed="${currentFormat === 'jpg'}">JPEG</button>
@@ -147,7 +156,6 @@ export function openSaveExportModal(options: {
   drawer.querySelector('#save-drawer-close')?.addEventListener('click', close);
 
   const form = drawer.querySelector('#save-drawer-form') as HTMLFormElement;
-  const titleEl = drawer.querySelector('#save-drawer-title') as HTMLElement;
   const folderPickerHost = drawer.querySelector('#save-folder-picker') as HTMLElement;
   const filenameInput = drawer.querySelector('#save-filename-input') as HTMLInputElement;
   const previewEl = drawer.querySelector('#save-fullpath-preview') as HTMLElement;
@@ -181,8 +189,6 @@ export function openSaveExportModal(options: {
   });
 
   updatePreview();
-  // Sync preview once async default root resolves
-  setTimeout(updatePreview, 120);
 
   formatBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -190,8 +196,6 @@ export function openSaveExportModal(options: {
       if (!fmt) return;
       currentFormat = fmt;
       formatBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-      titleEl.textContent =
-        currentFormat === 'psd' ? 'Save PSD' : `Export ${currentFormat.toUpperCase()}`;
       filenameInput.value = ensureExtension(filenameInput.value, currentFormat);
       filenameInput.placeholder = `artwork.${currentFormat}`;
       updatePreview();
@@ -222,25 +226,21 @@ export function openSaveExportModal(options: {
       });
 
       const savedBase = finalFilename.replace(/\.(psd|png|jpg|jpeg|webp)$/i, '');
-      state.lastSaveDirectory = directory;
+      state.currentDirectory = directory;
       state.lastSaveBasename = savedBase;
+      state.lastFormat = currentFormat;
 
       void callSavePreferences({
-        lastSaveDirectory: directory,
         lastSaveBasename: savedBase,
         lastFormat: currentFormat,
       }).catch(() => {});
 
-      if (onSaved) {
-        onSaved(finalFilename);
-      } else {
-        void clearDraftBinary().catch(() => {});
-      }
+      onSaved?.(finalFilename, result.path, Date.now());
 
       NotificationManager.success(`Saved to ${result.path}`);
       close();
     } catch (err: unknown) {
-      console.error('[SaveExportDrawer] Save failed:', err);
+      console.error('[SaveDrawer] Save failed:', err);
       NotificationManager.error(
         'Save Failed',
         err instanceof Error ? err.message : String(err)

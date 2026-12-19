@@ -85,7 +85,7 @@ export class TextTool extends BaseTool {
 
     const input = document.createElement('input');
     input.type = 'text';
-    input.placeholder = 'Type text & Enter...';
+    input.placeholder = 'Type text, press Enter';
     input.style.border = 'none';
     input.style.outline = 'none';
     input.style.background = 'transparent';

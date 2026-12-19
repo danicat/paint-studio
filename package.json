@@ -1,13 +1,16 @@
 {
-  "name": "agy-paint-studio",
-  "version": "0.6.2",
+  "name": "paint-studio",
+  "version": "0.7.0",
   "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement MCP App for Antigravity.",
   "type": "module",
   "main": "server/index.mjs",
+  "bin": {
+    "paint-studio": "./dist/server.mjs"
+  },
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build && esbuild server/index.mjs --bundle --minify --platform=node --target=node20 --format=esm --banner:js=\"import { createRequire as __bundleRequire } from 'node:module'; const require = __bundleRequire(import.meta.url);\" --outfile=dist/server.mjs",
+    "build": "tsc --noEmit && vite build && node --input-type=module -e \"import fs from 'node:fs'; import { build } from 'esbuild'; await build({ entryPoints: ['server/index.mjs'], bundle: true, minify: true, platform: 'node', target: 'node20', format: 'esm', banner: { js: '#!/usr/bin/env node\\nimport { createRequire as __bundleRequire } from \\'node:module\\'; const require = __bundleRequire(import.meta.url);' }, outfile: 'dist/server.mjs' }); fs.chmodSync('dist/server.mjs', 0o755);\"",
     "preview": "vite preview",
     "start": "node dist/server.mjs",
     "test": "node --test tests/*.test.mjs"
@@ -29,7 +32,6 @@
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ag-psd": "^23.0.0",
-    "google-auth-library": "^11.1.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

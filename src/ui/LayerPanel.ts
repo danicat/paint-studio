@@ -44,7 +44,6 @@ export class LayerPanel {
         <div class="layer-panel-title-wrap">
           ${ICONS.layers}
           <span class="layer-panel-title">Layers</span>
-          <span id="layer-count-badge" class="layer-count-badge"></span>
         </div>
         <div class="layer-panel-actions" role="toolbar" aria-label="Layer actions">
           <button type="button" id="btn-add-layer" class="icon-btn" title="New Layer" aria-label="New Layer">${ICONS.plus}</button>
@@ -91,11 +90,6 @@ export class LayerPanel {
         </button>
       </div>
     `;
-
-    const countBadge = this.container.querySelector('#layer-count-badge');
-    if (countBadge) {
-      countBadge.textContent = String(this.engine.layers.length);
-    }
 
     this.bindHeaderActions();
     this.renderLayersList();

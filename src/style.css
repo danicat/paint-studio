@@ -23,9 +23,9 @@
 
   --ui-surface: var(--color-background-primary, #ffffff);
   --ui-surface-container: var(--color-background-secondary, #f4f6f9);
-  --ui-surface-high: var(--color-background-tertiary, #e6eaf0);
+  /* Must derive from opaque --ui-surface, never translucent host tokens */
+  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 92%, var(--ui-text-primary));
   --ui-surface-lowest: color-mix(in oklab, var(--ui-surface-container) 82%, var(--ui-surface));
-  /* Must derive from opaque --ui-surface, never translucent --color-background-tertiary */
   --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #0f172a));
 
   /* 100% opaque M3 inverse tooltip tokens (prevent dark canvas bleed-through) */
@@ -97,7 +97,7 @@
 [data-theme="dark"] {
   --ui-surface: var(--color-background-primary, #111827);
   --ui-surface-container: var(--color-background-secondary, #0d1320);
-  --ui-surface-high: var(--color-background-tertiary, #1f2937);
+  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, #ffffff);
   --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #f9fafb));
   --ui-tooltip-bg: #f8fafc;
   --ui-tooltip-fg: #0f172a;
@@ -118,12 +118,25 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
+    --ui-surface: var(--color-background-primary, #111827);
+    --ui-surface-container: var(--color-background-secondary, #0d1320);
+    --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, #ffffff);
+    --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #f9fafb));
     --ui-tooltip-bg: #f8fafc;
     --ui-tooltip-fg: #0f172a;
     --ui-tooltip-border: #cbd5e1;
     --ui-tooltip-kbd-bg: #e2e8f0;
     --ui-tooltip-kbd-fg: #0f172a;
     --ui-tooltip-kbd-border: #cbd5e1;
+    --ui-text-primary: var(--color-text-primary, #f9fafb);
+    --ui-text-secondary: var(--color-text-secondary, #9ca3af);
+    --ui-text-muted: var(--color-text-tertiary, #6b7280);
+    --ui-outline-subtle: var(--color-border-primary, #1f2937);
+    --ui-outline: var(--color-border-secondary, #374151);
+    --ui-accent: var(--color-ring-primary, #6366f1);
+    --ui-danger: var(--color-text-danger, #f87171);
+    --ui-danger-hover: color-mix(in oklab, var(--ui-danger) 85%, #ffffff);
+    --ui-success: var(--color-text-success, #34d399);
   }
 }
 
@@ -200,7 +213,7 @@ body {
   font-family: var(--ui-font-sans);
   background-color: var(--ui-surface);
   color: var(--ui-text-primary);
-  width: 100vw;
+  width: 100%;
   height: 100dvh;
   overflow: hidden;
   font-size: 13px;
@@ -219,6 +232,9 @@ input,
 textarea,
 pre,
 .input-text,
+.auth-env-path,
+.auth-snippet,
+.connect-workspace-error,
 #fatal-error-overlay pre,
 #file-not-found-overlay pre {
   user-select: text;
@@ -229,6 +245,7 @@ pre,
    ========================================================================== */
 .studio-shell {
   container-type: inline-size;
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -310,6 +327,37 @@ pre,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.worktree-branch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--ui-tonal-border);
+  background: var(--ui-tonal-bg);
+  color: var(--ui-tonal-fg);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.worktree-branch-btn svg {
+  flex-shrink: 0;
+  color: var(--ui-accent);
+}
+
+@media (hover: hover) {
+  .worktree-branch-btn:hover:not(:disabled) {
+    background: var(--ui-tonal-hover);
+  }
+}
+
+.worktree-branch-btn:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
 }
 
 .header-actions {
@@ -1681,6 +1729,71 @@ dialog.settings-dialog::backdrop {
   border: 1px solid var(--ui-outline-subtle);
 }
 
+.settings-auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-outline-subtle);
+}
+
+.settings-auth-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.settings-auth-detail {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ui-text-secondary);
+  word-break: break-word;
+}
+
+.settings-auth-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.auth-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-surface-container);
+  color: var(--ui-text-secondary);
+  border: 1px solid var(--ui-outline-subtle);
+  white-space: nowrap;
+}
+
+.auth-status-pill.is-ok {
+  background: color-mix(in oklab, var(--ui-success) 14%, var(--ui-surface));
+  color: var(--ui-success);
+  border-color: color-mix(in oklab, var(--ui-success) 42%, var(--ui-outline-subtle));
+}
+
+.auth-status-pill.is-warn {
+  background: color-mix(in oklab, var(--ui-warning) 14%, var(--ui-surface));
+  color: var(--ui-warning);
+  border-color: color-mix(in oklab, var(--ui-warning) 42%, var(--ui-outline-subtle));
+}
+
+.auth-status-pill.is-error {
+  background: color-mix(in oklab, var(--ui-danger) 14%, var(--ui-surface));
+  color: var(--ui-danger);
+  border-color: color-mix(in oklab, var(--ui-danger) 42%, var(--ui-outline-subtle));
+}
+
 .settings-status-pill {
   display: inline-flex;
   align-items: center;
@@ -1750,7 +1863,7 @@ dialog.settings-dialog::backdrop {
   font-size: 12px;
   line-height: 1.25;
   box-shadow: var(--ui-shadow-md);
-  max-width: min(260px, calc(100vw - 24px));
+  max-width: min(260px, calc(100% - 24px));
   white-space: nowrap;
   overflow: hidden;
   pointer-events: none;
@@ -1814,7 +1927,7 @@ dialog.settings-dialog::backdrop {
   flex-direction: column;
   gap: 6px;
   z-index: 200;
-  max-width: min(340px, calc(100vw - 24px));
+  max-width: min(340px, calc(100% - 24px));
   pointer-events: none;
 }
 
@@ -1942,7 +2055,7 @@ dialog.settings-dialog::backdrop {
 }
 
 .file-not-found-card {
-  width: min(400px, calc(100vw - 24px));
+  width: min(400px, calc(100% - 24px));
   padding: 20px;
   border-radius: var(--ui-radius-lg);
   border: 1px solid var(--ui-outline);
@@ -2066,6 +2179,363 @@ dialog.settings-dialog::backdrop {
 }
 
 /* ==========================================================================
+   Zone 3 Unbound State: Connect Workspace Card
+   ========================================================================== */
+.connect-workspace-view {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: var(--ui-surface-lowest);
+  overflow-y: auto;
+}
+
+.connect-workspace-view[hidden] {
+  display: none;
+}
+
+.connect-workspace-card {
+  width: min(360px, calc(100cqi - 32px));
+  max-width: 100%;
+  padding: 22px 20px;
+  border-radius: var(--ui-radius-lg);
+  border: 1px solid var(--ui-outline);
+  background-color: var(--ui-surface);
+  color: var(--ui-text-primary);
+  box-shadow: var(--ui-shadow-md);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.connect-workspace-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  overflow: visible;
+  flex-shrink: 0;
+}
+
+.connect-workspace-logo svg {
+  width: 44px;
+  height: 44px;
+  display: block;
+  overflow: visible;
+}
+
+.connect-workspace-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ui-text-primary);
+}
+
+.connect-workspace-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ui-text-secondary);
+  max-width: 300px;
+}
+
+.connect-workspace-error {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--ui-radius-sm);
+  border: 1px solid color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
+  background-color: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
+  color: var(--ui-danger);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  word-break: break-word;
+}
+
+.connect-workspace-error[hidden] {
+  display: none;
+}
+
+.connect-workspace-btn {
+  min-height: 32px;
+  padding: 0 14px;
+}
+
+.connect-workspace-btn[hidden] {
+  display: none;
+}
+
+.connect-workspace-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ui-text-muted);
+  padding: 8px 10px;
+  border-radius: var(--ui-radius-sm);
+  background-color: var(--ui-surface-container);
+  border: 1px solid var(--ui-outline-subtle);
+  width: 100%;
+}
+
+.connect-workspace-hint[hidden] {
+  display: none;
+}
+
+/* ==========================================================================
+   Centered 2-Tab Configure AI Support Screen (Opaque Surface)
+   ========================================================================== */
+.auth-setup-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 400;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: var(--ui-surface-lowest);
+  overflow-y: auto;
+}
+
+.auth-setup-overlay[hidden] {
+  display: none;
+}
+
+.auth-setup-card {
+  width: min(440px, calc(100cqi - 24px));
+  max-width: 100%;
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  border-radius: var(--ui-radius-lg);
+  border: 1px solid var(--ui-outline);
+  background-color: var(--ui-surface);
+  color: var(--ui-text-primary);
+  box-shadow: var(--ui-shadow-lg);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-setup-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.auth-setup-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.auth-setup-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.auth-setup-logo svg {
+  width: 38px;
+  height: 38px;
+  display: block;
+  overflow: visible;
+}
+
+.auth-setup-heading-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.auth-setup-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--ui-text-primary);
+}
+
+.auth-setup-subtitle {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ui-text-secondary);
+}
+
+.auth-setup-close[hidden] {
+  display: none;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background-color: var(--ui-surface-container);
+  border: 1px solid var(--ui-outline-subtle);
+}
+
+.auth-tab {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ui-text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (hover: hover) {
+  .auth-tab:hover:not([aria-selected="true"]) {
+    color: var(--ui-text-primary);
+    background-color: var(--ui-surface-high);
+  }
+}
+
+.auth-tab:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
+}
+
+.auth-tab[aria-selected="true"] {
+  background-color: var(--ui-surface);
+  color: var(--ui-text-primary);
+  border-color: var(--ui-outline-subtle);
+  box-shadow: var(--ui-shadow-sm);
+}
+
+.auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-panel[hidden] {
+  display: none;
+}
+
+.auth-panel-intro {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ui-text-secondary);
+}
+
+.auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.auth-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ui-text-secondary);
+}
+
+.auth-env-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.auth-env-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-outline-subtle);
+  background-color: var(--ui-surface-container);
+  color: var(--ui-text-primary);
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.auth-copy-btn {
+  flex-shrink: 0;
+  min-height: 28px;
+}
+
+.auth-snippet {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-outline-subtle);
+  background-color: var(--ui-surface-container);
+  color: var(--ui-text-primary);
+  font-family: var(--ui-font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.auth-status {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-outline-subtle);
+  background-color: var(--ui-surface-container);
+  color: var(--ui-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.auth-status[hidden] {
+  display: none;
+}
+
+.auth-status.is-info {
+  background-color: var(--ui-tonal-bg);
+  border-color: var(--ui-tonal-border);
+  color: var(--ui-text-primary);
+}
+
+.auth-status.is-ok {
+  background-color: color-mix(in oklab, var(--ui-success) 14%, var(--ui-surface));
+  border-color: color-mix(in oklab, var(--ui-success) 45%, var(--ui-outline-subtle));
+  color: var(--ui-success);
+}
+
+.auth-status.is-error {
+  background-color: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
+  border-color: color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
+  color: var(--ui-danger);
+}
+
+.auth-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+  flex-wrap: wrap;
+}
+
+.auth-continue-btn {
+  margin-left: auto;
+}
+
+/* ==========================================================================
    @container Inline-Size Responsive Breakpoints (Zero Clipping at 380-600px)
    ========================================================================== */
 @container (max-width: 480px) {
@@ -2079,6 +2549,18 @@ dialog.settings-dialog::backdrop {
 
   .ai-preset-btn span {
     display: none;
+  }
+
+  .auth-setup-card {
+    padding: 14px;
+  }
+
+  .auth-env-row {
+    flex-wrap: wrap;
+  }
+
+  .auth-copy-btn {
+    width: 100%;
   }
 }
 
@@ -2097,6 +2579,18 @@ dialog.settings-dialog::backdrop {
 
   .range-xs {
     width: 42px;
+  }
+
+  .auth-actions {
+    justify-content: stretch;
+  }
+
+  .auth-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .auth-continue-btn {
+    margin-left: 0;
   }
 }
 
@@ -2118,6 +2612,12 @@ dialog.settings-dialog::backdrop {
   .btn,
   .m3-chip,
   .active-file-pill,
+  .worktree-branch-btn,
+  .settings-auth-card,
+  .auth-status-pill,
+  .auth-setup-card,
+  .auth-tab,
+  .connect-workspace-card,
   .studio-hint-popover[popover="hint"],
   dialog.settings-dialog {
     border: 1px solid ButtonBorder;
@@ -2126,6 +2626,7 @@ dialog.settings-dialog::backdrop {
   .icon-btn[aria-pressed="true"],
   .tool-btn[aria-pressed="true"],
   .m3-chip[aria-pressed="true"],
+  .auth-tab[aria-selected="true"],
   .btn-dock-send,
   .btn-primary {
     background-color: Highlight;

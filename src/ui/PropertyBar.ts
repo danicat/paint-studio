@@ -69,16 +69,16 @@ export class PropertyBar {
       <div class="property-bar-inner" role="toolbar" focusgroup="toolbar wrap" aria-label="Tool properties">
         <div class="prop-group" title="Tool size">
           <span class="prop-label" id="prop-size-label">Size</span>
-          <input type="range" id="prop-brush-size" min="1" max="100" value="${this.engine.brushSize}" class="range-slider range-sm" aria-label="Brush or stroke size" />
-          <span id="prop-brush-size-val" class="prop-value-pill">${this.engine.brushSize}px</span>
+          <input type="range" id="prop-brush-size" min="1" max="100" class="range-slider range-sm" aria-label="Tool size" />
+          <span id="prop-brush-size-val" class="prop-value-pill"></span>
         </div>
 
         <span class="h-sep" role="separator" aria-orientation="vertical"></span>
 
         <div class="prop-group" title="Tool opacity">
           <span class="prop-label">Opacity</span>
-          <input type="range" id="prop-brush-opacity" min="1" max="100" value="${Math.round(this.engine.brushOpacity * 100)}" class="range-slider range-xs" aria-label="Tool opacity" />
-          <span id="prop-brush-opacity-val" class="prop-value-pill">${Math.round(this.engine.brushOpacity * 100)}%</span>
+          <input type="range" id="prop-brush-opacity" min="1" max="100" class="range-slider range-xs" aria-label="Tool opacity" />
+          <span id="prop-brush-opacity-val" class="prop-value-pill"></span>
         </div>
 
         <span class="h-sep" role="separator" aria-orientation="vertical"></span>
@@ -147,6 +147,12 @@ export class PropertyBar {
     this.selectionOptionsContainer = this.container.querySelector('#prop-selection-options');
     this.dragOptionsContainer = this.container.querySelector('#prop-drag-options');
     this.aiRefineToggleBtn = this.container.querySelector('#ai-refine-toggle-btn');
+
+    if (this.sizeSlider) this.sizeSlider.value = String(this.engine.brushSize);
+    if (this.sizeValueLabel) this.sizeValueLabel.textContent = `${this.engine.brushSize}px`;
+    const opacityPct = Math.round(this.engine.brushOpacity * 100);
+    if (this.opacitySlider) this.opacitySlider.value = String(opacityPct);
+    if (this.opacityValueLabel) this.opacityValueLabel.textContent = `${opacityPct}%`;
   }
 
   private bindEvents(): void {
@@ -277,7 +283,7 @@ export class PropertyBar {
         this.sizeValueLabel.textContent = `${tool.size}px`;
       } else {
         this.sizeLabel.textContent = 'Size';
-        this.sizeSlider.setAttribute('aria-label', 'Brush or stroke size');
+        this.sizeSlider.setAttribute('aria-label', 'Tool size');
         this.sizeSlider.min = '1';
         this.sizeSlider.max = '100';
         this.sizeSlider.value = String(this.engine.brushSize);

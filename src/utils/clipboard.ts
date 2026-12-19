@@ -17,7 +17,7 @@
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import { Layer } from '../engine/Layer.ts';
 import { SelectionTool } from '../engine/tools/SelectionTool.ts';
-import { shouldIgnoreCanvasShortcut } from '../ui/Modal.ts';
+import { isOverlayBlocking, shouldIgnoreCanvasShortcut } from '../ui/Modal.ts';
 import { NotificationManager } from '../ui/Notification.ts';
 import { decodeImageElement } from './imageIO.ts';
 import { importPsdFile } from './psd.ts';
@@ -464,23 +464,6 @@ function isTextEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-function isModalBlocking(): boolean {
-  if (typeof document === 'undefined') return false;
-  if (document.querySelector('dialog[open]')) return true;
-  const overlays = document.querySelectorAll('.modal-overlay');
-  for (const overlay of overlays) {
-    const el = overlay as HTMLElement;
-    const computedDisplay =
-      typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-        ? window.getComputedStyle(el).display
-        : el.style.display;
-    if (el.style.display !== 'none' && computedDisplay !== 'none') {
-      return true;
-    }
-  }
-  return false;
-}
-
 export interface ClipboardHandlerController {
   triggerPasteAction: (options?: { asNewLayer?: boolean }) => Promise<void>;
   dispose: () => void;
@@ -640,7 +623,7 @@ export function installClipboardAndDropHandlers(options: {
       shiftFromKeydown;
     pendingShiftPasteAt = 0;
 
-    if (isModalBlocking()) return;
+    if (isOverlayBlocking()) return;
 
     const dt = e.clipboardData;
     const inTextInput = isTextEditableTarget(e.target);
@@ -708,6 +691,7 @@ export function installClipboardAndDropHandlers(options: {
   };
 
   const onDragOver = (e: DragEvent) => {
+    if (isOverlayBlocking()) return;
     if (!e.dataTransfer) return;
     const types = Array.from(e.dataTransfer.types || []);
     if (types.includes('Files')) {
@@ -717,7 +701,7 @@ export function installClipboardAndDropHandlers(options: {
   };
 
   const onDrop = (e: DragEvent) => {
-    if (isModalBlocking()) return;
+    if (isOverlayBlocking()) return;
     const payload = extractClipboardPayload(e.dataTransfer);
     if (!payload) return;
     e.preventDefault();

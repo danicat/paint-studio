@@ -227,8 +227,7 @@ export class NotificationManager {
 
     const descEl = document.createElement('p');
     descEl.className = 'fatal-error-desc';
-    descEl.textContent =
-      'A critical error occurred in Paint Studio. The app has failed fast to prevent data corruption.';
+    descEl.textContent = 'Paint Studio stopped to protect your work.';
 
     overlay.appendChild(iconEl);
     overlay.appendChild(headingEl);

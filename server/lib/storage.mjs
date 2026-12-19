@@ -51,6 +51,13 @@ export const MIME_TYPES = {
 export const MAX_STAGE_BYTES = 50 * 1024 * 1024;
 export const MAX_STAGED_FILES = 64;
 
+export const ANTIGRAVITY_WORKTREES_DIR = path.join(
+  os.homedir(),
+  '.gemini',
+  'antigravity',
+  'worktrees'
+);
+
 const BLOCKED_SYSTEM_PREFIXES = [
   '/etc',
   '/private/etc',
@@ -75,7 +82,19 @@ const BLOCKED_WINDOWS_ROOT_DIRS = [
   'recovery',
 ];
 
-const BLOCKED_HOME_SUBDIRS = ['.ssh', '.gnupg', '.aws', '.kube', '.docker'];
+const BLOCKED_CREDENTIAL_SEGMENTS = new Set([
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcp',
+  '.git-credentials',
+  '.netrc',
+  '.npmrc',
+  'keychains',
+]);
 
 export function createAppError(message, statusCode = 400) {
   const err = new Error(message);
@@ -105,7 +124,7 @@ export function resolveDataDir(argv = process.argv.slice(2), env = process.env) 
     cliDataDir.trim() ||
     (env.PAINT_STUDIO_DATA_DIR || '').trim() ||
     (env.PLUGIN_DATA || '').trim() ||
-    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-paint-studio');
+    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'paint-studio');
 
   const resolved = path.resolve(expandInputPath(rawDir));
   fs.mkdirSync(resolved, { recursive: true });
@@ -133,15 +152,6 @@ export function expandInputPath(rawPath, homeDir = os.homedir()) {
   return trimmed;
 }
 
-export function parseFileUriOrPath(raw, homeDir = os.homedir()) {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  try {
-    return path.resolve(expandInputPath(raw, homeDir));
-  } catch {
-    return null;
-  }
-}
-
 function normalizeForPrefixCheck(p) {
   return p.replace(/\\/g, '/').toLowerCase();
 }
@@ -161,6 +171,84 @@ function isWindowsBlockedPath(rawPath) {
   return BLOCKED_WINDOWS_ROOT_DIRS.includes(firstSegment);
 }
 
+function resolveWithDeepestExistingAncestorInternal(targetPath, depth) {
+  let current = path.resolve(targetPath);
+  const tail = [];
+
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      if (depth < 40) {
+        let lstat = null;
+        try {
+          lstat = fs.lstatSync(current);
+        } catch {
+          lstat = null;
+        }
+        if (lstat && lstat.isSymbolicLink()) {
+          try {
+            const linkTarget = fs.readlinkSync(current);
+            const resolvedLink = path.resolve(path.dirname(current), linkTarget);
+            const combined = tail.length > 0 ? path.join(resolvedLink, ...tail.reverse()) : resolvedLink;
+            return resolveWithDeepestExistingAncestorInternal(combined, depth + 1);
+          } catch {
+            // Fall through to ancestor walk
+          }
+        }
+      }
+
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(targetPath);
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+export function resolveWithDeepestExistingAncestor(targetPath) {
+  return resolveWithDeepestExistingAncestorInternal(targetPath, 0);
+}
+
+export function assertNoDanglingSymlinkInChain(candidatePath) {
+  let current = path.resolve(candidatePath);
+  while (true) {
+    const lstat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (lstat && lstat.isSymbolicLink()) {
+      try {
+        fs.realpathSync(current);
+      } catch {
+        throw createAppError(
+          `Access denied: target path "${candidatePath}" traverses a dangling symlink.`,
+          403
+        );
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    current = parent;
+  }
+}
+
+function hasBlockedCredentialSegment(normalizedPath) {
+  const segments = normalizedPath.split('/').filter(Boolean);
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (BLOCKED_CREDENTIAL_SEGMENTS.has(seg)) {
+      return true;
+    }
+    if (seg === '.config' && segments[i + 1] === 'gcloud') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, homeDir = os.homedir() } = {}) {
   if (typeof candidatePath !== 'string' || !candidatePath.trim()) {
     return true;
@@ -172,9 +260,7 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
 
   const candidates = new Set([path.resolve(candidatePath)]);
   try {
-    if (fs.existsSync(candidatePath)) {
-      candidates.add(fs.realpathSync(candidatePath));
-    }
+    candidates.add(resolveWithDeepestExistingAncestor(candidatePath));
   } catch {
     // Keep lexical candidate
   }
@@ -209,6 +295,9 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
       return true;
     }
     const lowerCandidate = normalizeForPrefixCheck(candidate).replace(/\/+$/, '') || '/';
+    if (hasBlockedCredentialSegment(lowerCandidate)) {
+      return true;
+    }
     for (const prefix of BLOCKED_SYSTEM_PREFIXES) {
       const lowerPrefix = normalizeForPrefixCheck(prefix).replace(/\/+$/, '');
       if (lowerCandidate === lowerPrefix || lowerCandidate.startsWith(`${lowerPrefix}/`)) {
@@ -220,21 +309,223 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
         return true;
       }
     }
-    for (const subdir of BLOCKED_HOME_SUBDIRS) {
-      for (const h of [resolvedHome, realHome]) {
-        const blocked = path.join(h, subdir);
-        const lowerBlocked = normalizeForPrefixCheck(blocked).replace(/\/+$/, '');
-        if (lowerCandidate === lowerBlocked || lowerCandidate.startsWith(`${lowerBlocked}/`)) {
-          return true;
-        }
-      }
-    }
   }
 
   return false;
 }
 
-export const ENV_ALLOWED_ROOTS = 'AGY_PAINT_STUDIO_ALLOWED_ROOTS';
+export function validateRelativeTarget(rawTarget) {
+  if (typeof rawTarget !== 'string' || !rawTarget.trim()) {
+    throw createAppError('Target path must be a non-empty relative path.', 400);
+  }
+  const trimmed = rawTarget.trim();
+  if (trimmed.includes('\0')) {
+    throw createAppError('Invalid target path: null byte detected.', 400);
+  }
+  if (
+    trimmed.startsWith('file://') ||
+    trimmed === '~' ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('~\\')
+  ) {
+    throw createAppError('Invalid target path: must be a relative path within the workspace.', 400);
+  }
+  if (
+    path.isAbsolute(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    throw createAppError('Invalid target path: absolute paths are not allowed.', 400);
+  }
+  const segments = trimmed.split(/[/\\]+/);
+  for (const segment of segments) {
+    if (segment === '..') {
+      throw createAppError('Invalid target path: parent directory traversal ("..") is not allowed.', 400);
+    }
+  }
+  const normalized = path.normalize(trimmed);
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith(`..${path.sep}`)) {
+    throw createAppError('Invalid target path: must point to a file inside the workspace.', 400);
+  }
+  return normalized;
+}
+
+function readGitBranch(gitDir) {
+  try {
+    const headPath = path.join(gitDir, 'HEAD');
+    const rawHead = fs.readFileSync(headPath, 'utf-8').trim();
+    if (!rawHead) return '';
+    if (rawHead.startsWith('ref:')) {
+      const ref = rawHead.slice('ref:'.length).trim();
+      if (ref.startsWith('refs/heads/')) {
+        return ref.slice('refs/heads/'.length);
+      }
+      return ref;
+    }
+    return rawHead.slice(0, 7);
+  } catch {
+    return '';
+  }
+}
+
+export function detectGitWorktree(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) {
+    return null;
+  }
+
+  let current;
+  try {
+    const resolved = path.resolve(dirPath);
+    if (!fs.existsSync(resolved)) {
+      return null;
+    }
+    const real = fs.realpathSync(resolved);
+    const st = fs.statSync(real);
+    current = st.isDirectory() ? real : path.dirname(real);
+  } catch {
+    return null;
+  }
+
+  while (true) {
+    const dotGitPath = path.join(current, '.git');
+    let dotGitStat = null;
+    try {
+      dotGitStat = fs.lstatSync(dotGitPath);
+    } catch {
+      dotGitStat = null;
+    }
+
+    if (dotGitStat) {
+      if (dotGitStat.isDirectory()) {
+        return {
+          kind: 'primary',
+          repo: path.basename(current),
+          branch: readGitBranch(dotGitPath),
+        };
+      }
+
+      if (dotGitStat.isFile()) {
+        let rawContent = '';
+        try {
+          rawContent = fs.readFileSync(dotGitPath, 'utf-8');
+        } catch {
+          return null;
+        }
+        const match = rawContent.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+        if (!match) {
+          return null;
+        }
+        const gitDir = path.resolve(current, match[1]);
+        const branch = readGitBranch(gitDir);
+
+        let repo = path.basename(current);
+        const commonDirPath = path.join(gitDir, 'commondir');
+        let resolvedCommonDir = null;
+        if (fs.existsSync(commonDirPath)) {
+          try {
+            const rawCommon = fs.readFileSync(commonDirPath, 'utf-8').trim();
+            if (rawCommon) {
+              resolvedCommonDir = path.resolve(gitDir, rawCommon);
+            }
+          } catch {
+            resolvedCommonDir = null;
+          }
+        } else if (path.basename(path.dirname(gitDir)) === 'worktrees') {
+          resolvedCommonDir = path.dirname(path.dirname(gitDir));
+        }
+
+        if (resolvedCommonDir) {
+          const commonBase = path.basename(resolvedCommonDir);
+          if (commonBase === '.git') {
+            repo = path.basename(path.dirname(resolvedCommonDir));
+          } else {
+            repo = commonBase.replace(/\.git$/, '');
+          }
+        }
+
+        return {
+          kind: 'linked',
+          repo,
+          branch,
+        };
+      }
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+export function validateWorkspacePath(rawWorkspace, { env = process.env } = {}) {
+  if (typeof rawWorkspace !== 'string' || !rawWorkspace.trim()) {
+    throw createAppError('Workspace directory path is required.', 400);
+  }
+
+  const resolved = path.resolve(expandInputPath(rawWorkspace));
+  if (isBlockedSystemPath(resolved, { rejectBareHome: true })) {
+    throw createAppError(
+      `Access denied: workspace directory "${resolved}" cannot be a protected system root or bare home directory.`,
+      403
+    );
+  }
+
+  if (!fs.existsSync(resolved)) {
+    throw createAppError(`Workspace directory does not exist: "${resolved}"`, 400);
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isDirectory()) {
+    throw createAppError(`Workspace path is not a directory: "${resolved}"`, 400);
+  }
+
+  const realDir = fs.realpathSync(resolved);
+  if (isBlockedSystemPath(realDir, { rejectBareHome: true })) {
+    throw createAppError(
+      `Access denied: resolved workspace directory "${realDir}" cannot be a protected system root or bare home directory.`,
+      403
+    );
+  }
+
+  const envRoots = parseEnvAllowedRoots(env);
+  if (envRoots.length > 0) {
+    const permittedRoots = new Set();
+    const addPermitted = (dir) => {
+      const res = path.resolve(dir);
+      permittedRoots.add(res);
+      try {
+        if (fs.existsSync(res)) {
+          permittedRoots.add(fs.realpathSync(res));
+        }
+      } catch {
+        // Keep lexical path
+      }
+    };
+    for (const root of envRoots) {
+      addPermitted(root);
+    }
+    addPermitted(ANTIGRAVITY_WORKTREES_DIR);
+
+    const allowed = Array.from(permittedRoots).some(
+      (root) => realDir === root || realDir.startsWith(root + path.sep)
+    );
+    if (!allowed) {
+      throw createAppError(
+        `Access denied: workspace directory "${realDir}" is outside PAINT_STUDIO_ALLOWED_ROOTS.`,
+        403
+      );
+    }
+  }
+
+  return {
+    workspaceDir: realDir,
+    worktree: detectGitWorktree(realDir),
+  };
+}
+
+export const ENV_ALLOWED_ROOTS = 'PAINT_STUDIO_ALLOWED_ROOTS';
 
 export function parseEnvAllowedRoots(env = process.env) {
   const raw = typeof env?.[ENV_ALLOWED_ROOTS] === 'string' ? env[ENV_ALLOWED_ROOTS].trim() : '';
@@ -243,7 +534,12 @@ export function parseEnvAllowedRoots(env = process.env) {
   for (const entry of raw.split(path.delimiter)) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
-    const parsed = parseFileUriOrPath(trimmed) || path.resolve(expandInputPath(trimmed));
+    let parsed;
+    try {
+      parsed = path.resolve(expandInputPath(trimmed));
+    } catch {
+      continue;
+    }
     if (!parsed || isBlockedSystemPath(parsed, { rejectBareHome: true })) continue;
     out.push(parsed);
   }
@@ -251,12 +547,8 @@ export function parseEnvAllowedRoots(env = process.env) {
 }
 
 export function buildAllowedFilesystemRoots({
-  dataDir = null,
-  stagedDir = null,
-  workspaceRoots = [],
   workspaceDir = null,
-  explicitRoots = [],
-  explicitFiles = [],
+  extraDirs = [],
 } = {}) {
   const roots = new Set();
   const addRoot = (dirPath) => {
@@ -280,41 +572,9 @@ export function buildAllowedFilesystemRoots({
     }
   };
 
-  if (dataDir) addRoot(dataDir);
-  if (stagedDir) addRoot(stagedDir);
-
-  const envAllowedRoots = parseEnvAllowedRoots();
-  if (envAllowedRoots.length > 0) {
-    for (const root of envAllowedRoots) {
-      addRoot(root);
-    }
-  } else {
-    if (process.env.WORKSPACE_ROOT) {
-      addRoot(process.env.WORKSPACE_ROOT);
-    }
-    if (workspaceDir) {
-      addRoot(workspaceDir);
-    }
-    for (const root of workspaceRoots) {
-      addRoot(root);
-    }
-    for (const root of explicitRoots) {
-      addRoot(root);
-    }
-  }
-
-  const allowedFiles = new Set();
-  for (const filePath of explicitFiles) {
-    if (typeof filePath !== 'string' || !filePath.trim()) continue;
-    const resolved = path.resolve(filePath);
-    allowedFiles.add(resolved);
-    try {
-      if (fs.existsSync(resolved)) {
-        allowedFiles.add(fs.realpathSync(resolved));
-      }
-    } catch {
-      // Keep lexical path
-    }
+  if (workspaceDir) addRoot(workspaceDir);
+  for (const dir of extraDirs) {
+    addRoot(dir);
   }
 
   const allowedRoots = Array.from(roots);
@@ -322,10 +582,8 @@ export function buildAllowedFilesystemRoots({
     allowedRoots.some(
       (root) => candidate === root || candidate.startsWith(root + path.sep)
     );
-  const isPathAllowed = (candidate) =>
-    isWithinAllowedRoot(candidate) || allowedFiles.has(candidate);
 
-  return { allowedRoots, allowedFiles: Array.from(allowedFiles), isWithinAllowedRoot, isPathAllowed };
+  return { allowedRoots, isWithinAllowedRoot };
 }
 
 export function validateTargetPath(
@@ -373,12 +631,171 @@ export function validateTargetPath(
 
   if (!isAllowedFn(targetPath)) {
     throw createAppError(
-      `Access denied: target path "${targetPath}" is outside allowed workspace and plugin data directories.`,
+      `Access denied: target path "${targetPath}" is outside allowed directories.`,
       403
     );
   }
 
   return { ext };
+}
+
+export function resolveReadableFile(
+  rawPath,
+  {
+    workspaceDir,
+    extraAllowedDirs = [],
+    allowedExtensions = ALLOWED_READ_EXTENSIONS,
+    maxBytes = MAX_STAGE_BYTES,
+  } = {}
+) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+    throw createAppError('Workspace directory is required to read files.', 400);
+  }
+
+  const { isWithinAllowedRoot } = buildAllowedFilesystemRoots({
+    workspaceDir,
+    extraDirs: extraAllowedDirs,
+  });
+
+  const expanded = expandInputPath(rawPath, os.homedir());
+  const targetPath = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(workspaceDir, expanded);
+
+  // Validate lexical invariants (extension, null bytes, .system_generated, blocked system paths)
+  validateTargetPath(targetPath, () => true, {
+    allowedExtensions,
+    forbidAllSystemGenerated: false,
+  });
+
+  // Reject dangling symlinks before checking existence
+  assertNoDanglingSymlinkInChain(targetPath);
+
+  // Confine via deepest existing ancestor before existence check so outside paths return 403
+  const preResolved = resolveWithDeepestExistingAncestor(targetPath);
+  const { ext } = validateTargetPath(preResolved, isWithinAllowedRoot, {
+    allowedExtensions,
+    forbidAllSystemGenerated: false,
+  });
+
+  const lstat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!lstat) {
+    const notFound = createAppError(`File not found: "${targetPath}"`, 404);
+    notFound.filePath = targetPath;
+    throw notFound;
+  }
+
+  let realPath;
+  try {
+    realPath = fs.realpathSync(targetPath);
+  } catch {
+    throw createAppError(`Access denied: dangling symlink "${targetPath}".`, 403);
+  }
+
+  const { ext: realExt } = validateTargetPath(realPath, isWithinAllowedRoot, {
+    allowedExtensions,
+    forbidAllSystemGenerated: false,
+  });
+
+  const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    throw createAppError(`Path is not a regular file: "${targetPath}"`, 400);
+  }
+  if (stat.size > maxBytes) {
+    throw createAppError(
+      `File "${targetPath}" exceeds maximum allowed size of ${maxBytes} bytes.`,
+      413
+    );
+  }
+
+  const effectiveExt = realExt || ext;
+  return {
+    path: realPath,
+    requestedPath: targetPath,
+    name: path.basename(realPath),
+    ext: effectiveExt,
+    mimeType: MIME_TYPES[effectiveExt] || 'application/octet-stream',
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+  };
+}
+
+export function resolveWritableFile(
+  rawPath,
+  {
+    workspaceDir,
+    allowedExtensions = ALLOWED_SAVE_EXTENSIONS,
+  } = {}
+) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+    throw createAppError('Workspace directory is required to save files.', 400);
+  }
+
+  // Strictly confine user saves to workspaceDir only (never plugin dataDir or stagedDir)
+  const { isWithinAllowedRoot } = buildAllowedFilesystemRoots({
+    workspaceDir,
+  });
+
+  const expanded = expandInputPath(rawPath, os.homedir());
+  const targetPath = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(workspaceDir, expanded);
+
+  // Validate lexical invariants first (extension, null bytes, .system_generated, blocked system/credential paths)
+  validateTargetPath(targetPath, () => true, {
+    allowedExtensions,
+    forbidAllSystemGenerated: true,
+  });
+
+  // Reject any dangling symlink at target or in any ancestor chain BEFORE mkdirSync
+  assertNoDanglingSymlinkInChain(targetPath);
+
+  // Resolve deepest existing ancestor BEFORE mkdirSync
+  const preResolvedTarget = resolveWithDeepestExistingAncestor(targetPath);
+  if (isBlockedSystemPath(preResolvedTarget)) {
+    throw createAppError(
+      `Access denied: resolved target path "${preResolvedTarget}" is inside a protected system directory.`,
+      403
+    );
+  }
+  const { ext } = validateTargetPath(preResolvedTarget, isWithinAllowedRoot, {
+    allowedExtensions,
+    forbidAllSystemGenerated: true,
+  });
+
+  const targetDir = path.dirname(targetPath);
+  const preResolvedDir = resolveWithDeepestExistingAncestor(targetDir);
+  if (isBlockedSystemPath(preResolvedDir) || !isWithinAllowedRoot(preResolvedDir)) {
+    throw createAppError(
+      `Access denied: resolved target directory "${preResolvedDir}" is outside workspace directory.`,
+      403
+    );
+  }
+
+  const existingLstat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (existingLstat && existingLstat.isSymbolicLink()) {
+    let realExisting;
+    try {
+      realExisting = fs.realpathSync(targetPath);
+    } catch {
+      throw createAppError(`Access denied: target path "${targetPath}" is a dangling symlink.`, 403);
+    }
+    if (isBlockedSystemPath(realExisting) || !isWithinAllowedRoot(realExisting)) {
+      throw createAppError(
+        `Access denied: existing target symlink "${realExisting}" is outside workspace directory.`,
+        403
+      );
+    }
+  }
+
+  return {
+    path: targetPath,
+    resolvedPath: preResolvedTarget,
+    targetDir,
+    filename: path.basename(targetPath),
+    ext,
+    isWithinAllowedRoot,
+  };
 }
 
 export function validateSingleSegmentFilename(filename, allowedExtensions = ALLOWED_READ_EXTENSIONS) {
@@ -417,6 +834,11 @@ export function writeAtomicSecureFile(filePath, content, encoding = undefined) {
     } else {
       fs.writeFileSync(tmpPath, content, { mode: 0o600 });
     }
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort on platforms without POSIX chmod
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -431,8 +853,6 @@ export function writeAtomicSecureFile(filePath, content, encoding = undefined) {
 }
 
 const DEFAULT_PREFERENCES = Object.freeze({
-  lastWorkspace: null,
-  lastSaveDirectory: null,
   lastSaveBasename: null,
   lastFormat: null,
   brushSize: null,
@@ -441,7 +861,6 @@ const DEFAULT_PREFERENCES = Object.freeze({
   secondaryColor: null,
   theme: 'host',
   canvasPreset: '800x600',
-  autosaveDraft: true,
   recentFiles: [],
 });
 
@@ -472,8 +891,37 @@ export class PreferencesStore {
       );
     }
     return {
-      ...DEFAULT_PREFERENCES,
-      ...parsed,
+      lastSaveBasename:
+        typeof parsed.lastSaveBasename === 'string' && parsed.lastSaveBasename.trim()
+          ? parsed.lastSaveBasename.trim().slice(0, 128)
+          : DEFAULT_PREFERENCES.lastSaveBasename,
+      lastFormat: ['psd', 'png', 'jpg', 'webp'].includes(parsed.lastFormat)
+        ? parsed.lastFormat
+        : DEFAULT_PREFERENCES.lastFormat,
+      brushSize:
+        typeof parsed.brushSize === 'number' && Number.isFinite(parsed.brushSize)
+          ? parsed.brushSize
+          : DEFAULT_PREFERENCES.brushSize,
+      brushOpacity:
+        typeof parsed.brushOpacity === 'number' && Number.isFinite(parsed.brushOpacity)
+          ? parsed.brushOpacity
+          : DEFAULT_PREFERENCES.brushOpacity,
+      primaryColor:
+        typeof parsed.primaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.primaryColor)
+          ? parsed.primaryColor
+          : DEFAULT_PREFERENCES.primaryColor,
+      secondaryColor:
+        typeof parsed.secondaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.secondaryColor)
+          ? parsed.secondaryColor
+          : DEFAULT_PREFERENCES.secondaryColor,
+      theme: ['host', 'light', 'dark'].includes(parsed.theme)
+        ? parsed.theme
+        : DEFAULT_PREFERENCES.theme,
+      canvasPreset: ['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'].includes(
+        parsed.canvasPreset
+      )
+        ? parsed.canvasPreset
+        : DEFAULT_PREFERENCES.canvasPreset,
       recentFiles: Array.isArray(parsed.recentFiles)
         ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
         : [],
@@ -487,34 +935,6 @@ export class PreferencesStore {
     const current = this.read();
     const next = { ...current };
 
-    if ('lastWorkspace' in patch) {
-      if (typeof patch.lastWorkspace === 'string' && patch.lastWorkspace.trim()) {
-        const resolvedWs = path.resolve(expandInputPath(patch.lastWorkspace));
-        if (isBlockedSystemPath(resolvedWs, { rejectBareHome: true })) {
-          throw createAppError(
-            `Access denied: lastWorkspace "${resolvedWs}" cannot be a protected system root or bare home directory.`,
-            403
-          );
-        }
-        next.lastWorkspace = resolvedWs;
-      } else {
-        next.lastWorkspace = null;
-      }
-    }
-    if ('lastSaveDirectory' in patch) {
-      if (typeof patch.lastSaveDirectory === 'string' && patch.lastSaveDirectory.trim()) {
-        const resolvedSaveDir = path.resolve(expandInputPath(patch.lastSaveDirectory));
-        if (isBlockedSystemPath(resolvedSaveDir, { rejectBareHome: true })) {
-          throw createAppError(
-            `Access denied: lastSaveDirectory "${resolvedSaveDir}" cannot be a protected system root or bare home directory.`,
-            403
-          );
-        }
-        next.lastSaveDirectory = resolvedSaveDir;
-      } else {
-        next.lastSaveDirectory = null;
-      }
-    }
     if ('lastSaveBasename' in patch) {
       next.lastSaveBasename =
         typeof patch.lastSaveBasename === 'string' && patch.lastSaveBasename.trim()
@@ -580,13 +1000,6 @@ export class PreferencesStore {
         throw createAppError(`Invalid canvasPreset "${patch.canvasPreset}".`, 400);
       }
     }
-    if ('autosaveDraft' in patch) {
-      if (typeof patch.autosaveDraft === 'boolean') {
-        next.autosaveDraft = patch.autosaveDraft;
-      } else {
-        throw createAppError('Invalid autosaveDraft: expected boolean.', 400);
-      }
-    }
     if ('addRecentFile' in patch && typeof patch.addRecentFile === 'string' && patch.addRecentFile.trim()) {
       const file = path.resolve(patch.addRecentFile.trim());
       next.recentFiles = [file, ...current.recentFiles.filter((f) => f !== file)].slice(0, 10);
@@ -594,91 +1007,6 @@ export class PreferencesStore {
 
     writeAtomicSecureFile(this.filePath, JSON.stringify(next, null, 2), 'utf-8');
     return next;
-  }
-}
-
-export class DraftStore {
-  constructor(dataDir) {
-    this.draftDir = path.join(dataDir, 'draft');
-    this.psdPath = path.join(this.draftDir, 'current.psd');
-    this.metaPath = path.join(this.draftDir, 'meta.json');
-    fs.mkdirSync(this.draftDir, { recursive: true });
-  }
-
-  save(buffer, { documentName = null } = {}) {
-    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-      throw createAppError('Cannot save empty draft payload.', 400);
-    }
-    if (buffer.length > MAX_STAGE_BYTES) {
-      throw createAppError(
-        `Draft payload exceeds maximum allowed size of ${MAX_STAGE_BYTES} bytes.`,
-        413
-      );
-    }
-
-    const meta = {
-      updatedAt: new Date().toISOString(),
-      size: buffer.length,
-      documentName:
-        typeof documentName === 'string' && documentName.trim()
-          ? documentName.trim().slice(0, 128)
-          : null,
-    };
-
-    writeAtomicSecureFile(this.psdPath, buffer);
-    writeAtomicSecureFile(this.metaPath, JSON.stringify(meta, null, 2), 'utf-8');
-    return meta;
-  }
-
-  getMeta() {
-    if (!fs.existsSync(this.psdPath)) {
-      return null;
-    }
-    const stat = fs.statSync(this.psdPath);
-    if (!stat.isFile() || stat.size === 0) {
-      return null;
-    }
-    let meta = {
-      updatedAt: new Date(stat.mtimeMs).toISOString(),
-      size: stat.size,
-      documentName: null,
-    };
-    if (fs.existsSync(this.metaPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(this.metaPath, 'utf-8'));
-        if (parsed && typeof parsed === 'object') {
-          meta = {
-            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : meta.updatedAt,
-            size: stat.size,
-            documentName: typeof parsed.documentName === 'string' ? parsed.documentName : null,
-          };
-        }
-      } catch {
-        // Use stat-derived metadata if meta.json is missing/unreadable
-      }
-    }
-    return meta;
-  }
-
-  read() {
-    const meta = this.getMeta();
-    if (!meta) {
-      throw createAppError('No saved canvas draft found.', 404);
-    }
-    const buffer = fs.readFileSync(this.psdPath);
-    return {
-      buffer,
-      meta,
-      filePath: this.psdPath,
-    };
-  }
-
-  clear() {
-    for (const file of [this.psdPath, this.metaPath]) {
-      if (fs.existsSync(file)) {
-        fs.unlinkSync(file);
-      }
-    }
   }
 }
 
@@ -743,7 +1071,13 @@ export class StagedStore {
       const ext = path.extname(entry.name).toLowerCase();
       if (!ALLOWED_READ_EXTENSIONS.has(ext)) continue;
       const filePath = path.join(this.stagedDir, entry.name);
-      const stat = fs.statSync(filePath);
+      let stat;
+      try {
+        stat = fs.statSync(filePath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') continue;
+        throw err;
+      }
       items.push({
         stagedId: entry.name,
         resourceUri: `paint-studio://staged/${encodeURIComponent(entry.name)}`,
@@ -785,7 +1119,34 @@ export class StagedStore {
   }
 }
 
-export function listBrowseDirectory(dirPath, isWithinAllowedRoot) {
+export function listBrowseDirectory(dirPath, workspaceRoot) {
+  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) {
+    throw createAppError('Workspace root is required to browse files.', 400);
+  }
+
+  const resolvedRoot = path.resolve(expandInputPath(workspaceRoot));
+  if (isBlockedSystemPath(resolvedRoot, { rejectBareHome: true })) {
+    throw createAppError(
+      `Access denied: workspace root "${resolvedRoot}" is a protected system directory.`,
+      403
+    );
+  }
+  if (!fs.existsSync(resolvedRoot)) {
+    throw createAppError(`Workspace directory not found: "${resolvedRoot}"`, 404);
+  }
+  const hardRootReal = fs.realpathSync(resolvedRoot);
+  if (isBlockedSystemPath(hardRootReal, { rejectBareHome: true })) {
+    throw createAppError(
+      `Access denied: workspace root "${hardRootReal}" is a protected system directory.`,
+      403
+    );
+  }
+  const isWithinAllowedRoot = (candidate) =>
+    candidate === hardRootReal ||
+    candidate.startsWith(hardRootReal + path.sep) ||
+    candidate === resolvedRoot ||
+    candidate.startsWith(resolvedRoot + path.sep);
+
   const resolved = path.resolve(expandInputPath(dirPath));
   if (!isWithinAllowedRoot(resolved)) {
     throw createAppError(
@@ -797,7 +1158,10 @@ export function listBrowseDirectory(dirPath, isWithinAllowedRoot) {
     throw createAppError(`Directory not found: "${resolved}"`, 404);
   }
   const realDir = fs.realpathSync(resolved);
-  if (!isWithinAllowedRoot(realDir)) {
+  const isWithinRealCeiling = (candidate) =>
+    candidate === hardRootReal || candidate.startsWith(hardRootReal + path.sep);
+
+  if (!isWithinRealCeiling(realDir) || isBlockedSystemPath(realDir, { rejectBareHome: true })) {
     throw createAppError(
       `Access denied: resolved directory "${realDir}" is outside allowed filesystem roots.`,
       403
@@ -823,7 +1187,7 @@ export function listBrowseDirectory(dirPath, isWithinAllowedRoot) {
     } catch {
       continue;
     }
-    if (!isWithinAllowedRoot(realEntry)) {
+    if (!isWithinRealCeiling(realEntry) || isBlockedSystemPath(realEntry)) {
       continue;
     }
     let entryStat;
@@ -861,7 +1225,11 @@ export function listBrowseDirectory(dirPath, isWithinAllowedRoot) {
 
   const parentCandidate = path.dirname(realDir);
   const parentDir =
-    parentCandidate !== realDir && isWithinAllowedRoot(parentCandidate) ? parentCandidate : null;
+    realDir !== hardRootReal &&
+    parentCandidate !== realDir &&
+    isWithinRealCeiling(parentCandidate)
+      ? parentCandidate
+      : null;
 
   return {
     currentDir: realDir,

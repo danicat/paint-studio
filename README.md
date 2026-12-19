@@ -1,8 +1,8 @@
 <img src="assets/logo.svg" alt="Paint Studio logo" width="56" height="56" />
 
-# Paint Studio (`agy-paint-studio`)
+# Paint Studio (`paint-studio`)
 
-Paint Studio is an Antigravity side-pane MCP App for multi-layer drawing, PSD editing, and Gemini image edits.
+Paint Studio is exclusively an Antigravity side-pane (`aux_pane`) MCP App for multi-layer drawing, PSD editing, and Gemini image edits.
 
 ## Install and quickstart
 
@@ -11,7 +11,7 @@ Paint Studio ships with a prebuilt single-file UI (`dist/index.html`) and bundle
 ### Install with Antigravity CLI
 
 ```bash
-agy plugin install https://github.com/danicat/agy-paint-studio
+agy plugin install https://github.com/danicat/paint-studio
 ```
 
 ### Install manually
@@ -19,16 +19,17 @@ agy plugin install https://github.com/danicat/agy-paint-studio
 Clone the repository into your global or workspace plugins folder:
 
 ```bash
-git clone https://github.com/danicat/agy-paint-studio.git ~/.gemini/config/plugins/agy-paint-studio
+git clone https://github.com/danicat/paint-studio.git ~/.gemini/config/plugins/paint-studio
 ```
 
-For project-only use, place the folder at `.agents/plugins/agy-paint-studio` in your repository root.
+For project-only use, place the folder at `.agents/plugins/paint-studio` in your repository root.
 
 ### Launch in a conversation
 
 1. Open **Customizations** in the left sidebar (or run `/plugin` in chat) and make sure **Paint Studio** is enabled.
-2. Click **+** in the side pane and choose **Paint Studio**, or ask your agent to open it with `open_paint_studio`.
-3. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG or marquee selection with your coding agent.
+2. Click **+** in the side pane and choose **Paint Studio**, or ask your agent to open it with `open_paint_studio` (passing `workspace` and an optional `target` file path). If you open Paint Studio directly from the side pane, click **Connect Workspace** to bind it to your conversation's active repository or Git worktree.
+3. On first launch, complete the **Configure AI support** screen to connect Google Cloud ADC or a Gemini API key.
+4. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG or marquee selection with your coding agent.
 
 Paint Studio ships with zero bundled skills and no `/paint-studio` slash launcher. The `open_paint_studio` tool lives directly on the MCP server.
 
@@ -40,33 +41,53 @@ Paint Studio uses a four-zone layout built to fit narrow side panes (`380px` to 
 
 1. **Top bar**: Pastel app logo, active filename, and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Layers, Save (`⌘S`), Fullscreen (when supported by the host), and Settings (`⌘,`).
 2. **Tool strip**: Active tool size, opacity, quick color swatches, and a toggle (`R`) for the collapsible **Local Gemini Refine** strip.
-3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save & Export** with a workspace folder picker.
+3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save** inside the bound workspace.
 4. **Agent Dock**: Bottom bar dedicated to the coding agent. It shows a live `Canvas` PNG thumbnail chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send a plain-text envelope (`File:`, `Resource:`, `Target:`) right away without clearing attached items.
 
 ---
 
-## Configuration
+## Configuration and auth
 
-Settings follow a strict three-layer split so credentials stay outside the UI iframe:
+Paint Studio keeps credentials outside the browser iframe and binds each tab to the active conversation's workspace:
 
-| Layer | Stored in | What it controls |
+| Area | Stored in | What it controls |
 | :--- | :--- | :--- |
-| **Environment (read-only)** | `mcp_config.json` `env` or shell ADC | Gemini auth provider, GCP project, and refinement model (`Settings` shows live detected status and never edits keys). |
-| **Workspace** | Settings (`⌘,`) and Save drawer | Default export folder (via folder picker), default new canvas size, and automatic unsaved draft recovery (`${PLUGIN_DATA}/draft/`). |
-| **Local UI** | `${PLUGIN_DATA}/preferences.json` | Theme (`Follow Host`, `Light`, `Dark`), brush size, opacity, foreground and background colors, and recent files. |
+| **AI Authentication** | `${PLUGIN_DATA}/.env` (`0600`) | Gemini backend (`Enterprise / ADC` or `API Key`), GCP project, location, and optional `MODEL` override. Managed through **Configure AI support** or the `setup auth` CLI. |
+| **Workspace binding** | Active conversation (`open_paint_studio`) | Scopes file browsing and saving strictly to the bound repository or linked Git worktree (`workspace` and optional `target`). Closing the side pane opens a clean blank canvas next time. |
+| **Local UI** | `${PLUGIN_DATA}/preferences.json` | Theme (`Follow Host`, `Light`, `Dark`), default new canvas size, brush size, opacity, foreground and background colors, and recent files. |
 
-### Optional Gemini image refinement auth
+### Connect Workspace handshake
 
-Local refinement calls `gemini-3.1-flash-lite-image` using either a Gemini API key or Google Cloud Application Default Credentials (ADC). Set `MODEL` to override the model name.
+Paint Studio never falls back to a global folder or last-used repository. When opened without an explicit workspace path, the canvas shows a **Connect Workspace** card. Clicking **Connect Workspace** sends a bind request to your coding agent, which calls `open_paint_studio` with your conversation's active workspace (or linked Git worktree) and `bind_token` so the tab binds in place.
+
+### Gemini image refinement auth
+
+Local refinement calls Nano Banana 2 Lite (`gemini-3.1-flash-lite-image`) using credentials from `${PLUGIN_DATA}/.env` (mode `0600`). Set `MODEL` in `.env` to override the model name.
+
+* **First launch:** Paint Studio opens the two-tab **Configure AI support** screen whenever credentials are missing:
+  * **Enterprise / ADC:** Enter your Google Cloud Project ID and Location (default `global`), click **Save**, run **Test** to verify access, then click **Continue**.
+  * **API Key:** Copy the `${PLUGIN_DATA}/.env` path, add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-key>` locally (keys are never entered in the UI or chat), click **Refresh**, then click **Continue**.
+* **Update anytime:** Open **Settings (`⌘,`) -> AI Authentication -> Configure AI support**.
+
+### Cross-platform CLI (`setup auth`)
+
+Configure or check `${PLUGIN_DATA}/.env` from any terminal with `node dist/server.mjs setup auth` (or `paint-studio setup auth` when installed as a bin):
 
 ```bash
-# Option A: Gemini API key (Google AI Studio)
-export GEMINI_API_KEY="your-gemini-api-key"
+# Print the resolved ${PLUGIN_DATA}/.env path
+node dist/server.mjs setup auth --path
 
-# Option B: Google Cloud Vertex AI (ADC)
-gcloud auth application-default login
-export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
-export GOOGLE_CLOUD_LOCATION="global"
+# Check status without printing secrets (exits 0 when configured, 1 otherwise)
+node dist/server.mjs setup auth --check
+
+# Create a mode-0600 .env template if missing
+node dist/server.mjs setup auth --init
+
+# Configure Google Cloud ADC (Enterprise)
+node dist/server.mjs setup auth --enterprise your-gcp-project-id --location global
+
+# Prompt on a TTY with hidden input and save an API key (sets GOOGLE_GENAI_USE_ENTERPRISE=false)
+node dist/server.mjs setup auth --set-secret GEMINI_API_KEY
 ```
 
 ---
@@ -88,7 +109,7 @@ export GOOGLE_CLOUD_LOCATION="global"
 | `⌘Z` / `⇧⌘Z` | Undo / Redo (`Ctrl+Z` / `Ctrl+Y` also work) |
 | `⌘V` / `Ctrl+V` | Paste onto active layer (or drag and drop onto canvas) |
 | `⇧⌘V` / `Ctrl+Shift+V` | Paste image or selection as a new layer |
-| `⌘N` / `⌘O` | Canvas size & new blank canvas / Open file |
+| `⌘N` / `⌘O` | Canvas / Open file |
 | `⌘S` / `⇧⌘E` | Save PSD / Export image |
 | `⌘,` | Open Settings |
 | `⌘↵` / `⇧⌘↵` | Send to agent / Attach to next turn (in Agent Dock) |
@@ -99,16 +120,11 @@ export GOOGLE_CLOUD_LOCATION="global"
 
 Open the refine strip in Zone 2 (`R`), pick a preset or type a custom instruction, and click **Refine** (`Enter`). The refined image arrives as a new layer so your original drawing stays intact.
 
-| Preset | Output style |
+| Preset (`preset`) | Output style |
 | :--- | :--- |
-| **Beautify** | Turns rough sketches into finished illustrations |
-| **Notes** | Applies handwritten or typed redlines and removes markup |
-| **Watercolor** | Wet-on-wet watercolor on textured paper |
-| **Concept** | Digital concept art with dramatic lighting |
-| **Vector** | Clean geometric flat vector illustration |
-| **Pixel** | 16-bit sprite pixel art |
-| **3D Clay** | Studio-lit miniature clay sculpture |
-| **Anime** | Cel-shaded anime linework and shading |
+| **Polish Image** (`polish`) | Turns rough sketches into polished drawings without adding external elements |
+| **Watercolor** (`watercolor`) | Expressive watercolor illustration without adding backgrounds or extra elements |
+| **2D Anime** (`2d-anime`) | Cel-shaded 2D anime linework and shading without adding backgrounds or extra elements |
 
 ---
 
@@ -124,24 +140,26 @@ npm test
 agy plugin validate --strict .
 ```
 
-`npm run build` bundles the single-file UI (`dist/index.html`) and standalone Node MCP server (`dist/server.mjs`). For fast UI iteration, set `PAINT_STUDIO_APP_HTML=/path/to/dist/index.html`. After rebuilding `dist/server.mjs`, restart `agy-paint-studio_paint-studio` in **MCP Servers** settings or via `RefreshMcpServers`.
+`npm run build` bundles the single-file UI (`dist/index.html`) and standalone Node MCP server (`dist/server.mjs`). For fast UI iteration, set `PAINT_STUDIO_APP_HTML=/path/to/dist/index.html`. After rebuilding `dist/server.mjs`, restart `paint-studio_paint-studio` in **MCP Servers** settings or via `RefreshMcpServers`.
 
 ---
 
 ## Project structure
 
 ```text
-agy-paint-studio/
+paint-studio/
 ├── plugin.json             # Plugin manifest, version, and logo path
 ├── mcp_config.json         # Stdio MCP server config (${PLUGIN_ROOT}, ${PLUGIN_DATA})
+├── rules/AGENTS.md         # Standing workspace-binding and credential rules
 ├── assets/logo.svg         # Pastel palette plugin icon
 ├── dist/
 │   ├── index.html          # Single-file MCP App UI bundle (ui://paint-studio/app.html)
-│   └── server.mjs          # Bundled MCP server + loopback binary HTTP server
+│   └── server.mjs          # Bundled MCP server, loopback server, and setup auth CLI
 ├── server/
 │   ├── index.mjs           # MCP tools, ui:// & paint-studio://staged/{id} resources
-│   ├── lib/                # Logger, tokenized loopback transfer, preferences & storage
-│   └── services/gemini.mjs # Gemini / Vertex AI refine service and live auth detection
+│   ├── cli/setup-auth.mjs  # Cross-platform setup auth CLI subcommand
+│   ├── lib/                # Dotenv, bind store, logger, loopback transfer & storage
+│   └── services/gemini.mjs # Gemini / Enterprise refine service and .env auth probe
 ├── src/                    # Canvas engine, PSD parser, ext-apps bridge, 4-zone UI
 └── tests/                  # Node test suites (tools, PSD, Gemini, Agent Dock, MCP server)
 ```
@@ -155,9 +173,9 @@ This is not an officially supported Google product.
 ---
 
 <p align="center">
-  <a href="https://github.com/danicat/speedgrapher">← Speedgrapher</a>
+  <a href="https://github.com/danicat/godoctor">← GoDoctor</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <a href="https://danicat.dev">=^.^= Cat-Verse Plugins</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="https://github.com/danicat/agy-game-studio">Game Studio →</a>
+  <a href="https://github.com/danicat/purrcast">Purrcast →</a>
 </p>

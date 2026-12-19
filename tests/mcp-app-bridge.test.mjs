@@ -286,5 +286,309 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.equal(ctxParams.content.length, 2);
     assert.equal(ctxParams.content[0].type, 'resource_link');
     assert.equal(ctxParams.content[1].type, 'image');
+
+    // attachToModelContext and clearModelContext must throw when host returns isError: true
+    await assert.rejects(
+      apiMod.attachToModelContext({
+        text: 'Notes',
+        resourceUri: 'paint-studio://staged/a.png',
+        name: 'a.png',
+        mimeType: 'image/png',
+        app: {
+          getHostCapabilities: () => ({ updateModelContext: { text: {} } }),
+          updateModelContext: async () => ({ isError: true }),
+        },
+      }),
+      /attach context/i
+    );
+
+    await assert.rejects(
+      apiMod.clearModelContext({
+        getHostCapabilities: () => ({ updateModelContext: { text: {} } }),
+        updateModelContext: async () => ({ isError: true }),
+      }),
+      /clear attached chat context/i
+    );
+  });
+
+  test('iframe-memory canonical store, bind tokens, helpers, and zero draft/legacy exports', async () => {
+    // generateBindToken produces 32 URL-safe chars
+    const t1 = apiMod.generateBindToken();
+    const t2 = apiMod.generateBindToken();
+    assert.match(t1, /^[A-Za-z0-9_-]{32}$/);
+    assert.match(t2, /^[A-Za-z0-9_-]{32}$/);
+    assert.notEqual(t1, t2);
+
+    // Starts unbound and fails fast on file/list calls
+    apiMod.setActiveWorkspaceState('', null);
+    assert.equal(apiMod.getActiveWorkspace(), '');
+    assert.equal(apiMod.getActiveWorktree(), null);
+
+    await assert.rejects(apiMod.callListFiles(), /Connect a workspace/i);
+    await assert.rejects(apiMod.openFileBinary('/tmp/a.png'), /Connect a workspace/i);
+    await assert.rejects(
+      apiMod.saveFileBinary(new Uint8Array([1, 2, 3]), {
+        directory: '/tmp',
+        filename: 'a.png',
+        mimeType: 'image/png',
+      }),
+      /Connect a workspace/i
+    );
+
+    // extractWorkspaceFromPayload reads canonical workspace only (ignores legacy workspaceDir)
+    assert.equal(apiMod.extractWorkspaceFromPayload({ workspace: ' /repo/wt-a ' }), '/repo/wt-a');
+    assert.equal(apiMod.extractWorkspaceFromPayload({ workspaceDir: '/legacy/path' }), '');
+
+    // Single canonical store synchronizes setAppState, setActiveWorkspaceState, and setAuthSettings
+    const initialAuth = {
+      env_path: '/tmp/.env',
+      env_exists: true,
+      auth: {
+        configured: false,
+        backend: 'none',
+        source: 'none',
+        project: '',
+        location: 'global',
+        detail: 'Not configured',
+      },
+    };
+    apiMod.setAppState({
+      transfer: {
+        origin: 'http://127.0.0.1:4321',
+        token: 'tok-123',
+        stageUrl: 'http://127.0.0.1:4321/api/stage',
+        openUrl: 'http://127.0.0.1:4321/api/file',
+        saveUrl: 'http://127.0.0.1:4321/api/save',
+      },
+      workspace: '',
+      worktree: null,
+      staged: [],
+      settings: initialAuth,
+    });
+    assert.deepEqual(apiMod.getAuthSettings(), initialAuth);
+    assert.deepEqual(apiMod.getAppState().settings, initialAuth);
+
+    const verifiedAuth = {
+      ...initialAuth,
+      auth: {
+        ...initialAuth.auth,
+        configured: true,
+        backend: 'gemini_api',
+        detail: 'API key ready',
+      },
+    };
+    apiMod.setAuthSettings(verifiedAuth);
+    assert.deepEqual(apiMod.getAuthSettings(), verifiedAuth);
+    assert.deepEqual(apiMod.getAppState().settings, verifiedAuth);
+
+    // Pinning workspace + linked worktree updates both direct getters and canonical appState
+    const wt = {
+      kind: 'linked',
+      repo: 'paint-studio',
+      branch: 'feat/v023',
+    };
+    apiMod.setActiveWorkspaceState('/repo/wt-feature', wt);
+    assert.equal(apiMod.getActiveWorkspace(), '/repo/wt-feature');
+    assert.deepEqual(apiMod.getActiveWorktree(), wt);
+    assert.equal(apiMod.getAppState().workspace, '/repo/wt-feature');
+    assert.deepEqual(apiMod.getAppState().worktree, wt);
+
+    // Clearing workspace clears worktree too across the canonical store
+    apiMod.setActiveWorkspaceState('', null);
+    assert.equal(apiMod.getActiveWorkspace(), '');
+    assert.equal(apiMod.getActiveWorktree(), null);
+    assert.equal(apiMod.getAppState().workspace, '');
+    assert.equal(apiMod.getAppState().worktree, null);
+
+    // Shared helper checks
+    assert.equal(apiMod.formatErrorMessage(new Error('  boom  '), 'fallback'), 'boom');
+    assert.equal(apiMod.formatErrorMessage('  oops  ', 'fallback'), 'oops');
+    assert.equal(apiMod.formatErrorMessage(null, 'fallback'), 'fallback');
+    assert.equal(apiMod.formatWorkspaceRelativePath('/a/b/repo', '/a/b/repo'), 'repo/');
+    assert.equal(
+      apiMod.formatWorkspaceRelativePath('/a/b/repo/src/img', '/a/b/repo'),
+      'repo/src/img'
+    );
+    assert.equal(apiMod.formatWorkspaceRelativePath('', '/a/b/repo'), 'Connect a workspace first');
+
+    // Removed draft & legacy exports must be absent
+    assert.equal(apiMod.saveDraftBinary, undefined);
+    assert.equal(apiMod.loadDraftBinary, undefined);
+    assert.equal(apiMod.clearDraftBinary, undefined);
+    assert.equal(apiMod.ensureAppState, undefined);
+    assert.equal(apiMod.callSetWorkspace, undefined);
+    assert.equal(apiMod.getStudioMode, undefined);
+  });
+
+  test('callWaitWorkspaceBind aborts immediately via AbortSignal (pre-aborted and in-flight)', async () => {
+    // 1. Pre-aborted signal rejects without invoking callServerTool
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let called = 0;
+    await assert.rejects(
+      apiMod.callWaitWorkspaceBind('bind-tok-1', 12_000, {
+        signal: preAborted.signal,
+        app: {
+          callServerTool: async () => {
+            called++;
+            return { structuredContent: { bound: false, payload: null } };
+          },
+        },
+      }),
+      { name: 'AbortError' }
+    );
+    assert.equal(called, 0);
+
+    // 2. Direct AbortSignal overload also rejects when aborted before dispatch
+    await assert.rejects(
+      apiMod.callWaitWorkspaceBind('bind-tok-direct', 12_000, preAborted.signal),
+      { name: 'AbortError' }
+    );
+
+    // 3. In-flight abort cancels immediately via forwarded signal
+    const inFlightAc = new AbortController();
+    let observedSignal = null;
+    const pendingBind = apiMod.callWaitWorkspaceBind('bind-tok-2', 12_000, {
+      signal: inFlightAc.signal,
+      app: {
+        callServerTool: (_params, opts) => {
+          observedSignal = opts?.signal ?? null;
+          return new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('Bind wait cancelled');
+                err.name = 'AbortError';
+                reject(err);
+              },
+              { once: true }
+            );
+          });
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(observedSignal, inFlightAc.signal);
+    inFlightAc.abort();
+    await assert.rejects(pendingBind, { name: 'AbortError' });
+
+    // 4. Subsequent normal bind succeeds cleanly (slot freed)
+    const boundRes = await apiMod.callWaitWorkspaceBind('bind-tok-3', 12_000, {
+      app: {
+        callServerTool: async () => ({
+          structuredContent: {
+            bound: true,
+            payload: { workspace: '/repo/bound', needsWorkspace: false },
+          },
+        }),
+      },
+    });
+    assert.equal(boundRes.bound, true);
+    assert.equal(boundRes.payload?.workspace, '/repo/bound');
+  });
+
+  test('ConnectWorkspaceView preserves connecting state and error banner across hostcontextchanged updates', async () => {
+    const createMockEl = (tag) => {
+      const attrs = new Map();
+      const listeners = new Map();
+      return {
+        tagName: tag.toUpperCase(),
+        hidden: false,
+        disabled: false,
+        textContent: '',
+        innerHTML: '',
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.get(k) ?? null;
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        focus() {},
+      };
+    };
+
+    const descEl = createMockEl('p');
+    const errorEl = createMockEl('div');
+    errorEl.hidden = true;
+    const connectBtn = createMockEl('button');
+    const connectBtnLabel = createMockEl('span');
+    connectBtnLabel.textContent = 'Connect Workspace';
+    const fallbackHintEl = createMockEl('p');
+    fallbackHintEl.hidden = true;
+
+    const bySelector = new Map([
+      ['#connect-workspace-desc', descEl],
+      ['#connect-workspace-error', errorEl],
+      ['#connect-workspace-btn', connectBtn],
+      ['#connect-workspace-btn-label', connectBtnLabel],
+      ['#connect-workspace-fallback', fallbackHintEl],
+    ]);
+
+    const container = {
+      ...createMockEl('div'),
+      hidden: true,
+      querySelector(sel) {
+        return bySelector.get(sel) ?? null;
+      },
+    };
+
+    const { createConnectWorkspaceView } = await import(
+      transpileTsToDataUrl(path.resolve(__dirname, '../src/ui/ConnectWorkspaceView.ts'))
+    );
+
+    const view = createConnectWorkspaceView(container, {
+      onConnect: async () => {},
+    });
+
+    // Initial show -> visible, idle
+    view.show({ canSendMessage: true });
+    assert.equal(view.isVisible(), true);
+    assert.equal(connectBtn.disabled, false);
+    assert.equal(connectBtnLabel.textContent, 'Connect Workspace');
+
+    // Enter connecting state, then simulate hostcontextchanged via setCanSendMessage & show
+    view.setConnecting(true);
+    assert.equal(connectBtn.disabled, true);
+    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+
+    view.setCanSendMessage(true);
+    assert.equal(connectBtn.disabled, true, 'setCanSendMessage must preserve connecting state');
+    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+
+    view.show({ canSendMessage: true });
+    assert.equal(connectBtn.disabled, true, 'show() while already visible must preserve connecting state');
+    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+
+    // Surface an error, then simulate hostcontextchanged updates
+    view.setError('Timed out waiting for workspace.');
+    assert.equal(errorEl.hidden, false);
+    assert.equal(errorEl.textContent, 'Timed out waiting for workspace.');
+    assert.equal(connectBtn.disabled, false);
+    assert.equal(connectBtnLabel.textContent, 'Retry');
+
+    view.setCanSendMessage(true);
+    assert.equal(errorEl.hidden, false, 'setCanSendMessage must not wipe active error');
+    assert.equal(errorEl.textContent, 'Timed out waiting for workspace.');
+    assert.equal(connectBtnLabel.textContent, 'Retry');
+
+    view.show({ canSendMessage: true });
+    assert.equal(errorEl.hidden, false, 'show() while visible must not wipe active error');
+    assert.equal(connectBtnLabel.textContent, 'Retry');
+
+    // Dropping message capability hides button & shows fallback without losing error
+    view.setCanSendMessage(false);
+    assert.equal(connectBtn.hidden, true);
+    assert.equal(fallbackHintEl.hidden, false);
+    assert.equal(errorEl.hidden, false);
+
+    // hide() resets state cleanly for next open
+    view.hide();
+    assert.equal(view.isVisible(), false);
+    assert.equal(errorEl.hidden, true);
   });
 });

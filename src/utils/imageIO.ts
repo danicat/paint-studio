@@ -27,6 +27,7 @@ export interface FormatArtworkEnvelopeOptions {
   width?: number;
   height?: number;
   isSelection?: boolean;
+  worktree?: { kind: 'primary' | 'linked'; repo: string; branch: string } | null;
 }
 
 export function formatToMimeType(format: 'psd' | 'png' | 'jpg' | 'webp'): string {
@@ -222,6 +223,9 @@ export function formatAgentArtworkMessage(
   ) {
     const scopeLabel = opts.isSelection ? 'cropped marquee' : 'flattened visible layers';
     refLines.push(`Target: ${Math.round(opts.width)}x${Math.round(opts.height)} PNG (${scopeLabel})`);
+  }
+  if (opts.worktree?.kind === 'linked' && opts.worktree.branch.trim()) {
+    refLines.push(`Worktree: ${opts.worktree.branch.trim()} (linked)`);
   }
 
   return `${headerLines.join('\n')}\n\n${refLines.join('\n')}`;

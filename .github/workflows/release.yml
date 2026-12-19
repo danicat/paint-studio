@@ -52,12 +52,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          STAGE="release/agy-paint-studio_${VER}"
+          STAGE="release/paint-studio_${VER}"
           mkdir -p "${STAGE}"
           cp plugin.json mcp_config.json README.md LICENSE "${STAGE}/"
-          cp -R dist assets "${STAGE}/"
-          tar -czf "release/agy-paint-studio_${VER}.tar.gz" -C "${STAGE}" .
-          (cd "${STAGE}" && zip -rq "../agy-paint-studio_${VER}.zip" .)
+          cp -R dist assets rules "${STAGE}/"
+          tar -czf "release/paint-studio_${VER}.tar.gz" -C "${STAGE}" .
+          (cd "${STAGE}" && zip -rq "../paint-studio_${VER}.zip" .)
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -67,7 +67,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
           gh release create "${TAG}" \
-            "release/agy-paint-studio_${VER}.tar.gz" \
-            "release/agy-paint-studio_${VER}.zip" \
+            "release/paint-studio_${VER}.tar.gz" \
+            "release/paint-studio_${VER}.zip" \
             --title "${TAG}" \
             --generate-notes

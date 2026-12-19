@@ -19,7 +19,8 @@ import logoSvg from '../../assets/logo.svg?raw';
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import { SelectionTool } from '../engine/tools/SelectionTool.ts';
 import {
-  clearDraftBinary,
+  getActiveWorkspace,
+  getActiveWorktree,
   getHostContext,
   requestDisplayMode,
 } from '../utils/api.ts';
@@ -46,14 +47,15 @@ export interface HeaderOptions {
   onOpenSettings?: () => void;
   onNewCanvas?: (width: number, height: number) => void;
   onResizeCanvas?: (width: number, height: number) => void;
+  onFileTracked?: (info: { path: string | null; name: string | null; mtimeMs?: number | null }) => void;
 }
 
 /**
  * Zone 1: Compact Single-Row Top Bar (40px).
  *
- * Left: Logo SVG + wordmark (hidden <480px) + bare active filename pill only.
- * Right: Icon-only toolbar [Undo, Redo | Open, Layers, Save, Fullscreen?, Settings].
- * Coordinates exclusive inline Zone 3 drawers (layers / files / save) with zero popups.
+ * Left: Logo SVG + wordmark (hidden <480px) + bare active filename pill (+ linked worktree icon button).
+ * Right: Icon-only toolbar [Undo, Redo | Canvas, Open File, Layers, Save, Fullscreen?, Settings].
+ * Coordinates exclusive inline Zone 3 drawers (layers / canvas / files / save) with zero popups.
  */
 export class Header {
   private engine: CanvasEngine;
@@ -61,12 +63,15 @@ export class Header {
   private canvasDrawer: CanvasDrawer;
   private filesDrawer: FilesModal;
   private saveExportState: SaveExportState = {
-    lastSaveDirectory: '',
+    currentDirectory: '',
     lastSaveBasename: '',
+    lastFormat: 'psd',
   };
   private currentDocumentName: string | null = null;
+  private lastWorkspace = '';
   private onDocumentReset: (() => void) | null = null;
   private onOpenSettings: (() => void) | null = null;
+  private onFileTracked: HeaderOptions['onFileTracked'] | null = null;
   private isFullscreen = false;
   private activeDrawer: StageDrawerName | null = null;
 
@@ -75,6 +80,7 @@ export class Header {
     this.container = container;
     this.onDocumentReset = options.onDocumentReset ?? null;
     this.onOpenSettings = options.onOpenSettings ?? null;
+    this.onFileTracked = options.onFileTracked ?? null;
 
     this.render();
 
@@ -88,6 +94,7 @@ export class Header {
           this.engine.initDefaultDocument();
           this.engine.fitToViewport();
           this.setCurrentDocumentName(null);
+          this.onFileTracked?.({ path: null, name: null, mtimeMs: null });
           this.notifyDocumentReset();
         }
       },
@@ -114,8 +121,13 @@ export class Header {
         const input = this.container.querySelector('#hidden-open-any-input') as HTMLInputElement | null;
         input?.click();
       },
-      onFileOpened: (filename) => {
+      onFileOpened: (filename, filePath, mtimeMs) => {
         this.setCurrentDocumentName(filename);
+        this.onFileTracked?.({
+          path: filePath ?? null,
+          name: filename,
+          mtimeMs: mtimeMs ?? null,
+        });
         this.notifyDocumentReset();
         this.syncDrawerButtons();
       },
@@ -134,6 +146,7 @@ export class Header {
     this.engine.addHistoryChangeListener(() => {
       this.syncHistoryButtons();
     });
+    this.syncWorkspaceControls();
     this.syncHistoryButtons();
     this.syncHostContext(getHostContext());
 
@@ -144,24 +157,90 @@ export class Header {
     upgradeToolbarTooltips(this.container);
   }
 
+  private isWorkspaceBound(): boolean {
+    return Boolean(getActiveWorkspace());
+  }
+
   private notifyDocumentReset(): void {
-    if (this.onDocumentReset) {
-      this.onDocumentReset();
-    } else {
-      void clearDraftBinary().catch(() => {});
+    this.onDocumentReset?.();
+  }
+
+  public refreshWorkspaceHeader(): void {
+    const workspace = getActiveWorkspace();
+    const bound = Boolean(workspace);
+
+    if (workspace && workspace !== this.lastWorkspace) {
+      this.saveExportState.currentDirectory = workspace;
+    } else if (!bound) {
+      this.saveExportState.currentDirectory = '';
+      this.closeAllDrawers();
+    }
+    this.lastWorkspace = workspace;
+
+    this.syncWorkspaceControls();
+    this.syncHistoryButtons();
+  }
+
+  private syncWorkspaceControls(): void {
+    const bound = this.isWorkspaceBound();
+    const pill = this.container.querySelector('#active-file-pill') as HTMLElement | null;
+    const worktreeBtn = this.container.querySelector('#worktree-branch-btn') as HTMLButtonElement | null;
+    const canvasBtn = this.container.querySelector('#canvas-size-btn') as HTMLButtonElement | null;
+    const openBtn = this.container.querySelector('#open-file-btn') as HTMLButtonElement | null;
+    const layersBtn = this.container.querySelector('#layers-toggle-btn') as HTMLButtonElement | null;
+    const saveBtn = this.container.querySelector('#save-psd-btn') as HTMLButtonElement | null;
+
+    for (const btn of [canvasBtn, openBtn, layersBtn, saveBtn]) {
+      if (btn) {
+        btn.disabled = !bound;
+      }
+    }
+
+    if (pill) {
+      if (!bound) {
+        pill.textContent = 'Connect Workspace';
+        pill.title = 'Connect Workspace';
+      } else {
+        const bareName = this.currentDocumentName
+          ? this.currentDocumentName.split(/[\\/]/).pop() || this.currentDocumentName
+          : 'Untitled';
+        pill.textContent = bareName;
+        pill.title = bareName;
+      }
+    }
+
+    if (worktreeBtn) {
+      const wt = getActiveWorktree();
+      if (bound && wt && wt.kind === 'linked' && wt.branch) {
+        const tip = `${wt.repo} · ${wt.branch}`;
+        worktreeBtn.hidden = false;
+        worktreeBtn.setAttribute('data-tip', tip);
+        worktreeBtn.setAttribute('aria-label', `Worktree: ${tip}`);
+        worktreeBtn.innerHTML = ICONS.gitBranch;
+
+        const existingTipId = worktreeBtn.getAttribute('interestfor');
+        if (existingTipId) {
+          const tipEl = document.getElementById(existingTipId);
+          const labelEl = tipEl?.querySelector('.studio-hint-label');
+          if (labelEl) {
+            labelEl.textContent = tip;
+          }
+        } else {
+          worktreeBtn.title = tip;
+          const headerLeft = this.container.querySelector('.header-left');
+          if (headerLeft) {
+            upgradeToolbarTooltips(headerLeft);
+          }
+        }
+      } else {
+        worktreeBtn.hidden = true;
+      }
     }
   }
 
   public setCurrentDocumentName(name: string | null): void {
     this.currentDocumentName = name ? name.trim() || null : null;
-    const pill = this.container.querySelector('#active-file-pill') as HTMLElement | null;
-    if (pill) {
-      const bareName = this.currentDocumentName
-        ? this.currentDocumentName.split(/[\\/]/).pop() || this.currentDocumentName
-        : 'Untitled';
-      pill.textContent = bareName;
-      pill.title = bareName;
-    }
+    this.syncWorkspaceControls();
   }
 
   public getCurrentDocumentName(): string | null {
@@ -169,26 +248,32 @@ export class Header {
   }
 
   public applySavedDefaults(defaults: {
-    lastSaveDirectory?: string | null;
     lastSaveBasename?: string | null;
+    lastFormat?: SaveFormat | null;
   }): void {
-    if (!this.saveExportState.lastSaveDirectory && defaults.lastSaveDirectory) {
-      this.saveExportState.lastSaveDirectory = defaults.lastSaveDirectory;
-    }
     if (!this.saveExportState.lastSaveBasename && defaults.lastSaveBasename) {
       this.saveExportState.lastSaveBasename = defaults.lastSaveBasename;
     }
-  }
-
-  public setDefaultSaveDirectory(dir: string): void {
-    this.saveExportState.lastSaveDirectory = dir.trim();
+    if (
+      defaults.lastFormat === 'psd' ||
+      defaults.lastFormat === 'png' ||
+      defaults.lastFormat === 'jpg' ||
+      defaults.lastFormat === 'webp'
+    ) {
+      this.saveExportState.lastFormat = defaults.lastFormat;
+    }
   }
 
   public closeAllDrawers(): void {
     this.setDrawer(null);
   }
 
-  public setDrawer(next: StageDrawerName | null, saveFormat: SaveFormat = 'psd'): void {
+  public setDrawer(next: StageDrawerName | null, saveFormat?: SaveFormat): void {
+    if (next !== null && !this.isWorkspaceBound()) {
+      return;
+    }
+
+    const resolvedFormat: SaveFormat = saveFormat ?? this.saveExportState.lastFormat ?? 'psd';
     const layersEl = document.getElementById('layers-container');
 
     if (next !== 'canvas' && this.canvasDrawer.isOpen()) {
@@ -215,10 +300,11 @@ export class Header {
     } else if (next === 'save') {
       openSaveExportModal({
         engine: this.engine,
-        initialFormat: saveFormat,
+        initialFormat: resolvedFormat,
         state: this.saveExportState,
-        onSaved: (filename) => {
+        onSaved: (filename, filePath, mtimeMs) => {
           this.setCurrentDocumentName(filename);
+          this.onFileTracked?.({ path: filePath, name: filename, mtimeMs });
           this.notifyDocumentReset();
         },
         onVisibilityChange: (open) => {
@@ -238,7 +324,8 @@ export class Header {
     });
   }
 
-  private toggleDrawer(drawer: StageDrawerName, saveFormat: SaveFormat = 'psd'): void {
+  private toggleDrawer(drawer: StageDrawerName, saveFormat?: SaveFormat): void {
+    if (!this.isWorkspaceBound()) return;
     if (this.activeDrawer === drawer) {
       this.setDrawer(null);
     } else {
@@ -259,15 +346,18 @@ export class Header {
   }
 
   private syncHistoryButtons(): void {
+    const bound = this.isWorkspaceBound();
     const undoBtn = this.container.querySelector('#undo-btn') as HTMLButtonElement | null;
     const redoBtn = this.container.querySelector('#redo-btn') as HTMLButtonElement | null;
-    const canUndo = this.engine.history.canUndo();
-    const canRedo = this.engine.history.canRedo();
+    const canUndo = bound && this.engine.history.canUndo();
+    const canRedo = bound && this.engine.history.canRedo();
 
     if (undoBtn) {
+      undoBtn.disabled = !bound;
       undoBtn.setAttribute('aria-disabled', String(!canUndo));
     }
     if (redoBtn) {
+      redoBtn.disabled = !bound;
       redoBtn.setAttribute('aria-disabled', String(!canRedo));
     }
   }
@@ -298,7 +388,14 @@ export class Header {
           <div class="brand-logo">${logoSvg}</div>
           <span class="app-title">Paint Studio</span>
         </div>
-        <span id="active-file-pill" class="active-file-pill" title="Untitled">Untitled</span>
+        <span id="active-file-pill" class="active-file-pill" title="Connect Workspace">Connect Workspace</span>
+        <button
+          type="button"
+          id="worktree-branch-btn"
+          class="worktree-branch-btn"
+          data-axis="block-end"
+          hidden
+        ></button>
 
         <input type="file" id="hidden-open-any-input" accept="image/*,.psd,application/octet-stream" style="display: none;">
         <input type="file" id="hidden-import-layer-input" accept="image/*" style="display: none;">
@@ -334,10 +431,10 @@ export class Header {
           type="button"
           id="canvas-size-btn"
           class="icon-btn"
-          title="Canvas Size / New (⌘N)"
-          aria-label="Canvas size or new canvas"
+          title="Canvas (⌘N)"
+          aria-label="Canvas"
           aria-pressed="false"
-          data-tip="Canvas Size / New"
+          data-tip="Canvas"
           data-kbd="⌘N"
           data-axis="block-end"
         >${ICONS.canvasSize}</button>
@@ -345,8 +442,8 @@ export class Header {
           type="button"
           id="open-file-btn"
           class="icon-btn"
-          title="Open File or Workspace (⌘O)"
-          aria-label="Open file or workspace"
+          title="Open File (⌘O)"
+          aria-label="Open File"
           aria-pressed="false"
           data-tip="Open File"
           data-kbd="⌘O"
@@ -356,8 +453,8 @@ export class Header {
           type="button"
           id="layers-toggle-btn"
           class="icon-btn"
-          title="Toggle Layers Drawer"
-          aria-label="Toggle layers drawer"
+          title="Layers"
+          aria-label="Layers"
           aria-pressed="false"
           data-tip="Layers"
           data-axis="block-end"
@@ -366,10 +463,10 @@ export class Header {
           type="button"
           id="save-psd-btn"
           class="icon-btn"
-          title="Save & Export (⌘S)"
-          aria-label="Save and export"
+          title="Save (⌘S)"
+          aria-label="Save"
           aria-pressed="false"
-          data-tip="Save / Export"
+          data-tip="Save"
           data-kbd="⌘S"
           data-axis="block-end"
         >${ICONS.save}</button>
@@ -389,7 +486,7 @@ export class Header {
           id="settings-btn"
           class="icon-btn"
           title="Settings (⌘,)"
-          aria-label="Paint Studio Settings"
+          aria-label="Settings"
           data-tip="Settings"
           data-kbd="⌘,"
           data-axis="block-end"
@@ -400,13 +497,19 @@ export class Header {
 
   private bindEvents(): void {
     this.container.querySelector('#undo-btn')?.addEventListener('click', () => {
-      if (this.engine.history.canUndo()) {
+      if (this.isWorkspaceBound() && this.engine.history.canUndo()) {
         this.engine.undo();
       }
     });
     this.container.querySelector('#redo-btn')?.addEventListener('click', () => {
-      if (this.engine.history.canRedo()) {
+      if (this.isWorkspaceBound() && this.engine.history.canRedo()) {
         this.engine.redo();
+      }
+    });
+
+    this.container.querySelector('#worktree-branch-btn')?.addEventListener('click', () => {
+      if (this.isWorkspaceBound()) {
+        this.setDrawer('files');
       }
     });
 
@@ -420,7 +523,7 @@ export class Header {
       this.toggleDrawer('layers');
     });
     this.container.querySelector('#save-psd-btn')?.addEventListener('click', () => {
-      this.toggleDrawer('save', 'psd');
+      this.toggleDrawer('save');
     });
     this.container.querySelector('#settings-btn')?.addEventListener('click', () => {
       this.onOpenSettings?.();
@@ -460,6 +563,7 @@ export class Header {
         if (file.name.toLowerCase().endsWith('.psd')) {
           await importPsdFile(file, this.engine);
           this.setCurrentDocumentName(file.name);
+          this.onFileTracked?.({ path: null, name: file.name, mtimeMs: null });
           this.notifyDocumentReset();
           this.closeAllDrawers();
           NotificationManager.success(`Opened PSD "${file.name}" (${this.engine.layers.length} layers)`);
@@ -498,7 +602,7 @@ export class Header {
     window.addEventListener('keydown', (e: KeyboardEvent) => {
       const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
-      // Cmd/Ctrl+, opens Settings even if focus is on a toolbar button (unless typing inside an input)
+      // Cmd/Ctrl+, opens Settings even when unbound or focused on a toolbar button
       if (isCmdOrCtrl && e.key === ',') {
         if (!shouldIgnoreCanvasShortcut(e)) {
           e.preventDefault();
@@ -506,6 +610,8 @@ export class Header {
         }
         return;
       }
+
+      if (!this.isWorkspaceBound()) return;
 
       if (e.key === 'Escape' && this.activeDrawer === 'layers') {
         if (!shouldIgnoreCanvasShortcut(e)) {
@@ -521,7 +627,7 @@ export class Header {
       if (isCmdOrCtrl) {
         if (key === 's' && !e.shiftKey) {
           e.preventDefault();
-          this.setDrawer('save', 'psd');
+          this.setDrawer('save');
         } else if (key === 'e' && e.shiftKey) {
           e.preventDefault();
           this.setDrawer('save', 'png');
@@ -567,6 +673,7 @@ export class Header {
       );
       if (!asNewLayer) {
         this.setCurrentDocumentName(file.name);
+        this.onFileTracked?.({ path: null, name: file.name, mtimeMs: null });
         this.notifyDocumentReset();
       }
       NotificationManager.success(

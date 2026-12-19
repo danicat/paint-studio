@@ -19,9 +19,11 @@ import type { SelectionRect } from '../engine/tools/SelectionTool.ts';
 import {
   attachToModelContext,
   clearModelContext,
+  getActiveWorktree,
   getHostCapabilities,
   sendChatMessage,
   stageBinary,
+  type WorktreeInfo,
 } from '../utils/api.ts';
 import {
   canvasToBlob,
@@ -43,6 +45,7 @@ export interface AgentDockDeps {
   attachContext?: typeof attachToModelContext;
   clearContext?: typeof clearModelContext;
   getDocumentName?: () => string | null;
+  getWorktree?: () => WorktreeInfo | null;
 }
 
 /**
@@ -102,7 +105,7 @@ export class AgentDock {
           id="agent-dock-input"
           class="dock-textarea"
           rows="1"
-          placeholder="Ask agent or add a note... (⌘↵ sends)"
+          placeholder="Add a note for the agent... (⌘↵ sends)"
         ></textarea>
         <button
           type="button"
@@ -330,6 +333,7 @@ export class AgentDock {
       const stageFn = this.deps.stagePng ?? stageBinary;
       const staged = await stageFn(pngBlob, pngFilename, 'image/png');
 
+      const worktree = (this.deps.getWorktree ?? getActiveWorktree)();
       const envelope = formatAgentArtworkMessage({
         filePath: staged.filePath,
         resourceUri: staged.resourceUri,
@@ -337,6 +341,7 @@ export class AgentDock {
         width,
         height,
         isSelection,
+        worktree,
       });
 
       const description = `Paint Studio ${isSelection ? 'Selection' : 'Canvas'} PNG (${width}x${height})`;

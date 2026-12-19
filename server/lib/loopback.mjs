@@ -20,19 +20,37 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import {
-  ALLOWED_READ_EXTENSIONS,
   ALLOWED_SAVE_EXTENSIONS,
   MAX_STAGE_BYTES,
-  MIME_TYPES,
   createAppError,
   expandInputPath,
+  isBlockedSystemPath,
+  resolveReadableFile,
+  resolveWritableFile,
   validateSingleSegmentFilename,
-  validateTargetPath,
+  validateWorkspacePath,
   writeAtomicSecureFile,
 } from './storage.mjs';
+import { redactSecrets } from './logger.mjs';
+
+export function safeDecodeURIComponent(value, fieldName = 'parameter') {
+  if (typeof value !== 'string') return '';
+  try {
+    return decodeURIComponent(value);
+  } catch (err) {
+    if (err instanceof URIError) {
+      throw createAppError(`Invalid percent-encoding in ${fieldName}.`, 400);
+    }
+    throw err;
+  }
+}
 
 function sendJson(res, statusCode, payload) {
-  const body = JSON.stringify(payload);
+  const safePayload =
+    payload && typeof payload === 'object' && typeof payload.error === 'string'
+      ? { ...payload, error: redactSecrets(payload.error) }
+      : payload;
+  const body = JSON.stringify(safePayload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -40,14 +58,14 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+function setCorsHeaders(res, allowedOrigin) {
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, X-Paint-Studio-Token, X-Filename, X-Directory, X-File-Path, X-Document-Name'
+    'Content-Type, Authorization, X-Paint-Studio-Token, X-Paint-Studio-Workspace, X-Filename, X-Directory, X-File-Path'
   );
-  res.setHeader('Access-Control-Expose-Headers', 'X-Document-Name');
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
@@ -57,6 +75,33 @@ function tokensMatch(provided, expected) {
   const b = Buffer.from(expected, 'utf-8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function extractAuthToken(req) {
+  const tokenHeader = req.headers['x-paint-studio-token'];
+  if (typeof tokenHeader === 'string' && tokenHeader) {
+    return tokenHeader;
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string') {
+    const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+    if (match) {
+      return match[1];
+    }
+  }
+  return '';
+}
+
+function extractWorkspaceParam(req, url) {
+  const queryWs = url.searchParams.get('workspace');
+  if (typeof queryWs === 'string' && queryWs.trim()) {
+    return queryWs.trim();
+  }
+  const headerWs = req.headers['x-paint-studio-workspace'];
+  if (typeof headerWs === 'string' && headerWs.trim()) {
+    return safeDecodeURIComponent(headerWs, 'X-Paint-Studio-Workspace').trim();
+  }
+  return '';
 }
 
 function readRawBody(req, maxBytes = MAX_STAGE_BYTES) {
@@ -110,17 +155,49 @@ function mapErrorStatus(err) {
 }
 
 export async function startLoopbackServer({
+  dataDir = null,
   stagedStore,
-  draftStore,
-  getAllowedRoots,
-  geminiService,
   logger,
   onStaged,
 }) {
   const token = crypto.randomBytes(32).toString('hex');
+  const resolvedDataDir = dataDir
+    ? path.resolve(dataDir)
+    : stagedStore?.stagedDir
+      ? path.dirname(stagedStore.stagedDir)
+      : null;
+
+  let boundPort = 0;
+  let expectedHost = '';
+  let expectedOrigin = '';
 
   const server = http.createServer(async (req, res) => {
-    setCorsHeaders(res);
+    // 1. Strict Host validation (prevents DNS rebinding)
+    const hostHeader = req.headers.host;
+    if (!expectedHost || hostHeader !== expectedHost) {
+      sendJson(res, 403, {
+        error: 'Forbidden: invalid Host header.',
+        statusCode: 403,
+      });
+      return;
+    }
+
+    // 2. Strict Origin validation on every request (never emit Access-Control-Allow-Origin: *)
+    const originHeader = req.headers.origin;
+    const isAllowedOrigin =
+      originHeader === undefined ||
+      originHeader === 'null' ||
+      originHeader === expectedOrigin;
+
+    if (!isAllowedOrigin) {
+      sendJson(res, 403, {
+        error: 'Forbidden: untrusted Origin header.',
+        statusCode: 403,
+      });
+      return;
+    }
+
+    setCorsHeaders(res, originHeader || expectedOrigin);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -128,30 +205,31 @@ export async function startLoopbackServer({
       return;
     }
 
-    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const url = new URL(req.url || '/', expectedOrigin);
 
-    if (req.method === 'GET' && url.pathname === '/api/health') {
-      sendJson(res, 200, { status: 'ok' });
-      return;
-    }
-
-    const providedToken = req.headers['x-paint-studio-token'];
+    // 3. Require valid token on ALL /api/* routes (including /api/health)
+    const providedToken = extractAuthToken(req);
     if (!tokensMatch(providedToken, token)) {
       sendJson(res, 401, {
-        error: 'Unauthorized: missing or invalid X-Paint-Studio-Token header.',
+        error: 'Unauthorized: missing or invalid authentication token.',
         statusCode: 401,
       });
       return;
     }
 
     try {
+      if (req.method === 'GET' && url.pathname === '/api/health') {
+        sendJson(res, 200, { status: 'ok' });
+        return;
+      }
+
       // 1. POST /api/stage — raw binary image/PSD staging under ${PLUGIN_DATA}/staged/
       if (req.method === 'POST' && url.pathname === '/api/stage') {
         const rawFilename =
           (typeof req.headers['x-filename'] === 'string' && req.headers['x-filename']) ||
           url.searchParams.get('filename') ||
           '';
-        const decodedFilename = decodeURIComponent(rawFilename);
+        const decodedFilename = safeDecodeURIComponent(rawFilename, 'filename');
         const body = await readRawBody(req, MAX_STAGE_BYTES);
         const contentTypeHeader =
           typeof req.headers['content-type'] === 'string'
@@ -165,85 +243,80 @@ export async function startLoopbackServer({
         return;
       }
 
-      // 2. GET /api/file?path=... — stream raw binary image/PSD from allowed roots or explicitly opened files
+      // 2. GET /api/file?workspace=...&path=... — stream raw binary image/PSD strictly from [workspace, dataDir, stagedDir]
       if (req.method === 'GET' && url.pathname === '/api/file') {
+        const rawWorkspace = extractWorkspaceParam(req, url);
+        if (!rawWorkspace) {
+          throw createAppError(
+            'Missing required "workspace" parameter (query "?workspace=" or header "X-Paint-Studio-Workspace").',
+            400
+          );
+        }
+        const { workspaceDir } = validateWorkspacePath(rawWorkspace);
+
         const rawPath = url.searchParams.get('path') || '';
         if (!rawPath.trim()) {
           throw createAppError('Missing or empty "path" query parameter.', 400);
         }
 
-        const homeDir = os.homedir();
-        const targetPath = path.resolve(expandInputPath(rawPath, homeDir));
-        const { isPathAllowed } = getAllowedRoots();
-        const { ext } = validateTargetPath(targetPath, isPathAllowed, {
-          allowedExtensions: ALLOWED_READ_EXTENSIONS,
-          forbidAllSystemGenerated: false,
+        const extraAllowedDirs = [resolvedDataDir, stagedStore?.stagedDir].filter(Boolean);
+        const readable = resolveReadableFile(rawPath, {
+          workspaceDir,
+          extraAllowedDirs,
         });
 
-        if (!fs.existsSync(targetPath)) {
-          throw createAppError(`File not found: "${targetPath}"`, 404);
-        }
-
-        const realTargetPath = fs.realpathSync(targetPath);
-        const { ext: realExt } = validateTargetPath(realTargetPath, isPathAllowed, {
-          allowedExtensions: ALLOWED_READ_EXTENSIONS,
-          forbidAllSystemGenerated: false,
-        });
-
-        const stat = fs.statSync(realTargetPath);
-        if (!stat.isFile()) {
-          throw createAppError(`Path is not a regular file: "${targetPath}"`, 400);
-        }
-        if (stat.size > MAX_STAGE_BYTES) {
-          throw createAppError(
-            `File "${targetPath}" exceeds maximum allowed size of ${MAX_STAGE_BYTES} bytes.`,
-            413
-          );
-        }
-
-        const contentType = MIME_TYPES[realExt] || MIME_TYPES[ext] || 'application/octet-stream';
         const headers = {
-          'Content-Type': contentType,
+          'Content-Type': readable.mimeType,
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
         };
-        if (realExt === '.svg') {
+        if (readable.ext === '.svg') {
           headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
         }
-        const fileData = fs.readFileSync(realTargetPath);
+        const fileData = fs.readFileSync(readable.path);
         res.writeHead(200, headers);
         res.end(fileData);
         return;
       }
 
-      // 3. POST /api/save — write raw binary image/PSD directly to allowed workspace or plugin data dirs
+      // 3. POST /api/save — write raw binary image/PSD strictly inside workspaceDir (never dataDir/stagedDir)
       if (req.method === 'POST' && url.pathname === '/api/save') {
+        const rawWorkspace = extractWorkspaceParam(req, url);
+        if (!rawWorkspace) {
+          throw createAppError(
+            'Missing required "workspace" parameter (query "?workspace=" or header "X-Paint-Studio-Workspace").',
+            400
+          );
+        }
+        const { workspaceDir } = validateWorkspacePath(rawWorkspace);
+
         const homeDir = os.homedir();
         const rawDirHeader =
           typeof req.headers['x-directory'] === 'string'
-            ? decodeURIComponent(req.headers['x-directory'])
+            ? safeDecodeURIComponent(req.headers['x-directory'], 'X-Directory')
             : '';
         const rawFilenameHeader =
           typeof req.headers['x-filename'] === 'string'
-            ? decodeURIComponent(req.headers['x-filename'])
+            ? safeDecodeURIComponent(req.headers['x-filename'], 'X-Filename')
             : '';
         const rawFilePathHeader =
           typeof req.headers['x-file-path'] === 'string'
-            ? decodeURIComponent(req.headers['x-file-path'])
+            ? safeDecodeURIComponent(req.headers['x-file-path'], 'X-File-Path')
             : '';
 
-        let targetPath;
+        let rawTargetPath;
         if (rawDirHeader.trim() && rawFilenameHeader.trim()) {
           const { filename } = validateSingleSegmentFilename(
             rawFilenameHeader,
             ALLOWED_SAVE_EXTENSIONS
           );
-          targetPath = path.join(
-            path.resolve(expandInputPath(rawDirHeader, homeDir)),
-            filename
-          );
+          const expandedDir = expandInputPath(rawDirHeader, homeDir);
+          const resolvedDir = path.isAbsolute(expandedDir)
+            ? path.resolve(expandedDir)
+            : path.resolve(workspaceDir, expandedDir);
+          rawTargetPath = path.join(resolvedDir, filename);
         } else if (rawFilePathHeader.trim()) {
-          targetPath = path.resolve(expandInputPath(rawFilePathHeader, homeDir));
+          rawTargetPath = rawFilePathHeader;
         } else {
           throw createAppError(
             'Missing target location: provide ("X-Directory" and "X-Filename") or "X-File-Path" headers.',
@@ -251,115 +324,43 @@ export async function startLoopbackServer({
           );
         }
 
-        const { isWithinAllowedRoot } = getAllowedRoots();
-        validateTargetPath(targetPath, isWithinAllowedRoot, {
-          allowedExtensions: ALLOWED_SAVE_EXTENSIONS,
-          forbidAllSystemGenerated: true,
-        });
+        const writable = resolveWritableFile(rawTargetPath, { workspaceDir });
 
         const body = await readRawBody(req, MAX_STAGE_BYTES);
         if (body.length === 0) {
           throw createAppError('Cannot save empty file payload.', 400);
         }
 
-        const targetDir = path.dirname(targetPath);
-        if (!fs.existsSync(targetDir)) {
-          fs.mkdirSync(targetDir, { recursive: true });
+        if (!fs.existsSync(writable.targetDir)) {
+          fs.mkdirSync(writable.targetDir, { recursive: true });
         }
 
-        const realTargetDir = fs.realpathSync(targetDir);
-        if (!isWithinAllowedRoot(realTargetDir)) {
+        const realTargetDir = fs.realpathSync(writable.targetDir);
+        if (isBlockedSystemPath(realTargetDir) || !writable.isWithinAllowedRoot(realTargetDir)) {
           throw createAppError(
-            `Access denied: resolved target directory "${realTargetDir}" is outside allowed directories.`,
+            `Access denied: resolved target directory "${realTargetDir}" is outside workspace directory.`,
             403
           );
         }
 
-        if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) {
-          const realExisting = fs.realpathSync(targetPath);
-          if (!isWithinAllowedRoot(realExisting)) {
-            throw createAppError(
-              `Access denied: existing target symlink "${realExisting}" is outside allowed directories.`,
-              403
-            );
-          }
+        const finalResolvedTarget = path.join(realTargetDir, writable.filename);
+        if (
+          isBlockedSystemPath(finalResolvedTarget) ||
+          !writable.isWithinAllowedRoot(finalResolvedTarget)
+        ) {
+          throw createAppError(
+            `Access denied: resolved target path "${finalResolvedTarget}" is outside workspace directory.`,
+            403
+          );
         }
 
-        writeAtomicSecureFile(targetPath, body);
+        writeAtomicSecureFile(writable.path, body);
         sendJson(res, 200, {
           success: true,
-          filename: path.basename(targetPath),
-          path: targetPath,
+          filename: writable.filename,
+          path: writable.path,
           size: body.length,
         });
-        return;
-      }
-
-      // 4. Draft autosave endpoints under ${PLUGIN_DATA}/draft/
-      if (url.pathname === '/api/draft' && draftStore) {
-        if (req.method === 'POST') {
-          const rawDocName =
-            typeof req.headers['x-document-name'] === 'string'
-              ? decodeURIComponent(req.headers['x-document-name'])
-              : '';
-          const body = await readRawBody(req, MAX_STAGE_BYTES);
-          const meta = draftStore.save(body, {
-            documentName: rawDocName.trim() || null,
-          });
-          sendJson(res, 200, { saved: true, ...meta });
-          return;
-        }
-        if (req.method === 'GET') {
-          const draft = draftStore.read();
-          const headers = {
-            'Content-Type': 'image/vnd.adobe.photoshop',
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-          };
-          if (draft.meta.documentName) {
-            headers['X-Document-Name'] = encodeURIComponent(draft.meta.documentName);
-          }
-          res.writeHead(200, headers);
-          res.end(draft.buffer);
-          return;
-        }
-        if (req.method === 'DELETE') {
-          draftStore.clear();
-          sendJson(res, 200, { cleared: true });
-          return;
-        }
-      }
-
-      // 5. POST /api/ai/refine — refine staged image (or base64 image) and return raw image bytes
-      if (req.method === 'POST' && url.pathname === '/api/ai/refine') {
-        const bodyBuf = await readRawBody(req, 20 * 1024 * 1024);
-        let payload;
-        try {
-          payload = JSON.parse(bodyBuf.toString('utf-8'));
-        } catch {
-          throw createAppError('Invalid JSON body in /api/ai/refine request.', 400);
-        }
-
-        const { stagedId, image, stylePreset, prompt } = payload || {};
-        let imageInput = image;
-        if (!imageInput && typeof stagedId === 'string' && stagedId.trim()) {
-          const staged = stagedStore.read(stagedId.trim());
-          imageInput = staged.buffer.toString('base64');
-        }
-
-        const result = await geminiService.refineImage({
-          image: imageInput,
-          stylePreset: stylePreset ?? undefined,
-          prompt: prompt ?? undefined,
-        });
-
-        const outBuf = Buffer.from(result.image, 'base64');
-        res.writeHead(200, {
-          'Content-Type': result.mimeType || 'image/png',
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        });
-        res.end(outBuf);
         return;
       }
 
@@ -367,31 +368,36 @@ export async function startLoopbackServer({
     } catch (err) {
       const statusCode = mapErrorStatus(err);
       logger?.error(`Loopback HTTP error (${statusCode}) on ${req.method} ${url.pathname}`, err);
-      sendJson(res, statusCode, { error: err.message || 'Internal server error', statusCode });
+      sendJson(res, statusCode, {
+        error: redactSecrets(err?.message || 'Internal server error'),
+        statusCode,
+      });
     }
   });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      boundPort = typeof addr === 'object' && addr ? addr.port : 0;
+      expectedHost = `127.0.0.1:${boundPort}`;
+      expectedOrigin = `http://127.0.0.1:${boundPort}`;
+      resolve();
+    });
   });
 
-  const addr = server.address();
-  const port = typeof addr === 'object' && addr ? addr.port : 0;
-  if (!port) {
+  if (!boundPort) {
     throw new Error('Failed to bind ephemeral loopback port.');
   }
-  const origin = `http://127.0.0.1:${port}`;
+  const origin = expectedOrigin;
 
   return {
-    port,
+    port: boundPort,
     origin,
     token,
     stageUrl: `${origin}/api/stage`,
     openUrl: `${origin}/api/file`,
     saveUrl: `${origin}/api/save`,
-    draftUrl: `${origin}/api/draft`,
-    refineUrl: `${origin}/api/ai/refine`,
     close: () =>
       new Promise((resolve) => {
         server.close(() => resolve());

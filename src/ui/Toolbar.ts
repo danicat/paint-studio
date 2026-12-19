@@ -111,10 +111,10 @@ export class Toolbar {
       <div class="toolbar-color-dock" role="group" aria-label="Foreground and background colors">
         <div class="toolbar-color-wells">
           <div id="prop-primary-swatch" class="prop-swatch toolbar-swatch-primary" title="Foreground color">
-            <input type="color" id="prop-primary-color" value="${this.engine.primaryColor}" aria-label="Foreground color" />
+            <input type="color" id="prop-primary-color" aria-label="Foreground color" />
           </div>
           <div id="prop-secondary-swatch" class="prop-swatch toolbar-swatch-secondary" title="Background color">
-            <input type="color" id="prop-secondary-color" value="${this.engine.secondaryColor}" aria-label="Background color" />
+            <input type="color" id="prop-secondary-color" aria-label="Background color" />
           </div>
         </div>
         <button

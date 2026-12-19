@@ -175,7 +175,7 @@ function createMockDom() {
   return { documentMock, windowMock, elementsById };
 }
 
-describe('File-open error parsing, studio mode responsiveness, and 404 overlay', () => {
+describe('File-open error parsing, plain-English error guards, and 404 overlay', () => {
   let apiMod;
   let NotificationManager;
   let dom;
@@ -210,11 +210,72 @@ describe('File-open error parsing, studio mode responsiveness, and 404 overlay',
     assert.equal(apiMod.parseApiErrorMessage('   ', 404, 'Not Found'), 'HTTP 404: Not Found');
   });
 
-  test('getStudioMode adapts between compact side-pane preview and full layout', () => {
-    dom.windowMock.innerWidth = 480;
-    assert.equal(apiMod.getStudioMode(), 'preview');
-    dom.windowMock.innerWidth = 760;
-    assert.equal(apiMod.getStudioMode(), 'full');
+  test('getTransferConfig throws plain-English startup error with zero implementation leaks', () => {
+    assert.equal(apiMod.getStudioMode, undefined);
+    assert.equal(apiMod.callSetWorkspace, undefined);
+    assert.equal(apiMod.saveDraftBinary, undefined);
+    assert.equal(apiMod.loadDraftBinary, undefined);
+    assert.equal(apiMod.clearDraftBinary, undefined);
+    assert.equal(apiMod.ensureAppState, undefined);
+    assert.throws(
+      () => apiMod.getTransferConfig(),
+      (err) => {
+        assert.match(err.message, /still starting up/i);
+        assert.equal(/loopback transfer channel|app state bootstrap/i.test(err.message), false);
+        return true;
+      }
+    );
+  });
+
+  test('isOverlayBlocking and shouldIgnoreCanvasShortcut block behind auth, connect, dialog[open], and .modal-overlay gates', async () => {
+    const modalMod = await import(
+      transpileTsToDataUrl(path.resolve(__dirname, '../src/ui/Modal.ts'))
+    );
+
+    const prevInput = globalThis.HTMLInputElement;
+    const prevTextarea = globalThis.HTMLTextAreaElement;
+    const prevSelect = globalThis.HTMLSelectElement;
+    const prevQuerySelector = dom.documentMock.querySelector;
+    globalThis.HTMLInputElement = class {};
+    globalThis.HTMLTextAreaElement = class {};
+    globalThis.HTMLSelectElement = class {};
+
+    let activeGate = null;
+    dom.documentMock.querySelector = (selector) => {
+      if (!activeGate) return null;
+      const parts = selector.split(',').map((s) => s.trim());
+      return parts.includes(activeGate) ? { tagName: 'DIV' } : null;
+    };
+
+    try {
+      const spaceEvent = { target: { isContentEditable: false }, code: 'Space', key: ' ' };
+
+      assert.equal(modalMod.isOverlayBlocking(), false);
+      assert.equal(modalMod.shouldIgnoreCanvasShortcut(spaceEvent), false);
+
+      for (const gate of [
+        '#auth-setup-root:not([hidden])',
+        '#connect-workspace-view:not([hidden])',
+        'dialog[open]',
+        '.modal-overlay',
+      ]) {
+        activeGate = gate;
+        assert.equal(modalMod.isOverlayBlocking(), true, `Expected isOverlayBlocking() true for ${gate}`);
+        assert.equal(
+          modalMod.shouldIgnoreCanvasShortcut(spaceEvent),
+          true,
+          `Expected shouldIgnoreCanvasShortcut() true for ${gate}`
+        );
+      }
+
+      activeGate = null;
+      assert.equal(modalMod.isOverlayBlocking(), false);
+    } finally {
+      dom.documentMock.querySelector = prevQuerySelector;
+      globalThis.HTMLInputElement = prevInput;
+      globalThis.HTMLTextAreaElement = prevTextarea;
+      globalThis.HTMLSelectElement = prevSelect;
+    }
   });
 
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {

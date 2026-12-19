@@ -16,24 +16,21 @@
 
 import logoSvg from '../../assets/logo.svg?raw';
 import {
-  callGetState,
+  callAppGetSettings,
   callSavePreferences,
-  clearDraftBinary,
   getAppState,
+  getAuthSettings,
   getUserThemePreference,
   setUserThemePreference,
+  type AuthSettingsState,
   type CanvasPreset,
-  type EnvironmentStatus,
   type ThemePreference,
 } from '../utils/api.ts';
-import { mountFolderPicker } from './FolderPicker.ts';
 import { ICONS } from './icons.ts';
 import { NotificationManager } from './Notification.ts';
 
 export interface SettingsDialogOptions {
-  onAutosaveChanged: (enabled: boolean) => void;
-  onDraftCleared: () => void;
-  onSaveDirectoryChanged?: (directory: string) => void;
+  onOpenConfigureAi: () => void | Promise<void>;
 }
 
 const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
@@ -44,13 +41,22 @@ const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
   { value: '1920x1080', label: '1920 × 1080' },
 ];
 
+function isPointInsideRect(x: number, y: number, rect: DOMRect): boolean {
+  return (
+    rect.top <= y &&
+    y <= rect.top + rect.height &&
+    rect.left <= x &&
+    x <= rect.left + rect.width
+  );
+}
+
 /**
- * Sole sanctioned `<dialog closedby="any">` popup in the Antigravity Studio UI.
+ * Sole sanctioned `<dialog closedby="any">` popup in Paint Studio.
  *
- * Strictly enforces the 3-Layer Configuration Boundary:
- * 1. Environment (Read-Only): active Gemini auth provider & model.
- * 2. Workspace: server-backed export folder picker, default canvas preset, autosave.
- * 3. Appearance: Theme override (Follow Host | Light | Dark).
+ * Covers:
+ * - AI Authentication summary card + "Configure AI support" action
+ * - Canvas defaults (default new canvas size)
+ * - Appearance (Theme override: Follow Host | Light | Dark)
  */
 export class SettingsDialog {
   private dialog: HTMLDialogElement | null = null;
@@ -65,14 +71,10 @@ export class SettingsDialog {
 
     const state = getAppState();
     const prefs = state?.preferences;
-    const env = state?.environment ?? null;
-    const wsName = state?.workspaceDir
-      ? state.workspaceDir.split(/[\\/]/).filter(Boolean).pop() || state.workspaceDir
-      : 'No workspace';
+    const initialSettings = getAuthSettings();
 
     const activeTheme: ThemePreference = prefs?.theme ?? getUserThemePreference();
     const activePreset: CanvasPreset = prefs?.canvasPreset ?? '800x600';
-    const autosaveEnabled = prefs?.autosaveDraft !== false;
 
     const dialog = document.createElement('dialog');
     dialog.id = 'paint-studio-settings-dialog';
@@ -94,30 +96,22 @@ export class SettingsDialog {
       </div>
 
       <div class="settings-body">
-        <!-- Layer 1: Host & Launch Config (Read-Only) -->
-        <section class="settings-section" aria-label="Environment configuration">
-          <div class="settings-section-title">Environment (Read-Only)</div>
-          <div class="settings-readonly-card">
-            <div class="settings-row">
-              <span>Gemini Auth</span>
-              <span id="settings-env-auth" class="settings-status-pill"></span>
+        <section class="settings-section" aria-label="AI Authentication">
+          <div class="settings-section-title">AI Authentication</div>
+          <div class="settings-auth-card">
+            <div class="settings-auth-card-header">
+              <span>Gemini</span>
+              <span id="settings-auth-pill" class="auth-status-pill"></span>
             </div>
-            <div class="settings-row">
-              <span>Refine Model</span>
-              <span id="settings-env-model" class="settings-status-pill"></span>
+            <p id="settings-auth-detail" class="settings-auth-detail"></p>
+            <div class="settings-auth-actions">
+              <button type="button" id="settings-configure-ai-btn" class="btn btn-xs btn-outline">Configure AI support</button>
             </div>
           </div>
-          <p id="settings-env-hint" class="settings-hint"></p>
         </section>
 
-        <!-- Layer 2: Workspace Preferences -->
-        <section class="settings-section" aria-label="Workspace settings">
-          <div class="settings-section-title" id="settings-ws-heading"></div>
-
-          <div style="display:flex;flex-direction:column;gap:5px;">
-            <span style="font-size:12px;color:var(--ui-text-primary);">Default export folder</span>
-            <div id="settings-export-folder-picker"></div>
-          </div>
+        <section class="settings-section" aria-label="Canvas settings">
+          <div class="settings-section-title">Canvas</div>
 
           <label class="settings-row">
             <span>Default new canvas size</span>
@@ -125,19 +119,8 @@ export class SettingsDialog {
               ${CANVAS_PRESETS.map((p) => `<option value="${p.value}">${p.label}</option>`).join('')}
             </select>
           </label>
-
-          <label class="settings-row" style="cursor:pointer;">
-            <span>Autosave unsaved work</span>
-            <input type="checkbox" id="settings-autosave-check" />
-          </label>
-
-          <div class="settings-row">
-            <span style="color:var(--ui-text-secondary);">Unsaved draft</span>
-            <button type="button" id="settings-clear-draft-btn" class="btn btn-xs btn-outline">Clear Draft</button>
-          </div>
         </section>
 
-        <!-- Layer 3: Local UI Ergonomics -->
         <section class="settings-section" aria-label="Appearance settings">
           <div class="settings-section-title">Appearance</div>
           <div class="settings-row">
@@ -163,44 +146,40 @@ export class SettingsDialog {
     document.body.appendChild(dialog);
     this.dialog = dialog;
 
-    const authEl = dialog.querySelector('#settings-env-auth') as HTMLElement;
-    const modelEl = dialog.querySelector('#settings-env-model') as HTMLElement;
-    const hintEl = dialog.querySelector('#settings-env-hint') as HTMLElement;
-    const wsHeading = dialog.querySelector('#settings-ws-heading') as HTMLElement;
-    const folderPickerHost = dialog.querySelector('#settings-export-folder-picker') as HTMLElement;
+    const authPill = dialog.querySelector('#settings-auth-pill') as HTMLElement;
+    const authDetail = dialog.querySelector('#settings-auth-detail') as HTMLElement;
+    const configureAiBtn = dialog.querySelector('#settings-configure-ai-btn') as HTMLButtonElement;
     const presetSelect = dialog.querySelector('#settings-canvas-preset') as HTMLSelectElement;
-    const autosaveCheck = dialog.querySelector('#settings-autosave-check') as HTMLInputElement;
     const statusText = dialog.querySelector('#settings-save-status-text') as HTMLElement;
 
-    const renderEnvStatus = (status: EnvironmentStatus | null | undefined) => {
-      authEl.classList.remove('is-ok', 'is-warn');
-      if (!status) {
-        authEl.textContent = 'Checking...';
-        modelEl.textContent = 'gemini-3.1-flash-lite-image';
-        hintEl.textContent =
-          'Configured outside Paint Studio via environment variables or gcloud login.';
+    const renderAuthStatus = (settings: AuthSettingsState | null | undefined) => {
+      authPill.classList.remove('is-ok', 'is-warn', 'is-error');
+      if (!settings) {
+        authPill.textContent = 'Checking...';
+        authDetail.textContent = '';
         return;
       }
-      authEl.classList.add(status.configured ? 'is-ok' : 'is-warn');
-      authEl.textContent = status.project
-        ? `${status.providerLabel} (${status.project})`
-        : status.providerLabel;
-      modelEl.textContent = status.model || 'gemini-3.1-flash-lite-image';
-      hintEl.textContent = status.setupHint
-        ? status.setupHint
-        : 'Configured outside Paint Studio via environment variables or gcloud login.';
+      if (settings.auth.configured && settings.auth.backend === 'gemini_enterprise') {
+        authPill.classList.add('is-ok');
+        authPill.textContent = 'Enterprise / ADC';
+      } else if (settings.auth.configured && settings.auth.backend === 'gemini_api') {
+        authPill.classList.add('is-ok');
+        authPill.textContent = 'API Key';
+      } else {
+        authPill.classList.add('is-warn');
+        authPill.textContent = 'Not configured';
+      }
+      authDetail.textContent = settings.auth.detail || '';
     };
 
-    renderEnvStatus(env);
-    wsHeading.textContent = `Workspace (${wsName})`;
+    renderAuthStatus(initialSettings);
     presetSelect.value = activePreset;
-    autosaveCheck.checked = autosaveEnabled;
 
-    // Refresh environment status live so newly configured auth / ADC is always accurate
-    void callGetState()
+    // Refresh AI authentication status live from ${PLUGIN_DATA}/.env
+    void callAppGetSettings()
       .then((fresh) => {
-        if (this.dialog === dialog && fresh.environment) {
-          renderEnvStatus(fresh.environment);
+        if (this.dialog === dialog) {
+          renderAuthStatus(fresh);
         }
       })
       .catch(() => {});
@@ -224,39 +203,9 @@ export class SettingsDialog {
       }
     };
 
-    mountFolderPicker({
-      container: folderPickerHost,
-      initialDir: prefs?.lastSaveDirectory || state?.workspaceDir || '',
-      onChange: (nextDir) => {
-        this.options.onSaveDirectoryChanged?.(nextDir);
-        void persistPatch({ lastSaveDirectory: nextDir || null }, `Saved for ${wsName}`);
-      },
-    });
-
     presetSelect.addEventListener('change', () => {
       const val = presetSelect.value as CanvasPreset;
       void persistPatch({ canvasPreset: val }, 'Saved');
-    });
-
-    autosaveCheck.addEventListener('change', () => {
-      const enabled = autosaveCheck.checked;
-      this.options.onAutosaveChanged(enabled);
-      void persistPatch({ autosaveDraft: enabled }, 'Saved');
-    });
-
-    dialog.querySelector('#settings-clear-draft-btn')?.addEventListener('click', () => {
-      void clearDraftBinary()
-        .then(() => {
-          this.options.onDraftCleared();
-          setSavedStatus('Cleared unsaved draft');
-          NotificationManager.info('Unsaved draft cleared.');
-        })
-        .catch((err: unknown) => {
-          NotificationManager.error(
-            'Clear Draft Failed',
-            err instanceof Error ? err.message : String(err)
-          );
-        });
     });
 
     dialog.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach((btn) => {
@@ -280,21 +229,34 @@ export class SettingsDialog {
       dialog.remove();
     };
 
+    configureAiBtn.addEventListener('click', () => {
+      finalizeClose();
+      void this.options.onOpenConfigureAi();
+    });
+
     dialog.querySelector('#settings-close-btn')?.addEventListener('click', finalizeClose);
     dialog.querySelector('#settings-done-btn')?.addEventListener('click', finalizeClose);
     dialog.addEventListener('close', finalizeClose);
 
-    // Light-dismiss fallback for browsers without native closedby="any"
+    // Safe light-dismiss fallback for browsers without native closedby="any"
     if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      dialog.addEventListener('click', (event) => {
-        if (event.target !== dialog) return;
-        const rect = dialog.getBoundingClientRect();
-        const isInside =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (!isInside) {
+      let backdropPointerDown = false;
+      dialog.addEventListener('pointerdown', (event) => {
+        if (event.target !== dialog) {
+          backdropPointerDown = false;
+          return;
+        }
+        backdropPointerDown = !isPointInsideRect(
+          event.clientX,
+          event.clientY,
+          dialog.getBoundingClientRect()
+        );
+      });
+      dialog.addEventListener('pointerup', (event) => {
+        const startedOnBackdrop = backdropPointerDown;
+        backdropPointerDown = false;
+        if (!startedOnBackdrop || event.target !== dialog) return;
+        if (!isPointInsideRect(event.clientX, event.clientY, dialog.getBoundingClientRect())) {
           finalizeClose();
         }
       });

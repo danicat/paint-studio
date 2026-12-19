@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { isOverlayBlocking } from '../ui/Modal.ts';
 import { Layer } from './Layer.ts';
 import { HistoryManager, type HistoryState } from './History.ts';
 import { BaseTool, type Point } from './tools/BaseTool.ts';
@@ -755,7 +756,7 @@ export class CanvasEngine {
         target instanceof HTMLTextAreaElement ||
         target instanceof HTMLSelectElement ||
         Boolean(target?.isContentEditable) ||
-        document.querySelector('.modal-overlay')
+        isOverlayBlocking()
       ) {
         return;
       }

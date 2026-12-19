@@ -16,7 +16,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -27,24 +26,21 @@ import {
   registerAppResource,
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
-import { GeminiRefineService } from './services/gemini.mjs';
-import { createLogger } from './lib/logger.mjs';
+import { DEFAULT_MODEL, GeminiService } from './services/gemini.mjs';
+import { runSetupAuthCli } from './cli/setup-auth.mjs';
+import { WorkspaceBindStore, isValidBindToken } from './lib/bind-store.mjs';
+import { createLogger, redactSecrets } from './lib/logger.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
 import {
-  ALLOWED_READ_EXTENSIONS,
-  DraftStore,
-  MAX_STAGE_BYTES,
   PreferencesStore,
   StagedStore,
-  buildAllowedFilesystemRoots,
   createAppError,
   expandInputPath,
-  isBlockedSystemPath,
   listBrowseDirectory,
-  parseEnvAllowedRoots,
-  parseFileUriOrPath,
   resolveDataDir,
-  validateTargetPath,
+  resolveReadableFile,
+  validateRelativeTarget,
+  validateWorkspacePath,
 } from './lib/storage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -103,10 +99,15 @@ function loadAppHtml(htmlPath) {
   return html;
 }
 
-function getSuggestedDirs(stagedDir) {
-  return {
-    stagedDir,
-  };
+function isExplicitAbsoluteOrUri(raw) {
+  return (
+    raw.startsWith('file://') ||
+    raw === '~' ||
+    raw.startsWith('~/') ||
+    raw.startsWith('~\\') ||
+    path.isAbsolute(raw) ||
+    /^[a-zA-Z]:/.test(raw)
+  );
 }
 
 export async function createPaintStudioMcpServer(options = {}) {
@@ -116,31 +117,28 @@ export async function createPaintStudioMcpServer(options = {}) {
   const logger = createLogger(dataDir);
   const prefsStore = new PreferencesStore(dataDir);
   const stagedStore = new StagedStore(dataDir);
-  const draftStore = new DraftStore(dataDir);
-  const geminiService = options.geminiService || new GeminiRefineService();
-  const htmlPath = resolveAppHtmlPath(options.appHtmlPath);
-
-  let currentWorkspaceDir = null;
-  const explicitWorkspaceRoots = new Set();
-
-  function computeAllowedRoots() {
-    const prefs = prefsStore.read();
-    return buildAllowedFilesystemRoots({
+  const bindStore = new WorkspaceBindStore(options.bindStoreOptions);
+  const geminiService =
+    options.geminiService ||
+    new GeminiService({
       dataDir,
-      stagedDir: stagedStore.stagedDir,
-      workspaceRoots: [
-        ...(prefs.lastWorkspace && !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true })
-          ? [prefs.lastWorkspace]
-          : []),
-      ],
-      workspaceDir: currentWorkspaceDir,
-      explicitRoots: Array.from(explicitWorkspaceRoots),
+      authProbe: options.authProbe,
     });
+  const htmlPath = resolveAppHtmlPath(options.appHtmlPath);
+  const allowHtmlCache = !options.appHtmlPath && !process.env.PAINT_STUDIO_APP_HTML;
+  let cachedAppHtml = null;
+
+  try {
+    if (typeof geminiService.reload === 'function') {
+      geminiService.reload();
+    }
+  } catch (err) {
+    logger.warn('Failed to load initial AI settings from .env', err);
   }
 
   const mcpServer = new McpServer(
     {
-      name: 'agy-paint-studio',
+      name: 'paint-studio',
       version: resolvePluginVersion(),
     },
     {
@@ -151,17 +149,36 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  mcpServer.server.oninitialized = () => {
+  function hasUiCapability() {
+    if (options.allowUiWithoutHandshake === true) {
+      return true;
+    }
     const uiCap = getUiCapability(mcpServer.server.getClientCapabilities());
-    const supportsMcpAppUi = Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
-    logger.info(`MCP client initialized (mcpAppsUi=${supportsMcpAppUi})`);
+    return Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
+  }
+
+  function requireUiCapability(toolName) {
+    if (!hasUiCapability()) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Access denied: "${toolName}" is an app-only UI tool and requires the io.modelcontextprotocol/ui (${RESOURCE_MIME_TYPE}) client capability.`,
+          },
+        ],
+      };
+    }
+    return null;
+  }
+
+  mcpServer.server.oninitialized = () => {
+    logger.info(`MCP client initialized (mcpAppsUi=${hasUiCapability()})`);
   };
 
   const loopback = await startLoopbackServer({
+    dataDir,
     stagedStore,
-    draftStore,
-    getAllowedRoots: computeAllowedRoots,
-    geminiService,
     logger,
     onStaged: () => {
       if (mcpServer.isConnected()) {
@@ -187,102 +204,11 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
   };
 
-  async function resolveWorkspaceContext(explicitWorkspaceDir) {
-    const prefs = prefsStore.read();
-    const envRoots = parseEnvAllowedRoots();
-
-    // 1. Explicit workspaceDir input
-    if (typeof explicitWorkspaceDir === 'string' && explicitWorkspaceDir.trim()) {
-      const resolved = path.resolve(expandInputPath(explicitWorkspaceDir.trim()));
-      if (isBlockedSystemPath(resolved, { rejectBareHome: true })) {
-        throw createAppError(
-          `Access denied: workspace directory "${resolved}" cannot be a protected system root or bare home directory.`,
-          403
-        );
-      }
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-        throw createAppError(`Workspace directory does not exist: "${resolved}"`, 400);
-      }
-      const realDir = fs.realpathSync(resolved);
-      if (isBlockedSystemPath(realDir, { rejectBareHome: true })) {
-        throw createAppError(
-          `Access denied: resolved workspace directory "${realDir}" cannot be a protected system root or bare home directory.`,
-          403
-        );
-      }
-      if (envRoots.length > 0) {
-        const { isWithinAllowedRoot } = computeAllowedRoots();
-        if (!isWithinAllowedRoot(realDir)) {
-          throw createAppError(
-            `Access denied: workspace directory "${realDir}" is outside AGY_PAINT_STUDIO_ALLOWED_ROOTS.`,
-            403
-          );
-        }
-      }
-      currentWorkspaceDir = realDir;
-      explicitWorkspaceRoots.add(realDir);
-      prefsStore.update({ lastWorkspace: realDir });
-      return {
-        workspaceDir: realDir,
-        workspaceRoots: Array.from(new Set([realDir, ...envRoots])),
-        preferences: prefsStore.read(),
-      };
-    }
-
-    // 2. Persisted lastWorkspace in ${PLUGIN_DATA} (when allowed)
-    if (
-      prefs.lastWorkspace &&
-      !isBlockedSystemPath(prefs.lastWorkspace, { rejectBareHome: true }) &&
-      fs.existsSync(prefs.lastWorkspace) &&
-      fs.statSync(prefs.lastWorkspace).isDirectory()
-    ) {
-      const realLast = fs.realpathSync(prefs.lastWorkspace);
-      const { isWithinAllowedRoot } = computeAllowedRoots();
-      if (envRoots.length === 0 || isWithinAllowedRoot(realLast)) {
-        currentWorkspaceDir = realLast;
-        return {
-          workspaceDir: currentWorkspaceDir,
-          workspaceRoots: envRoots,
-          preferences: prefs,
-        };
-      }
-    }
-
-    // 3. Configured AGY_PAINT_STUDIO_ALLOWED_ROOTS env var (first existing directory)
-    for (const root of envRoots) {
-      if (fs.existsSync(root) && fs.statSync(root).isDirectory()) {
-        const realRoot = fs.realpathSync(root);
-        if (isBlockedSystemPath(realRoot, { rejectBareHome: true })) {
-          continue;
-        }
-        currentWorkspaceDir = root;
-        prefsStore.update({ lastWorkspace: root });
-        return {
-          workspaceDir: root,
-          workspaceRoots: envRoots,
-          preferences: prefsStore.read(),
-        };
-      }
-    }
-
-    // 4. No workspace resolved yet; UI presents clean picker
-    return {
-      workspaceDir: null,
-      workspaceRoots: envRoots,
-      preferences: prefs,
-    };
-  }
-
   // Delivered ONLY via visibility: ["app"] paint_studio_get_state — never in model-visible tool results
   function buildAppOnlyTransferPayload() {
     return {
       origin: loopback.origin,
       token: loopback.token,
-      stageUrl: loopback.stageUrl,
-      openUrl: loopback.openUrl,
-      saveUrl: loopback.saveUrl,
-      draftUrl: loopback.draftUrl,
-      refineUrl: loopback.refineUrl,
     };
   }
 
@@ -296,7 +222,10 @@ export async function createPaintStudioMcpServer(options = {}) {
       _meta: uiResourceMeta,
     },
     async () => {
-      const html = loadAppHtml(htmlPath);
+      const html = allowHtmlCache && cachedAppHtml !== null ? cachedAppHtml : loadAppHtml(htmlPath);
+      if (allowHtmlCache && cachedAppHtml === null) {
+        cachedAppHtml = html;
+      }
       return {
         contents: [
           {
@@ -349,16 +278,20 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Paint Studio',
       description:
         'Open the interactive multi-layer Paint Studio canvas in the Antigravity side pane. ' +
-        'All parameters are optional: launch with {} for a blank canvas, or pass a file path (.psd, .png, .jpg, .jpeg, .webp) or workspaceDir.',
+        'Pass the active workspace directory (and optional target path or bind_token), or call with {} to open in unbound Connect Workspace mode.',
       inputSchema: z.object({
-        file: z
+        workspace: z
           .string()
           .optional()
-          .describe('Optional path or file:// URI to a .psd or raster image file to open.'),
-        workspaceDir: z
+          .describe('Active workspace or linked Git worktree directory path or file:// URI.'),
+        target: z
           .string()
           .optional()
-          .describe('Optional workspace directory path or file:// URI for browsing and saving.'),
+          .describe('Optional relative file path within workspace (or absolute path) to a .psd or raster image file to open.'),
+        bind_token: z
+          .string()
+          .optional()
+          .describe('Optional single-use bind token from a [Paint Studio · Connect Workspace] request.'),
         width: z
           .number()
           .int()
@@ -376,7 +309,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         asLayer: z
           .boolean()
           .optional()
-          .describe('When true and file is provided, insert the image as a new layer.'),
+          .describe('When true and target is provided, insert the image as a new layer.'),
       }),
       _meta: {
         ui: {
@@ -384,188 +317,304 @@ export async function createPaintStudioMcpServer(options = {}) {
           visibility: ['model', 'app'],
         },
         'com.google.antigravity/ui': {
-          entrypoints: [{ type: 'aux_pane', title: 'Paint Studio' }],
+          entrypoints: [
+            {
+              type: 'aux_pane',
+              title: 'Paint Studio',
+              hideFloatingComposer: true,
+            },
+          ],
         },
       },
     },
     async (args = {}) => {
       try {
-        const ws = await resolveWorkspaceContext(args.workspaceDir);
+        const rawWorkspace = typeof args.workspace === 'string' ? args.workspace.trim() : '';
+        const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
+        const rawBindToken = typeof args.bind_token === 'string' ? args.bind_token.trim() : '';
+
+        if (rawBindToken && !isValidBindToken(rawBindToken)) {
+          throw createAppError(
+            'Invalid bind_token: must be 16 to 128 URL-safe characters ([A-Za-z0-9_-]).',
+            400
+          );
+        }
+
         const hasExplicitCanvasDims =
           typeof args.width === 'number' || typeof args.height === 'number';
+        const width = typeof args.width === 'number' ? args.width : 800;
+        const height = typeof args.height === 'number' ? args.height : 600;
+        const asLayer = Boolean(args.asLayer);
+        const uiSupported = hasUiCapability();
+
+        // Unbound mode: no workspace and no target -> zero fallback to cwd or lastWorkspace
+        if (!rawWorkspace && !rawTarget) {
+          const unboundPayload = {
+            workspace: '',
+            needsWorkspace: true,
+            worktree: null,
+            target: null,
+            initialFile: null,
+            initialFileError: null,
+            asLayer,
+            width,
+            height,
+            hasExplicitCanvasDims,
+            uiSupported,
+          };
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Paint Studio opened in unbound Connect Workspace mode. Pass an explicit workspace directory to bind a project.',
+              },
+            ],
+            structuredContent: unboundPayload,
+          };
+        }
+
+        let workspaceDir = '';
+        let worktree = null;
+        let resolvedFile = null;
+        let normalizedTarget = null;
+
+        if (rawWorkspace) {
+          const validated = validateWorkspacePath(rawWorkspace);
+          workspaceDir = validated.workspaceDir;
+          worktree = validated.worktree;
+
+          if (rawTarget) {
+            if (isExplicitAbsoluteOrUri(rawTarget)) {
+              resolvedFile = path.resolve(expandInputPath(rawTarget));
+            } else {
+              const safeRel = validateRelativeTarget(rawTarget);
+              resolvedFile = path.resolve(workspaceDir, safeRel);
+              normalizedTarget = safeRel;
+            }
+          }
+        } else {
+          // Only rawTarget was provided: must be explicit absolute path (never fall back to process.cwd())
+          const expandedTarget = expandInputPath(rawTarget);
+          if (!path.isAbsolute(expandedTarget)) {
+            throw createAppError(
+              'Relative target path requires an explicit "workspace" directory.',
+              400
+            );
+          }
+          resolvedFile = path.resolve(expandedTarget);
+          const validated = validateWorkspacePath(path.dirname(resolvedFile));
+          workspaceDir = validated.workspaceDir;
+          worktree = validated.worktree;
+          normalizedTarget = path.basename(resolvedFile);
+        }
 
         let initialFile = null;
         let initialFileError = null;
 
-        if (typeof args.file === 'string' && args.file.trim()) {
-          const expanded = expandInputPath(args.file.trim());
-          const resolvedFile =
-            !path.isAbsolute(expanded) && ws.workspaceDir
-              ? path.resolve(ws.workspaceDir, expanded)
-              : path.resolve(expanded);
-
-          // When AGY_PAINT_STUDIO_ALLOWED_ROOTS is unset, authorize the parent directory
-          // of an explicitly requested absolute file (such as an Antigravity git worktree)
-          // unless it is a protected system directory or bare $HOME.
-          if (parseEnvAllowedRoots().length === 0 && path.isAbsolute(expanded)) {
-            const fileParent = path.dirname(resolvedFile);
-            if (!isBlockedSystemPath(fileParent, { rejectBareHome: true })) {
-              if (fs.existsSync(fileParent) && fs.statSync(fileParent).isDirectory()) {
-                const realParent = fs.realpathSync(fileParent);
-                if (!isBlockedSystemPath(realParent, { rejectBareHome: true })) {
-                  explicitWorkspaceRoots.add(fileParent);
-                  explicitWorkspaceRoots.add(realParent);
-                }
-              } else {
-                explicitWorkspaceRoots.add(fileParent);
-              }
-            }
-          }
-
-          const { isWithinAllowedRoot } = computeAllowedRoots();
-          const { ext } = validateTargetPath(resolvedFile, isWithinAllowedRoot, {
-            allowedExtensions: ALLOWED_READ_EXTENSIONS,
-            forbidAllSystemGenerated: false,
-          });
-
-          const displayName = path.basename(resolvedFile);
-          if (!fs.existsSync(resolvedFile)) {
-            initialFileError = {
-              statusCode: 404,
-              filePath: resolvedFile,
-              displayName,
-              message: `File not found: "${resolvedFile}"`,
-            };
-          } else {
-            const realFile = fs.realpathSync(resolvedFile);
-            const { ext: realExt } = validateTargetPath(realFile, isWithinAllowedRoot, {
-              allowedExtensions: ALLOWED_READ_EXTENSIONS,
-              forbidAllSystemGenerated: false,
+        if (resolvedFile) {
+          try {
+            const readable = resolveReadableFile(resolvedFile, {
+              workspaceDir,
+              extraAllowedDirs: [dataDir, stagedStore.stagedDir],
             });
-            const stat = fs.statSync(realFile);
-            if (!stat.isFile()) {
-              throw createAppError(`Path is not a regular file: "${resolvedFile}"`, 400);
-            }
-            if (stat.size > MAX_STAGE_BYTES) {
-              throw createAppError(
-                `File "${resolvedFile}" exceeds maximum allowed size of ${MAX_STAGE_BYTES} bytes.`,
-                413
-              );
-            }
             initialFile = {
-              path: realFile,
-              name: path.basename(realFile),
-              ext: realExt || ext,
-              size: stat.size,
-              mtimeMs: stat.mtimeMs,
-              asLayer: Boolean(args.asLayer),
+              path: readable.path,
+              name: readable.name,
+              ext: readable.ext,
+              size: readable.size,
+              mtimeMs: readable.mtimeMs,
+              asLayer,
             };
-            prefsStore.update({ addRecentFile: realFile });
+            normalizedTarget = readable.path.startsWith(workspaceDir + path.sep)
+              ? path.relative(workspaceDir, readable.path)
+              : readable.name;
+            prefsStore.update({ addRecentFile: readable.path });
+          } catch (err) {
+            if (err?.statusCode === 404) {
+              const missingPath = err.filePath || resolvedFile;
+              initialFileError = {
+                statusCode: 404,
+                filePath: missingPath,
+                displayName: path.basename(missingPath),
+                message: err.message,
+              };
+              if (!normalizedTarget && missingPath.startsWith(workspaceDir + path.sep)) {
+                normalizedTarget = path.relative(workspaceDir, missingPath);
+              }
+            } else {
+              throw err;
+            }
           }
         }
 
-        const suggestedDirs = getSuggestedDirs(stagedStore.stagedDir);
-        const updatedPrefs = prefsStore.read();
-        const uiCap = getUiCapability(mcpServer.server.getClientCapabilities());
-        const uiSupported = Boolean(uiCap?.mimeTypes?.includes(RESOURCE_MIME_TYPE));
-        const environment =
-          typeof geminiService.getEnvironmentStatus === 'function'
-            ? await geminiService.getEnvironmentStatus()
-            : null;
+        const structuredPayload = {
+          workspace: workspaceDir,
+          needsWorkspace: false,
+          worktree,
+          target: normalizedTarget,
+          initialFile,
+          initialFileError,
+          asLayer,
+          width,
+          height,
+          hasExplicitCanvasDims,
+          uiSupported,
+        };
 
-        const summaryParts = ['Paint Studio opened in the side pane.'];
+        if (rawBindToken) {
+          bindStore.fulfill(rawBindToken, structuredPayload);
+        }
+
+        const summaryParts = ['Paint Studio opened in the side pane.', `Workspace: ${workspaceDir}`];
+        if (worktree) {
+          summaryParts.push(
+            `Git worktree: ${worktree.kind} (${worktree.repo}${worktree.branch ? `@${worktree.branch}` : ''})`
+          );
+        }
         if (initialFile) {
           summaryParts.push(`Loaded file: ${initialFile.path}`);
         } else if (initialFileError) {
           summaryParts.push(`Requested file was not found: ${initialFileError.filePath}`);
         }
-        if (ws.workspaceDir) {
-          summaryParts.push(`Workspace: ${ws.workspaceDir}`);
+        if (rawBindToken) {
+          summaryParts.push('Workspace bind token fulfilled.');
         }
 
-        // Security: never return loopback transfer credentials in model-visible tool results
+        // Security: never return loopback transfer credentials or secrets in model-visible tool results
         return {
           content: [{ type: 'text', text: summaryParts.join(' ') }],
-          structuredContent: {
-            workspaceDir: ws.workspaceDir,
-            workspaceRoots: ws.workspaceRoots,
-            suggestedDirs,
-            preferences: updatedPrefs,
-            initialFile,
-            initialFileError,
-            draft: draftStore.getMeta(),
-            environment,
-            uiSupported,
-            canvasDefaults: hasExplicitCanvasDims
-              ? {
-                  width: args.width ?? 800,
-                  height: args.height ?? 600,
-                }
-              : null,
-          },
+          structuredContent: structuredPayload,
         };
       } catch (err) {
         logger.error('open_paint_studio failed', err);
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message || 'Failed to open Paint Studio.' }],
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to open Paint Studio.'),
+            },
+          ],
         };
       }
     }
   );
 
-  // 4. App-only tool: paint_studio_get_state (delivers loopback transfer token strictly to the UI)
+  // 4. App-only tool: paint_studio_wait_workspace_bind (single-use bind token rendezvous)
+  registerAppTool(
+    mcpServer,
+    'paint_studio_wait_workspace_bind',
+    {
+      title: 'Wait for Paint Studio Workspace Bind',
+      description: 'Wait for a single-use workspace bind_token to be fulfilled by open_paint_studio.',
+      inputSchema: z.object({
+        bind_token: z.string(),
+        timeout_ms: z.number().int().min(500).max(15000).optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const uiErr = requireUiCapability('paint_studio_wait_workspace_bind');
+      if (uiErr) return uiErr;
+
+      try {
+        const result = await bindStore.wait(args.bind_token, args.timeout_ms);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: result.bound
+                ? `Workspace bound: ${result.payload?.workspace || ''}`
+                : 'Workspace bind timed out.',
+            },
+          ],
+          structuredContent: {
+            bound: result.bound,
+            payload: result.payload,
+          },
+        };
+      } catch (err) {
+        logger.error('paint_studio_wait_workspace_bind failed', err);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed waiting for workspace bind.'),
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // 5. App-only tool: paint_studio_get_state (delivers loopback transfer token strictly to the UI)
   registerAppTool(
     mcpServer,
     'paint_studio_get_state',
     {
       title: 'Get Paint Studio State',
-      description: 'Retrieve loopback transfer configuration, workspace roots, draft metadata, and persisted preferences.',
-      inputSchema: z.object({}),
+      description:
+        'Retrieve loopback transfer configuration, validated workspace info, settings, and persisted preferences.',
+      inputSchema: z.object({
+        workspace: z.string().optional(),
+      }),
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
-    async () => {
+    async (args = {}) => {
+      const uiErr = requireUiCapability('paint_studio_get_state');
+      if (uiErr) return uiErr;
+
       try {
-        const ws = await resolveWorkspaceContext(undefined);
-        const environment =
-          typeof geminiService.getEnvironmentStatus === 'function'
-            ? await geminiService.getEnvironmentStatus()
-            : null;
+        let workspace = '';
+        let worktree = null;
+        if (typeof args.workspace === 'string' && args.workspace.trim()) {
+          const validated = validateWorkspacePath(args.workspace);
+          workspace = validated.workspaceDir;
+          worktree = validated.worktree;
+        }
+
+        const settings =
+          typeof geminiService.getSettings === 'function' ? geminiService.getSettings() : null;
+
         return {
           content: [{ type: 'text', text: 'Paint Studio state loaded.' }],
           structuredContent: {
             transfer: buildAppOnlyTransferPayload(),
-            workspaceDir: ws.workspaceDir,
-            workspaceRoots: ws.workspaceRoots,
-            suggestedDirs: getSuggestedDirs(stagedStore.stagedDir),
-            preferences: ws.preferences,
-            stagedFiles: stagedStore.list(),
-            draft: draftStore.getMeta(),
-            environment,
+            workspace,
+            worktree,
+            preferences: prefsStore.read(),
+            staged: stagedStore.list(),
+            settings,
           },
         };
       } catch (err) {
         logger.error('paint_studio_get_state failed', err);
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message || 'Failed to load state.' }],
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to load state.'),
+            },
+          ],
         };
       }
     }
   );
 
-  // 5. App-only tool: paint_studio_save_preferences
+  // 6. App-only tool: paint_studio_save_preferences (UI ergonomics only)
   registerAppTool(
     mcpServer,
     'paint_studio_save_preferences',
     {
       title: 'Save Paint Studio Preferences',
-      description: 'Persist tool and directory preferences to plugin data storage.',
+      description: 'Persist UI and tool ergonomics preferences to plugin data storage.',
       inputSchema: z.object({
-        lastWorkspace: z.string().nullable().optional(),
-        lastSaveDirectory: z.string().nullable().optional(),
         lastSaveBasename: z.string().nullable().optional(),
         lastFormat: z.enum(['psd', 'png', 'jpg', 'webp']).nullable().optional(),
         brushSize: z.number().min(1).max(100).nullable().optional(),
@@ -576,7 +625,6 @@ export async function createPaintStudioMcpServer(options = {}) {
         canvasPreset: z
           .enum(['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'])
           .optional(),
-        autosaveDraft: z.boolean().optional(),
         addRecentFile: z.string().optional(),
       }),
       _meta: {
@@ -584,35 +632,11 @@ export async function createPaintStudioMcpServer(options = {}) {
       },
     },
     async (args = {}) => {
+      const uiErr = requireUiCapability('paint_studio_save_preferences');
+      if (uiErr) return uiErr;
+
       try {
-        const sanitizedArgs = { ...args };
-        if (typeof sanitizedArgs.lastWorkspace === 'string' && sanitizedArgs.lastWorkspace.trim()) {
-          const resolvedWs = path.resolve(expandInputPath(sanitizedArgs.lastWorkspace));
-          if (isBlockedSystemPath(resolvedWs, { rejectBareHome: true })) {
-            throw createAppError(
-              `Access denied: lastWorkspace "${resolvedWs}" cannot be a protected system root or bare home directory.`,
-              403
-            );
-          }
-          if (!fs.existsSync(resolvedWs) || !fs.statSync(resolvedWs).isDirectory()) {
-            throw createAppError(`Workspace directory does not exist: "${resolvedWs}"`, 404);
-          }
-          const realWs = fs.realpathSync(resolvedWs);
-          if (isBlockedSystemPath(realWs, { rejectBareHome: true })) {
-            throw createAppError(
-              `Access denied: resolved lastWorkspace "${realWs}" cannot be a protected system root or bare home directory.`,
-              403
-            );
-          }
-          sanitizedArgs.lastWorkspace = realWs;
-        }
-        const updated = prefsStore.update(sanitizedArgs);
-        if (
-          updated.lastWorkspace &&
-          !isBlockedSystemPath(updated.lastWorkspace, { rejectBareHome: true })
-        ) {
-          currentWorkspaceDir = updated.lastWorkspace;
-        }
+        const updated = prefsStore.update(args);
         return {
           content: [{ type: 'text', text: 'Preferences saved.' }],
           structuredContent: { preferences: updated },
@@ -621,115 +645,79 @@ export async function createPaintStudioMcpServer(options = {}) {
         logger.error('paint_studio_save_preferences failed', err);
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message || 'Failed to save preferences.' }],
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to save preferences.'),
+            },
+          ],
         };
       }
     }
   );
 
-  // 6. App-only tool: paint_studio_set_workspace
-  registerAppTool(
-    mcpServer,
-    'paint_studio_set_workspace',
-    {
-      title: 'Set Paint Studio Workspace',
-      description: 'Validate and persist an explicit user-selected workspace directory.',
-      inputSchema: z.object({
-        directory: z.string().min(1),
-      }),
-      _meta: {
-        ui: { visibility: ['app'] },
-      },
-    },
-    async ({ directory }) => {
-      try {
-        const homeDir = os.homedir();
-        const targetDir = path.resolve(expandInputPath(directory, homeDir));
-        if (isBlockedSystemPath(targetDir, { rejectBareHome: true, homeDir })) {
-          throw createAppError(
-            `Access denied: directory "${targetDir}" cannot be a protected system root or bare home directory.`,
-            403
-          );
-        }
-        if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
-          throw createAppError(`Workspace directory does not exist: "${targetDir}"`, 404);
-        }
-        const realDir = fs.realpathSync(targetDir);
-        if (isBlockedSystemPath(realDir, { rejectBareHome: true, homeDir })) {
-          throw createAppError(
-            `Access denied: resolved directory "${realDir}" cannot be a protected system root or bare home directory.`,
-            403
-          );
-        }
-        const envRoots = parseEnvAllowedRoots();
-        if (envRoots.length > 0 && !computeAllowedRoots().isWithinAllowedRoot(realDir)) {
-          throw createAppError(
-            `Access denied: directory "${realDir}" is outside AGY_PAINT_STUDIO_ALLOWED_ROOTS.`,
-            403
-          );
-        }
-        currentWorkspaceDir = realDir;
-        explicitWorkspaceRoots.add(realDir);
-        const preferences = prefsStore.update({ lastWorkspace: realDir });
-        const listing = listBrowseDirectory(realDir, computeAllowedRoots().isWithinAllowedRoot);
-        return {
-          content: [{ type: 'text', text: `Workspace set to ${realDir}` }],
-          structuredContent: {
-            workspaceDir: realDir,
-            preferences,
-            listing,
-          },
-        };
-      } catch (err) {
-        logger.error('paint_studio_set_workspace failed', err);
-        return {
-          isError: true,
-          content: [{ type: 'text', text: err.message || 'Failed to set workspace.' }],
-        };
-      }
-    }
-  );
-
-  // 7. App-only tool: paint_studio_list_files
+  // 7. App-only tool: paint_studio_list_files (strictly confined to explicit workspace)
   registerAppTool(
     mcpServer,
     'paint_studio_list_files',
     {
-      title: 'List Workspace or Staged Files',
-      description: 'List directories and image/PSD files inside an allowed workspace or plugin data directory.',
+      title: 'List Workspace Files',
+      description:
+        'List directories and image/PSD files strictly inside the explicit workspace directory.',
       inputSchema: z.object({
-        directory: z.string().optional(),
+        workspace: z.string().min(1),
+        dir: z.string().optional(),
       }),
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
-    async (args = {}) => {
-      try {
-        const ws = await resolveWorkspaceContext(undefined);
-        const suggested = getSuggestedDirs(stagedStore.stagedDir);
-        const targetDir =
-          (typeof args.directory === 'string' && args.directory.trim()) ||
-          ws.workspaceDir ||
-          suggested.stagedDir;
+    async (args) => {
+      const uiErr = requireUiCapability('paint_studio_list_files');
+      if (uiErr) return uiErr;
 
-        const { isWithinAllowedRoot } = computeAllowedRoots();
-        const listing = listBrowseDirectory(targetDir, isWithinAllowedRoot);
+      try {
+        const { workspaceDir } = validateWorkspacePath(args.workspace);
+        let targetDir = workspaceDir;
+
+        if (typeof args.dir === 'string' && args.dir.trim()) {
+          const rawDir = args.dir.trim();
+          if (rawDir === '.') {
+            targetDir = workspaceDir;
+          } else if (isExplicitAbsoluteOrUri(rawDir)) {
+            targetDir = path.resolve(expandInputPath(rawDir));
+          } else {
+            const safeRel = validateRelativeTarget(rawDir);
+            targetDir = path.resolve(workspaceDir, safeRel);
+          }
+        }
+
+        const listing = listBrowseDirectory(targetDir, workspaceDir);
         return {
-          content: [{ type: 'text', text: `Listed ${listing.entries.length} items in ${listing.currentDir}` }],
+          content: [
+            {
+              type: 'text',
+              text: `Listed ${listing.entries.length} items in ${listing.currentDir}`,
+            },
+          ],
           structuredContent: {
-            listing,
-            workspaceDir: ws.workspaceDir,
-            workspaceRoots: ws.workspaceRoots,
-            suggestedDirs: suggested,
-            stagedFiles: stagedStore.list(),
+            workspace: workspaceDir,
+            currentDir: listing.currentDir,
+            parentDir: listing.parentDir,
+            entries: listing.entries,
+            staged: stagedStore.list(),
           },
         };
       } catch (err) {
         logger.error('paint_studio_list_files failed', err);
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message || 'Failed to list files.' }],
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to list files.'),
+            },
+          ],
         };
       }
     }
@@ -741,17 +729,22 @@ export async function createPaintStudioMcpServer(options = {}) {
     'paint_studio_refine_image',
     {
       title: 'Refine Staged Image with Gemini',
-      description: 'Refine a staged Paint Studio image using Gemini, emitting MCP progress updates and staging the output.',
+      description:
+        'Refine a staged Paint Studio image using Gemini, emitting MCP progress updates and staging the output.',
       inputSchema: z.object({
         stagedId: z.string().min(1),
-        stylePreset: z.string().optional(),
+        preset: z.enum(['polish', 'watercolor', '2d-anime']).optional(),
         prompt: z.string().optional(),
+        workspace: z.string().optional(),
       }),
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
     async (args, extra) => {
+      const uiErr = requireUiCapability('paint_studio_refine_image');
+      if (uiErr) return uiErr;
+
       const progressToken = extra?._meta?.progressToken;
       const sendProgress = async (progress, message) => {
         if (progressToken === undefined || progressToken === null) return;
@@ -772,6 +765,12 @@ export async function createPaintStudioMcpServer(options = {}) {
       };
 
       try {
+        if (typeof args.workspace === 'string' && args.workspace.trim()) {
+          validateWorkspacePath(args.workspace);
+        }
+
+        const activePreset = args.preset ?? '';
+
         await sendProgress(10, 'Loading staged canvas image...');
         const stagedInput = stagedStore.read(args.stagedId.trim());
 
@@ -789,7 +788,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         try {
           result = await geminiService.refineImage({
             image: stagedInput.buffer.toString('base64'),
-            stylePreset: args.stylePreset ?? '',
+            preset: activePreset,
             prompt: args.prompt ?? '',
             signal: extra?.signal,
           });
@@ -812,16 +811,166 @@ export async function createPaintStudioMcpServer(options = {}) {
           }
         }
 
+        const activeModel = geminiService.model || DEFAULT_MODEL;
         await sendProgress(100, 'Refinement complete.');
         return {
           content: [{ type: 'text', text: `Refined image staged as ${stagedOut.stagedId}` }],
-          structuredContent: stagedOut,
+          structuredContent: {
+            staged: stagedOut,
+            preset: activePreset || null,
+            model: activeModel,
+          },
         };
       } catch (err) {
         logger.error('paint_studio_refine_image failed', err);
         return {
           isError: true,
-          content: [{ type: 'text', text: err.message || 'AI refinement failed.' }],
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'AI refinement failed.'),
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // 9. App-only tool: app_get_settings
+  registerAppTool(
+    mcpServer,
+    'app_get_settings',
+    {
+      title: 'Get AI Auth Settings',
+      description: 'Return secret-free AI authentication settings resolved from ${PLUGIN_DATA}/.env.',
+      inputSchema: z.object({}),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async () => {
+      const uiErr = requireUiCapability('app_get_settings');
+      if (uiErr) return uiErr;
+
+      try {
+        const settings = geminiService.getSettings();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: settings.auth.configured
+                ? `AI authentication configured (${settings.auth.backend}): ${settings.auth.detail}`
+                : `AI authentication not configured: ${settings.auth.detail}`,
+            },
+          ],
+          structuredContent: settings,
+        };
+      } catch (err) {
+        logger.error('app_get_settings failed', err);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to read AI settings.'),
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // 10. App-only tool: app_configure_enterprise_auth (save-only)
+  registerAppTool(
+    mcpServer,
+    'app_configure_enterprise_auth',
+    {
+      title: 'Configure Enterprise / ADC Auth',
+      description:
+        'Persist Google Cloud Project ID and location for Gemini Enterprise / ADC authentication to ${PLUGIN_DATA}/.env (save-only).',
+      inputSchema: z.object({
+        project: z.string(),
+        location: z.string().optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args) => {
+      const uiErr = requireUiCapability('app_configure_enterprise_auth');
+      if (uiErr) return uiErr;
+
+      try {
+        const settings = geminiService.configureEnterpriseAuth({
+          project: args.project,
+          location: args.location,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Saved Google Cloud ADC settings (${settings.auth.project}, ${settings.auth.location}) to ${settings.env_path}.`,
+            },
+          ],
+          structuredContent: settings,
+        };
+      } catch (err) {
+        logger.error('app_configure_enterprise_auth failed', err);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'Failed to save Enterprise authentication settings.'),
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // 11. App-only tool: app_refresh_auth (reload .env + live ListModels probe)
+  registerAppTool(
+    mcpServer,
+    'app_refresh_auth',
+    {
+      title: 'Refresh and Verify AI Auth',
+      description:
+        'Reload ${PLUGIN_DATA}/.env, validate expected backend, and run a live authentication probe.',
+      inputSchema: z.object({
+        expected_backend: z.enum(['gemini_enterprise', 'gemini_api', '']).optional(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args = {}) => {
+      const uiErr = requireUiCapability('app_refresh_auth');
+      if (uiErr) return uiErr;
+
+      try {
+        const result = await geminiService.refreshAuth({
+          expected_backend: args.expected_backend ?? '',
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `AI authentication verified (${result.auth.backend}): ${result.auth.detail}`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('app_refresh_auth failed', err);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: redactSecrets(err?.message || 'AI authentication verification failed.'),
+            },
+          ],
         };
       }
     }
@@ -833,9 +982,11 @@ export async function createPaintStudioMcpServer(options = {}) {
     dataDir,
     prefsStore,
     stagedStore,
-    draftStore,
+    bindStore,
+    geminiService,
     logger,
     async close() {
+      bindStore.clear();
       await loopback.close();
       if (mcpServer.isConnected()) {
         await mcpServer.close();
@@ -844,8 +995,8 @@ export async function createPaintStudioMcpServer(options = {}) {
   };
 }
 
-function isMainEntrypoint() {
-  if (!process.argv[1] || process.env.NODE_ENV === 'test') return false;
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
   try {
     return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
   } catch {
@@ -853,26 +1004,36 @@ function isMainEntrypoint() {
   }
 }
 
-if (isMainEntrypoint()) {
-  let ctx = null;
-  try {
-    ctx = await createPaintStudioMcpServer();
-    const transport = new StdioServerTransport();
-    await ctx.mcpServer.connect(transport);
-    ctx.logger.info(`Paint Studio MCP server started (loopback ${ctx.loopback.origin})`);
+if (isDirectExecution()) {
+  if (process.argv[2] === 'setup' && process.argv[3] === 'auth') {
+    try {
+      const exitCode = await runSetupAuthCli(process.argv.slice(4));
+      process.exit(exitCode);
+    } catch (err) {
+      process.stderr.write(`[paint-studio] setup auth failed: ${redactSecrets(err?.message || err)}\n`);
+      process.exit(1);
+    }
+  } else {
+    let ctx = null;
+    try {
+      ctx = await createPaintStudioMcpServer();
+      const transport = new StdioServerTransport();
+      await ctx.mcpServer.connect(transport);
+      ctx.logger.info(`Paint Studio MCP server started (loopback ${ctx.loopback.origin})`);
 
-    const shutdown = async () => {
-      try {
-        await ctx?.close();
-      } finally {
-        process.exit(0);
-      }
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
-  } catch (err) {
-    process.stderr.write(`[paint-studio] Fatal startup error: ${err?.stack || err}\n`);
-    await ctx?.close().catch(() => {});
-    process.exit(1);
+      const shutdown = async () => {
+        try {
+          await ctx?.close();
+        } finally {
+          process.exit(0);
+        }
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    } catch (err) {
+      process.stderr.write(`[paint-studio] Fatal startup error: ${redactSecrets(err?.stack || err)}\n`);
+      await ctx?.close().catch(() => {});
+      process.exit(1);
+    }
   }
 }
