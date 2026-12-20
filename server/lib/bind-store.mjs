@@ -16,18 +16,15 @@
 
 import { createAppError } from './storage.mjs';
 
-const BIND_TOKEN_RE = /^[A-Za-z0-9_-]+$/;
+export const MIN_BIND_TOKEN_LEN = 24;
+export const MAX_BIND_TOKEN_LEN = 64;
+const BIND_TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
 const MIN_WAIT_TIMEOUT_MS = 500;
 const MAX_WAIT_TIMEOUT_MS = 15_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 12_000;
 
 export function isValidBindToken(token) {
-  return (
-    typeof token === 'string' &&
-    token.length >= 16 &&
-    token.length <= 128 &&
-    BIND_TOKEN_RE.test(token)
-  );
+  return typeof token === 'string' && BIND_TOKEN_RE.test(token);
 }
 
 export class WorkspaceBindStore {
@@ -63,7 +60,7 @@ export class WorkspaceBindStore {
   fulfill(token, payload) {
     if (!isValidBindToken(token)) {
       throw createAppError(
-        'Invalid bind_token: must be 16 to 128 URL-safe characters ([A-Za-z0-9_-]).',
+        'Invalid bind_token: must be 24 to 64 URL-safe characters ([A-Za-z0-9_-]).',
         400
       );
     }
@@ -93,7 +90,7 @@ export class WorkspaceBindStore {
   wait(token, timeoutMs = DEFAULT_WAIT_TIMEOUT_MS) {
     if (!isValidBindToken(token)) {
       throw createAppError(
-        'Invalid bind_token: must be 16 to 128 URL-safe characters ([A-Za-z0-9_-]).',
+        'Invalid bind_token: must be 24 to 64 URL-safe characters ([A-Za-z0-9_-]).',
         400
       );
     }

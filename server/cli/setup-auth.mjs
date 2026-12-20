@@ -17,16 +17,13 @@
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import {
-  ReloadDotEnv,
   initDotEnvFile,
+  loadDotEnv,
   resolveAuthFromValues,
   resolveEnvPath,
-  upsertDotEnvSecret,
   writeEnterpriseDotEnv,
 } from '../lib/dotenv.mjs';
 import { resolveDataDir } from '../lib/storage.mjs';
-
-const SECRET_KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 
 const USAGE_TEXT = `Usage: paint-studio setup auth [options]
 
@@ -38,110 +35,9 @@ Options:
   --init                             Create \${PLUGIN_DATA}/.env with a template if missing
   --enterprise <project>             Configure Google Cloud ADC authentication
   --location <loc>                   Google Cloud location for --enterprise (default: global)
-  --set-secret <KEY>                 Prompt for a secret on TTY without echo and save it to .env
   --data-dir <dir>                   Override the plugin data directory
   -h, --help                         Show this help message
 `;
-
-function readHiddenSecret(stdin, stdout, promptText) {
-  return new Promise((resolve, reject) => {
-    const bytes = [];
-    const wasRaw = Boolean(stdin.isRaw);
-    const hasSetRawMode = typeof stdin.setRawMode === 'function';
-
-    let settled = false;
-    const cleanup = () => {
-      stdin.removeListener('data', onData);
-      stdin.removeListener('end', onEnd);
-      stdin.removeListener('error', onError);
-      if (hasSetRawMode) {
-        try {
-          stdin.setRawMode(wasRaw);
-        } catch {
-          // Ignore terminal teardown errors
-        }
-      }
-      if (typeof stdin.pause === 'function') {
-        stdin.pause();
-      }
-    };
-
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      stdout.write('\n');
-      const rawBuf = Buffer.from(bytes);
-      bytes.fill(0);
-      bytes.length = 0;
-      resolve(rawBuf);
-    };
-
-    const cancel = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      bytes.fill(0);
-      bytes.length = 0;
-      stdout.write('\n');
-      const err = new Error('Secret entry cancelled.');
-      err.cancelled = true;
-      reject(err);
-    };
-
-    const onError = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      bytes.fill(0);
-      bytes.length = 0;
-      reject(err);
-    };
-
-    const onEnd = () => {
-      finish();
-    };
-
-    const onData = (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-      for (let i = 0; i < buf.length; i++) {
-        const b = buf[i];
-        if (b === 0x03) {
-          cancel();
-          return;
-        }
-        if (b === 0x04 || b === 0x0d || b === 0x0a) {
-          finish();
-          return;
-        }
-        if (b === 0x7f || b === 0x08) {
-          // Remove trailing UTF-8 continuation bytes (10xxxxxx) and the leading byte
-          while (bytes.length > 0 && (bytes[bytes.length - 1] & 0xc0) === 0x80) {
-            bytes.pop();
-          }
-          if (bytes.length > 0) {
-            bytes.pop();
-          }
-          continue;
-        }
-        if (b >= 0x20) {
-          bytes.push(b);
-        }
-      }
-    };
-
-    stdout.write(promptText);
-    if (hasSetRawMode) {
-      stdin.setRawMode(true);
-    }
-    if (typeof stdin.resume === 'function') {
-      stdin.resume();
-    }
-    stdin.on('data', onData);
-    stdin.on('end', onEnd);
-    stdin.on('error', onError);
-  });
-}
 
 function parseCliFlags(args) {
   const { values } = parseArgs({
@@ -156,7 +52,6 @@ function parseCliFlags(args) {
       'data-dir': { type: 'string' },
       enterprise: { type: 'string' },
       location: { type: 'string' },
-      'set-secret': { type: 'string' },
     },
   });
 
@@ -175,11 +70,6 @@ function parseCliFlags(args) {
     throw new Error('Missing value for --location.');
   }
 
-  const hasSetSecret = Object.prototype.hasOwnProperty.call(values, 'set-secret');
-  if (hasSetSecret && (!values['set-secret'] || values['set-secret'].startsWith('-'))) {
-    throw new Error('Missing environment variable name for --set-secret.');
-  }
-
   return {
     dataDir: values['data-dir'] ?? '',
     help: Boolean(values.help),
@@ -189,13 +79,10 @@ function parseCliFlags(args) {
     enterpriseProject: values.enterprise ?? '',
     hasEnterprise,
     location: values.location ?? 'global',
-    secretKey: values['set-secret'] ?? '',
-    hasSetSecret,
   };
 }
 
 export async function runSetupAuthCli(args = [], io = {}) {
-  const stdin = io.stdin ?? process.stdin;
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   const env = io.env ?? process.env;
@@ -226,7 +113,6 @@ export async function runSetupAuthCli(args = [], io = {}) {
     opts.check && '--check',
     opts.init && '--init',
     opts.hasEnterprise && '--enterprise',
-    opts.hasSetSecret && '--set-secret',
   ].filter(Boolean);
 
   if (actions.length === 0) {
@@ -252,7 +138,7 @@ export async function runSetupAuthCli(args = [], io = {}) {
   }
 
   if (opts.check) {
-    const { exists: envExists, values } = ReloadDotEnv(envPath, { ...env });
+    const { exists: envExists, values } = loadDotEnv(envPath);
     const auth = resolveAuthFromValues(values, envExists);
     stdout.write(
       [
@@ -295,46 +181,6 @@ export async function runSetupAuthCli(args = [], io = {}) {
     } catch (err) {
       stderr.write(`Error: ${err.message}\n`);
       return finishWith(2);
-    }
-  }
-
-  if (opts.hasSetSecret) {
-    const key = opts.secretKey.trim();
-    if (!SECRET_KEY_RE.test(key)) {
-      stderr.write(
-        `Error: Invalid key "${key}". Key must match /^[A-Z][A-Z0-9_]*$/.\n`
-      );
-      return finishWith(2);
-    }
-
-    if (!stdin || !stdin.isTTY) {
-      stderr.write(
-        'Error: --set-secret requires an interactive terminal (TTY). Run this command directly in your terminal instead of piping input.\n'
-      );
-      return finishWith(2);
-    }
-
-    let rawBuf = null;
-    try {
-      rawBuf = await readHiddenSecret(stdin, stdout, `Enter value for ${key}: `);
-      const value = rawBuf.toString('utf8').trim();
-      rawBuf.fill(0);
-      rawBuf = null;
-
-      if (!value) {
-        stderr.write(`Error: Secret value for ${key} cannot be blank.\n`);
-        return finishWith(2);
-      }
-
-      upsertDotEnvSecret(envPath, key, value);
-      stdout.write(`Saved ${key} to ${envPath}\n`);
-      return finishWith(0);
-    } catch (err) {
-      if (rawBuf) {
-        rawBuf.fill(0);
-      }
-      stderr.write(`Error: ${err.message}\n`);
-      return finishWith(err?.cancelled ? 2 : 1);
     }
   }
 

@@ -28,10 +28,9 @@ import {
 } from '../server/services/gemini.mjs';
 import {
   MANAGED_AUTH_ENV_VARS,
-  ReloadDotEnv,
+  loadDotEnv,
   resolveAuthFromValues,
   resolveEnvPath,
-  upsertDotEnvSecret,
 } from '../server/lib/dotenv.mjs';
 
 const VALID_PNG = Buffer.concat([
@@ -101,38 +100,46 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
     );
   });
 
-  test('strict ${PLUGIN_DATA}/.env + ReloadDotEnv clears and ignores ambient process.env credentials', async () => {
+  test('isolated ${PLUGIN_DATA}/.env + loadDotEnv ignores ambient process.env and NEVER mutates process.env', async () => {
     const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-gemini-env-'));
     const envPath = resolveEnvPath(tempDir);
 
     try {
-      // Pollute ambient process.env with stale credentials
+      // Seed ambient process.env values and verify GeminiService / loadDotEnv neither reads nor mutates them
       process.env.GEMINI_API_KEY = 'AIzaSyAmbientKeyShouldBeIgnored123456';
       process.env.GOOGLE_CLOUD_PROJECT = 'ambient-project-should-be-ignored';
       process.env.GOOGLE_GENAI_USE_ENTERPRISE = 'true';
 
       const service = new GeminiService({ dataDir: tempDir });
 
-      // Missing .env -> ambient vars are cleared and auth is strictly unconfigured
+      // Missing .env -> auth is strictly unconfigured, and process.env is untouched
       const initialSettings = service.getSettings();
       assert.equal(initialSettings.env_path, envPath);
       assert.equal(initialSettings.env_exists, false);
       assert.equal(initialSettings.auth.configured, false);
       assert.equal(initialSettings.auth.backend, 'none');
       assert.equal(initialSettings.auth.source, 'none');
-      assert.equal(process.env.GEMINI_API_KEY, undefined, 'ReloadDotEnv must clear ambient GEMINI_API_KEY');
+      assert.equal(
+        process.env.GEMINI_API_KEY,
+        'AIzaSyAmbientKeyShouldBeIgnored123456',
+        'loadDotEnv must not mutate ambient GEMINI_API_KEY'
+      );
       assert.equal(
         process.env.GOOGLE_CLOUD_PROJECT,
-        undefined,
-        'ReloadDotEnv must clear ambient GOOGLE_CLOUD_PROJECT'
+        'ambient-project-should-be-ignored',
+        'loadDotEnv must not mutate ambient GOOGLE_CLOUD_PROJECT'
       );
 
       // getClient() fails fast when .env is missing
       await assert.rejects(() => service.getClient(), /not configured/i);
 
-      // Write API key to .env -> configures gemini_api backend
-      upsertDotEnvSecret(envPath, 'GEMINI_API_KEY', 'AIzaSyPluginEnvKey1234567890abcdef');
+      // Write API key to .env -> configures gemini_api backend without mutating process.env
+      fs.writeFileSync(
+        envPath,
+        'GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=AIzaSyPluginEnvKey1234567890abcdef\n',
+        { mode: 0o600 }
+      );
       const apiSettings = service.reload();
       assert.equal(apiSettings.env_exists, true);
       assert.equal(apiSettings.auth.configured, true);
@@ -140,12 +147,16 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       assert.equal(apiSettings.auth.source, 'plugin_env');
       assert.equal(apiSettings.auth.project, '');
       assert.equal(apiSettings.auth.location, '');
-      assert.equal(process.env.GEMINI_API_KEY, 'AIzaSyPluginEnvKey1234567890abcdef');
+      assert.equal(
+        process.env.GEMINI_API_KEY,
+        'AIzaSyAmbientKeyShouldBeIgnored123456',
+        'reloading .env must never overwrite process.env.GEMINI_API_KEY'
+      );
 
       const apiClient = await service.getClient();
       assert.ok(apiClient, 'getClient must construct API key client from .env');
 
-      // Switch to Enterprise via configureEnterpriseAuth -> removes GEMINI_API_KEY & clears process.env
+      // Switch to Enterprise via configureEnterpriseAuth -> updates .env only, leaves process.env untouched
       fs.appendFileSync(envPath, 'MODEL=gemini-3.1-flash-lite-image\n', 'utf-8');
       const entSettings = service.configureEnterpriseAuth({
         project: 'my-enterprise-proj',
@@ -158,9 +169,9 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       assert.equal(entSettings.auth.location, 'us-central1');
       assert.equal(entSettings.model, 'gemini-3.1-flash-lite-image');
       assert.equal(
-        process.env.GEMINI_API_KEY,
-        undefined,
-        'switching to Enterprise must clear GEMINI_API_KEY from process.env'
+        process.env.GOOGLE_CLOUD_PROJECT,
+        'ambient-project-should-be-ignored',
+        'switching to Enterprise must never mutate process.env'
       );
 
       if (process.platform !== 'win32') {
@@ -170,12 +181,13 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       const entClient = await service.getClient();
       assert.ok(entClient, 'getClient must construct Enterprise client from .env');
 
-      // Deleting .env and calling ReloadDotEnv clears managed env vars again
+      // Deleting .env and calling loadDotEnv returns unconfigured and leaves process.env untouched
       fs.unlinkSync(envPath);
-      const reloadRes = ReloadDotEnv(envPath);
+      const reloadRes = loadDotEnv(envPath);
       assert.equal(reloadRes.exists, false);
-      assert.equal(process.env.GOOGLE_CLOUD_PROJECT, undefined);
-      assert.equal(process.env.GOOGLE_GENAI_USE_ENTERPRISE, undefined);
+      assert.deepEqual(reloadRes.values, {});
+      assert.equal(process.env.GOOGLE_CLOUD_PROJECT, 'ambient-project-should-be-ignored');
+      assert.equal(process.env.GOOGLE_GENAI_USE_ENTERPRISE, 'true');
       assert.equal(service.getSettings().auth.configured, false);
     } finally {
       restoreManagedEnv(prevEnv);
@@ -183,7 +195,7 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
     }
   });
 
-  test('ReloadDotEnv ignores unmanaged keys (NODE_OPTIONS, PAINT_STUDIO_ALLOWED_ROOTS, CUSTOM_UNMANAGED) and never pollutes process.env', () => {
+  test('loadDotEnv returns ONLY managed keys and never touches process.env', () => {
     const prevEnv = snapshotManagedEnv();
     const prevNodeOptions = process.env.NODE_OPTIONS;
     const prevAllowedRoots = process.env.PAINT_STUDIO_ALLOWED_ROOTS;
@@ -192,6 +204,8 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
     const envPath = resolveEnvPath(tempDir);
 
     try {
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.MODEL;
       delete process.env.NODE_OPTIONS;
       delete process.env.PAINT_STUDIO_ALLOWED_ROOTS;
       delete process.env.CUSTOM_UNMANAGED;
@@ -209,10 +223,20 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
         { mode: 0o600 }
       );
 
-      const loaded = ReloadDotEnv(envPath);
+      const loaded = loadDotEnv(envPath);
       assert.equal(loaded.exists, true);
-      assert.equal(process.env.GEMINI_API_KEY, 'AIzaSyManagedOnlyKey1234567890abcd');
-      assert.equal(process.env.MODEL, 'gemini-3.1-flash-lite-image');
+      assert.equal(loaded.values.GEMINI_API_KEY, 'AIzaSyManagedOnlyKey1234567890abcd');
+      assert.equal(loaded.values.MODEL, 'gemini-3.1-flash-lite-image');
+      assert.equal('NODE_OPTIONS' in loaded.values, false, 'must filter out NODE_OPTIONS');
+      assert.equal(
+        'PAINT_STUDIO_ALLOWED_ROOTS' in loaded.values,
+        false,
+        'must filter out PAINT_STUDIO_ALLOWED_ROOTS'
+      );
+      assert.equal('CUSTOM_UNMANAGED' in loaded.values, false, 'must filter out CUSTOM_UNMANAGED');
+
+      assert.equal(process.env.GEMINI_API_KEY, undefined, 'must never write GEMINI_API_KEY to process.env');
+      assert.equal(process.env.MODEL, undefined, 'must never write MODEL to process.env');
       assert.equal(process.env.NODE_OPTIONS, undefined, 'must never write NODE_OPTIONS to process.env');
       assert.equal(
         process.env.PAINT_STUDIO_ALLOWED_ROOTS,
@@ -240,10 +264,9 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
     }
   });
 
-  test('refreshAuth enforces missing .env, backend mismatch, deterministic probe, and secret redaction', async () => {
+  test('refreshAuth enforces missing .env, backend mismatch, deterministic probe, and safe error summaries', async () => {
     const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-gemini-probe-'));
-    const envPath = resolveEnvPath(tempDir);
 
     try {
       let probeCalls = 0;
@@ -277,22 +300,27 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       assert.equal(ok.auth.backend, 'gemini_enterprise');
       assert.equal(ok.auth.project, 'probe-proj');
 
-      // Failing probe redacts raw API keys and bearer tokens
+      // Failing probe extracts only safe status/code summary and never echoes raw secrets or URLs
       const leakyKey = 'AIzaSyVerySecretKey1234567890abcdef';
       const leakyBearer = 'ya29.a0SecretBearerTokenValue12345';
       const failingService = new GeminiService({
         dataDir: tempDir,
         authProbe: async () => {
-          throw new Error(`Upstream 403 for GEMINI_API_KEY=${leakyKey} Bearer ${leakyBearer}`);
+          const err = new Error(
+            `Upstream 403 for https://example.test/v1?key=${leakyKey} Bearer ${leakyBearer}`
+          );
+          err.status = 403;
+          throw err;
         },
       });
       await assert.rejects(
         () => failingService.refreshAuth({ expected_backend: 'gemini_enterprise' }),
         (err) => {
           assert.match(err.message, /Authentication check failed/);
-          assert.ok(!err.message.includes(leakyKey), 'must redact raw API key');
-          assert.ok(!err.message.includes(leakyBearer), 'must redact bearer token');
-          assert.ok(err.message.includes('[REDACTED]'), 'must include [REDACTED] marker');
+          assert.match(err.message, /HTTP 403/);
+          assert.ok(!err.message.includes(leakyKey), 'must never echo raw API key');
+          assert.ok(!err.message.includes(leakyBearer), 'must never echo bearer token');
+          assert.ok(!err.message.includes('?key='), 'must never echo raw URL query');
           return true;
         }
       );
@@ -409,5 +437,35 @@ describe('Gemini Service: refineImage()', () => {
       /timed out/
     );
     assert.equal(seenSignal.aborted, true);
+  });
+
+  test('refineImage returns safe non-secret summary when SDK error contains raw credentials', async () => {
+    const leakyKey = 'AIzaSyRefineSecretKey1234567890abc';
+    const service = new GeminiService({
+      client: {
+        models: {
+          generateContent: async () => {
+            const err = new Error(`Request failed https://api.test?key=${leakyKey}`);
+            err.status = 429;
+            throw err;
+          },
+        },
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        service.refineImage({
+          image: VALID_PNG_DATA_URL,
+          preset: 'polish',
+        }),
+      (err) => {
+        assert.match(err.message, /HTTP 429/);
+        assert.equal(err.status, 429);
+        assert.ok(!err.message.includes(leakyKey), 'must never echo raw API key');
+        assert.ok(!err.message.includes('?key='), 'must never echo raw URL query');
+        return true;
+      }
+    );
   });
 });

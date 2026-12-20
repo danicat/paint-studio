@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -33,7 +33,6 @@ import {
 import {
   MANAGED_AUTH_ENV_VARS,
   resolveEnvPath,
-  upsertDotEnvSecret,
 } from '../server/lib/dotenv.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -126,7 +125,7 @@ function restoreManagedEnv(prev) {
 }
 
 describe('Cross-Platform System & Credential Path Blocking + Worktree Detection', () => {
-  test('isBlockedSystemPath blocks POSIX, Windows, bare home, and all 12 credential directories/files', () => {
+  test('isBlockedSystemPath blocks POSIX, Windows, bare home, credential paths, and OS keychains while allowing workspace keychains/', () => {
     const home = os.homedir();
     const blockedCases = [
       '/',
@@ -134,6 +133,7 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
       '/ETC/passwd',
       '/System/Library',
       '/system/Library',
+      '/System/Library/Keychains/SystemRootCertificates.keychain',
       '/usr/bin',
       path.join(home, '.ssh'),
       path.join(home, '.ssh', 'id_rsa'),
@@ -149,6 +149,9 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
       path.join(home, '.netrc'),
       path.join(home, '.npmrc'),
       path.join(home, 'Library', 'Keychains'),
+      path.join(home, 'Library', 'Keychains', 'login.keychain-db'),
+      '~/Library/Keychains/login.keychain-db',
+      '/Library/Keychains',
       '/Library/Keychains/System.keychain',
       'C:\\',
       'C:/',
@@ -166,6 +169,11 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
     assert.equal(isBlockedSystemPath(home, { rejectBareHome: true }), true);
     assert.equal(isBlockedSystemPath(home, { rejectBareHome: false }), false);
     assert.equal(isBlockedSystemPath(path.join(home, 'projects', 'demo'), { rejectBareHome: true }), false);
+    assert.equal(
+      isBlockedSystemPath(path.join(home, 'projects', 'demo', 'keychains', 'icon.png')),
+      false,
+      'must allow legitimate workspace keychains/ directory'
+    );
     assert.equal(
       isBlockedSystemPath(
         path.join(home, '.gemini', 'antigravity', 'worktrees', 'demo', 'feat-branch'),
@@ -196,7 +204,7 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
         import assert from 'node:assert/strict';
         import fs from 'node:fs';
         import { validateWorkspacePath } from ${JSON.stringify(
-          path.join(projectRoot, 'server', 'lib', 'storage.mjs')
+          pathToFileURL(path.join(projectRoot, 'server', 'lib', 'storage.mjs')).href
         )};
         const res = validateWorkspacePath(${JSON.stringify(worktreeDir)});
         assert.equal(res.workspaceDir, fs.realpathSync(${JSON.stringify(worktreeDir)}));
@@ -390,8 +398,14 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.equal(secondPickup.structuredContent.bound, false);
       assert.equal(secondPickup.structuredContent.payload, null);
 
-      // 4. Invalid token rejection on both open_paint_studio and wait_workspace_bind
-      for (const badToken of ['short', 'has spaces inside token', 'bad$chars!0123456789']) {
+      // 4. Invalid token rejection on both open_paint_studio and wait_workspace_bind (length must be 24..64)
+      for (const badToken of [
+        'short',
+        'a'.repeat(23),
+        'a'.repeat(65),
+        'has spaces inside token 0123456',
+        'bad$chars!01234567890123456789',
+      ]) {
         const badOpen = await pair.client.callTool({
           name: 'open_paint_studio',
           arguments: { workspace: workspaceDir, bind_token: badToken },
@@ -503,7 +517,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         { name: 'app_refresh_auth', arguments: {} },
         {
           name: 'paint_studio_wait_workspace_bind',
-          arguments: { bind_token: 'valid_token_0123456789', timeout_ms: 500 },
+          arguments: { bind_token: 'valid_bind_token_0123456789', timeout_ms: 500 },
         },
         { name: 'paint_studio_list_files', arguments: { workspace: workspaceDir } },
         {
@@ -539,7 +553,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     }
   });
 
-  test('app_get_settings, app_configure_enterprise_auth (save-only 0600), and app_refresh_auth (probe + redaction)', async () => {
+  test('app_get_settings, app_configure_enterprise_auth (save-only 0600), and app_refresh_auth (probe + safe error summary)', async () => {
     const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-auth-tools-'));
     const envPath = resolveEnvPath(tempDir);
@@ -554,7 +568,9 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         authProbe: async (settings) => {
           probeCount++;
           if (probeBehavior === 'fail-secret') {
-            throw new Error(`Invalid credentials: GEMINI_API_KEY=${secretKey}`);
+            const err = new Error(`Invalid credentials: GEMINI_API_KEY=${secretKey}`);
+            err.status = 403;
+            throw err;
           }
           assert.equal(settings.auth.configured, true);
         },
@@ -565,13 +581,18 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     try {
       process.env.GEMINI_API_KEY = 'AIzaSyAmbientLeakIgnored0000000000';
 
-      // 1. app_get_settings -> unconfigured before .env exists
+      // 1. app_get_settings -> unconfigured before .env exists, without mutating process.env
       const s0 = await pair.client.callTool({ name: 'app_get_settings', arguments: {} });
       assert.ok(!s0.isError);
       assert.equal(s0.structuredContent.env_path, envPath);
       assert.equal(s0.structuredContent.env_exists, false);
       assert.equal(s0.structuredContent.auth.configured, false);
       assert.equal(s0.structuredContent.auth.backend, 'none');
+      assert.equal(
+        process.env.GEMINI_API_KEY,
+        'AIzaSyAmbientLeakIgnored0000000000',
+        'app_get_settings must not mutate process.env'
+      );
 
       // 2. app_refresh_auth fails fast when .env is missing
       const missRefresh = await pair.client.callTool({ name: 'app_refresh_auth', arguments: {} });
@@ -613,16 +634,20 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.equal(verified.structuredContent.probed, true);
       assert.equal(verified.structuredContent.auth.backend, 'gemini_enterprise');
 
-      // 6. Switch to API key in .env and verify secret redaction when probe fails
-      upsertDotEnvSecret(envPath, 'GEMINI_API_KEY', secretKey);
+      // 6. Switch to API key in .env and verify safe non-secret summary when probe fails
+      fs.writeFileSync(
+        envPath,
+        `GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=${secretKey}\n`,
+        { mode: 0o600 }
+      );
       probeBehavior = 'fail-secret';
       const failed = await pair.client.callTool({
         name: 'app_refresh_auth',
         arguments: { expected_backend: 'gemini_api' },
       });
       assert.equal(failed.isError, true);
-      assert.ok(!failed.content[0].text.includes(secretKey), 'must redact raw secret on error');
-      assert.ok(failed.content[0].text.includes('[REDACTED]'));
+      assert.match(failed.content[0].text, /HTTP 403/i);
+      assert.ok(!failed.content[0].text.includes(secretKey), 'must never echo raw secret on error');
     } finally {
       restoreManagedEnv(prevEnv);
       await pair.close();
@@ -709,6 +734,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     outsideDir = path.join(tempRoot, 'outside-temp');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(path.join(workspaceA, 'sprites'), { recursive: true });
+    fs.mkdirSync(path.join(workspaceA, 'keychains'), { recursive: true });
     fs.mkdirSync(workspaceB, { recursive: true });
     fs.mkdirSync(outsideDir, { recursive: true });
 
@@ -716,8 +742,9 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     fs.mkdirSync(path.join(workspaceA, '.git'), { recursive: true });
     fs.writeFileSync(path.join(workspaceA, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf-8');
 
-    // Seed files & symlinks (including escaping dir symlink & dangling symlink)
+    // Seed files & symlinks (including legitimate keychains/ dir, escaping dir symlink & dangling symlink)
     fs.writeFileSync(path.join(workspaceA, 'hero.png'), MINIMAL_PNG);
+    fs.writeFileSync(path.join(workspaceA, 'keychains', 'icon.png'), MINIMAL_PNG);
     fs.writeFileSync(path.join(workspaceA, 'notes.txt'), 'secret-text-file', 'utf-8');
     fs.writeFileSync(
       path.join(workspaceA, 'sprites', 'idle.psd'),
@@ -726,7 +753,11 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     fs.writeFileSync(path.join(outsideDir, 'outside.png'), MINIMAL_PNG);
     fs.symlinkSync(path.join(outsideDir, 'outside.png'), path.join(workspaceA, 'escape-link.png'));
     fs.symlinkSync(path.join(workspaceA, 'notes.txt'), path.join(workspaceA, 'nonimage-link.png'));
-    fs.symlinkSync(outsideDir, path.join(workspaceA, 'escape-dir'));
+    fs.symlinkSync(
+      outsideDir,
+      path.join(workspaceA, 'escape-dir'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
     fs.symlinkSync(
       path.join(outsideDir, 'nonexistent-target.png'),
       path.join(workspaceA, 'dangling-link.png')
@@ -829,6 +860,14 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     });
     assert.equal(openRes.structuredContent.initialFile.name, 'hero.png');
 
+    // 1b. Legitimate workspace keychains/ directory is allowed
+    const keychainAssetRes = await client.callTool({
+      name: 'open_paint_studio',
+      arguments: { workspace: workspaceA, target: 'keychains/icon.png' },
+    });
+    assert.ok(!keychainAssetRes.isError, 'workspace keychains/icon.png must be allowed');
+    assert.equal(keychainAssetRes.structuredContent.initialFile.name, 'icon.png');
+
     // 2. Missing file inside workspace -> clean 404 initialFileError
     const missingRes = await client.callTool({
       name: 'open_paint_studio',
@@ -910,7 +949,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.equal(listEscape.isError, true, 'list_files must reject directory outside explicit workspace');
   });
 
-  test('loopback hardening: Host/Origin validation, authenticated /api/health, strict save confinement, secret redaction, and removed legacy endpoints', async () => {
+  test('loopback hardening: Host/Origin validation, authenticated /api/health, strict save confinement, no header echoing, and removed legacy endpoints', async () => {
     const stateRes = await client.callTool({
       name: 'paint_studio_get_state',
       arguments: { workspace: workspaceA },
@@ -1086,22 +1125,22 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     );
     assert.equal(danglingRead.status, 403, 'GET /api/file on dangling symlink must return 403');
 
-    // 9. Loopback HTTP error responses redact secrets (AIza..., GEMINI_API_KEY=..., Bearer ...)
-    const leakyApiKey = 'AIzaSyLoopbackErrorSecret1234567890';
-    const leakyRawKey = 'AIzaSyStandaloneSecretKey9999999999';
-    const leakyBearer = 'SecretBearerToken9876543210';
-    const secretErrRes = await fetch(
-      `${openUrl}?workspace=${encodeURIComponent(workspaceA)}&path=${encodeURIComponent(
-        `GEMINI_API_KEY=${leakyApiKey} ${leakyRawKey} Bearer ${leakyBearer}.png`
-      )}`,
-      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
-    );
-    assert.equal(secretErrRes.status, 404);
-    const secretErrJson = await secretErrRes.json();
-    assert.ok(!secretErrJson.error.includes(leakyApiKey), 'loopback error must redact GEMINI_API_KEY');
-    assert.ok(!secretErrJson.error.includes(leakyRawKey), 'loopback error must redact standalone AIza key');
-    assert.ok(!secretErrJson.error.includes(leakyBearer), 'loopback error must redact Bearer token');
-    assert.ok(secretErrJson.error.includes('[REDACTED]'), 'loopback error must include [REDACTED]');
+    // 9. Unauthorized requests never echo X-Paint-Studio-Token or Authorization headers in error responses
+    const badTokenHeader = 'bad-token-header-value-999999';
+    const unauthTokenRes = await fetch(`${transferConfig.origin}/api/health`, {
+      headers: { 'X-Paint-Studio-Token': badTokenHeader },
+    });
+    assert.equal(unauthTokenRes.status, 401);
+    const unauthTokenJson = await unauthTokenRes.json();
+    assert.ok(!unauthTokenJson.error.includes(badTokenHeader), 'must never echo X-Paint-Studio-Token');
+
+    const badBearer = 'bad-bearer-header-value-888888';
+    const unauthBearerRes = await fetch(`${transferConfig.origin}/api/health`, {
+      headers: { Authorization: `Bearer ${badBearer}` },
+    });
+    assert.equal(unauthBearerRes.status, 401);
+    const unauthBearerJson = await unauthBearerRes.json();
+    assert.ok(!unauthBearerJson.error.includes(badBearer), 'must never echo Authorization header');
 
     // 10. Valid atomic 0600 save + read inside workspaceA
     const psdStub = Buffer.from('8BPS\x00\x01', 'binary');

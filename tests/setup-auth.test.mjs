@@ -16,7 +16,6 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,28 +39,6 @@ function createCaptureStream() {
       return chunks.join('');
     },
   };
-}
-
-function createMockTtyStdin(chunksToEmit) {
-  const emitter = new EventEmitter();
-  emitter.isTTY = true;
-  emitter.isRaw = false;
-  emitter.rawModeCalls = [];
-  emitter.setRawMode = (mode) => {
-    emitter.isRaw = Boolean(mode);
-    emitter.rawModeCalls.push(Boolean(mode));
-  };
-  emitter.resume = () => {
-    if (emitter._emitted) return;
-    emitter._emitted = true;
-    queueMicrotask(() => {
-      for (const chunk of chunksToEmit) {
-        emitter.emit('data', Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8'));
-      }
-    });
-  };
-  emitter.pause = () => {};
-  return emitter;
 }
 
 describe('setup auth CLI (runSetupAuthCli)', () => {
@@ -175,66 +152,19 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
     }
   });
 
-  test('--set-secret GEMINI_API_KEY fails fast on non-TTY stdin with exit 2', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-cli-nontty-'));
-    try {
-      const stdout = createCaptureStream();
-      const stderr = createCaptureStream();
-      const nonTtyStdin = new EventEmitter();
-      nonTtyStdin.isTTY = false;
-
-      const code = await runSetupAuthCli(
-        ['--data-dir', tempDir, '--set-secret', 'GEMINI_API_KEY'],
-        {
-          stdin: nonTtyStdin,
-          stdout,
-          stderr,
-          env: {},
-        }
-      );
-      assert.equal(code, 2);
-      assert.match(stderr.toString(), /interactive terminal \(TTY\)/i);
-      assert.equal(fs.existsSync(resolveEnvPath(tempDir)), false);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  test('--set-secret GEMINI_API_KEY reads hidden TTY input, writes 0600 .env with GOOGLE_GENAI_USE_ENTERPRISE=false, and --check never prints the secret', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-cli-tty-'));
+  test('--check reports configured gemini_api from .env without printing secret or mutating process.env', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-cli-apikey-'));
     const envPath = resolveEnvPath(tempDir);
-    const secret = 'AIzaSyMockHiddenSecretKey9876543210';
-
+    const secret = 'AIzaSyDirectFileSecretKey9876543210';
+    const prevKey = process.env.GEMINI_API_KEY;
     try {
-      const stdout = createCaptureStream();
-      const stderr = createCaptureStream();
-      // Include a typo + backspace (\x7f) before finishing with \r
-      const mockStdin = createMockTtyStdin([`${secret}X`, '\x7f', '\r']);
-
-      const code = await runSetupAuthCli(
-        ['--data-dir', tempDir, '--set-secret', 'GEMINI_API_KEY'],
-        {
-          stdin: mockStdin,
-          stdout,
-          stderr,
-          env: {},
-        }
+      delete process.env.GEMINI_API_KEY;
+      fs.writeFileSync(
+        envPath,
+        `GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=${secret}\n`,
+        { mode: 0o600 }
       );
-      assert.equal(code, 0, `expected exit 0, stderr=${stderr.toString()}`);
-      assert.equal(stderr.toString(), '');
-      assert.ok(!stdout.toString().includes(secret), 'TTY prompt must never echo secret to stdout');
-      assert.deepEqual(mockStdin.rawModeCalls, [true, false], 'must enable raw mode and restore it');
 
-      assert.ok(fs.existsSync(envPath));
-      if (process.platform !== 'win32') {
-        assert.equal(fs.statSync(envPath).mode & 0o777, 0o600, '.env must have 0600 permissions');
-      }
-
-      const parsed = parseDotEnv(fs.readFileSync(envPath, 'utf-8'));
-      assert.equal(parsed.GEMINI_API_KEY, secret);
-      assert.equal(parsed.GOOGLE_GENAI_USE_ENTERPRISE, 'false');
-
-      // --check exits 0 and prints zero secrets
       const checkOut = createCaptureStream();
       const checkCode = await runSetupAuthCli(['--data-dir', tempDir, '--check'], {
         stdout: checkOut,
@@ -245,31 +175,10 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       assert.match(checkOut.toString(), /configured: true/);
       assert.match(checkOut.toString(), /backend: gemini_api/);
       assert.ok(!checkOut.toString().includes(secret), '--check must never print the API key');
+      assert.equal(process.env.GEMINI_API_KEY, undefined, '--check must not mutate process.env');
     } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  test('--set-secret rejects blank/whitespace secret with exit 2', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-cli-blank-'));
-    try {
-      const stdout = createCaptureStream();
-      const stderr = createCaptureStream();
-      const mockStdin = createMockTtyStdin(['   \r']);
-
-      const code = await runSetupAuthCli(
-        ['--data-dir', tempDir, '--set-secret', 'GEMINI_API_KEY'],
-        {
-          stdin: mockStdin,
-          stdout,
-          stderr,
-          env: {},
-        }
-      );
-      assert.equal(code, 2);
-      assert.match(stderr.toString(), /cannot be blank/i);
-      assert.equal(fs.existsSync(resolveEnvPath(tempDir)), false);
-    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -289,10 +198,21 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
     }
   });
 
-  test('parseArgs flag validation handles --help, unknown options, missing values, and conflicting actions', async () => {
+  test('parseArgs flag validation handles --help, removed --set-secret, unknown options, missing values, and conflicting actions', async () => {
     const helpOut = createCaptureStream();
     assert.equal(await runSetupAuthCli(['-h'], { stdout: helpOut, stderr: createCaptureStream() }), 0);
     assert.match(helpOut.toString(), /Usage: paint-studio setup auth/);
+    assert.ok(!helpOut.toString().includes('--set-secret'), 'help text must not advertise --set-secret');
+
+    const removedFlagErr = createCaptureStream();
+    assert.equal(
+      await runSetupAuthCli(['--set-secret', 'GEMINI_API_KEY'], {
+        stdout: createCaptureStream(),
+        stderr: removedFlagErr,
+      }),
+      2
+    );
+    assert.match(removedFlagErr.toString(), /Unknown option/i);
 
     const unknownErr = createCaptureStream();
     assert.equal(

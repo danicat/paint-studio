@@ -602,15 +602,6 @@ export class Header {
     window.addEventListener('keydown', (e: KeyboardEvent) => {
       const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
-      // Cmd/Ctrl+, opens Settings even when unbound or focused on a toolbar button
-      if (isCmdOrCtrl && e.key === ',') {
-        if (!shouldIgnoreCanvasShortcut(e)) {
-          e.preventDefault();
-          this.onOpenSettings?.();
-        }
-        return;
-      }
-
       if (!this.isWorkspaceBound()) return;
 
       if (e.key === 'Escape' && this.activeDrawer === 'layers') {

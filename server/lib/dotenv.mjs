@@ -20,9 +20,7 @@ import { createAppError, writeAtomicSecureFile } from './storage.mjs';
 
 export const MANAGED_AUTH_ENV_VARS = Object.freeze([
   'GOOGLE_GENAI_USE_ENTERPRISE',
-  'GOOGLE_GENAI_USE_VERTEXAI',
   'GOOGLE_CLOUD_PROJECT',
-  'GCLOUD_PROJECT',
   'GOOGLE_CLOUD_LOCATION',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
@@ -126,20 +124,17 @@ export function parseDotEnv(raw) {
   return values;
 }
 
-export function ReloadDotEnv(envPath, env = process.env) {
-  for (const key of MANAGED_AUTH_ENV_VARS) {
-    delete env[key];
-  }
-
+export function loadDotEnv(envPath) {
   if (!envPath || !fs.existsSync(envPath)) {
     return { envPath, exists: false, values: {} };
   }
 
   const raw = fs.readFileSync(envPath, 'utf-8');
-  const values = parseDotEnv(raw);
-  for (const [key, value] of Object.entries(values)) {
+  const parsed = parseDotEnv(raw);
+  const values = {};
+  for (const [key, value] of Object.entries(parsed)) {
     if (MANAGED_AUTH_ENV_SET.has(key)) {
-      env[key] = value;
+      values[key] = value;
     }
   }
 
@@ -188,8 +183,8 @@ export function resolveAuthFromValues(values, exists = true) {
   };
 }
 
-export function resolveAuthFromDotEnv(envPath, env = process.env) {
-  const { exists, values } = ReloadDotEnv(envPath, env);
+export function resolveAuthFromDotEnv(envPath) {
+  const { exists, values } = loadDotEnv(envPath);
   return resolveAuthFromValues(values, exists);
 }
 
@@ -235,30 +230,6 @@ export function writeEnterpriseDotEnv(envPath, { project, location = 'global' } 
     project: cleanProject,
     location: cleanLocation,
   };
-}
-
-export function upsertDotEnvSecret(envPath, key, value) {
-  if (typeof key !== 'string' || !ENV_KEY_RE.test(key)) {
-    throw createAppError(
-      `Invalid environment key "${String(key)}": expected uppercase identifier matching /^[A-Z][A-Z0-9_]*$/.`,
-      400
-    );
-  }
-  const cleanValue = validateValueNoControlChars(value, key);
-
-  let existing = {};
-  if (fs.existsSync(envPath)) {
-    existing = parseDotEnv(fs.readFileSync(envPath, 'utf-8'));
-  }
-
-  const next = { ...existing };
-  if (key === 'GEMINI_API_KEY' || key === 'GOOGLE_API_KEY') {
-    next.GOOGLE_GENAI_USE_ENTERPRISE = 'false';
-  }
-  next[key] = cleanValue;
-
-  writeAtomicSecureFile(envPath, serializeDotEnv(next), 'utf-8');
-  return { envPath, key };
 }
 
 export function initDotEnvFile(envPath) {

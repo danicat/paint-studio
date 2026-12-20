@@ -15,186 +15,144 @@
  */
 
 /* ==========================================================================
-   Antigravity Studio UI — Material 3 Tokens on SEP-1865 Host Variables
-   Uses color-mix(in oklab, ...) and prefixed --ui-* tokens to avoid CSS cycles.
+   Paint Studio — App-Specific Tokens Layered on @danicat/mcp-app-kit-ui
+   Base --ui-* tokens come from @danicat/mcp-app-kit-ui/tokens.css.
    ========================================================================== */
 :root {
-  color-scheme: light dark;
+  --ui-surface-container: var(--ui-surface);
+  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, var(--ui-text));
+  --ui-surface-lowest: color-mix(in oklab, var(--ui-surface) 82%, var(--ui-bg));
 
-  --ui-surface: var(--color-background-primary, #ffffff);
-  --ui-surface-container: var(--color-background-secondary, #f4f6f9);
-  /* Must derive from opaque --ui-surface, never translucent host tokens */
-  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 92%, var(--ui-text-primary));
-  --ui-surface-lowest: color-mix(in oklab, var(--ui-surface-container) 82%, var(--ui-surface));
-  --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #0f172a));
-
-  /* 100% opaque M3 inverse tooltip tokens (prevent dark canvas bleed-through) */
-  --ui-tooltip-bg: #18181b;
-  --ui-tooltip-fg: #f8fafc;
   --ui-tooltip-border: #3f3f46;
-  --ui-tooltip-kbd-bg: #27272a;
   --ui-tooltip-kbd-fg: #e4e4e7;
   --ui-tooltip-kbd-border: #52525b;
 
-  --ui-text-primary: var(--color-text-primary, #0f172a);
-  --ui-text-secondary: var(--color-text-secondary, #475569);
-  --ui-text-muted: var(--color-text-tertiary, #64748b);
+  --ui-text-primary: var(--ui-text);
+  --ui-outline-subtle: var(--ui-border-subtle);
+  --ui-outline: var(--ui-border);
 
-  --ui-outline-subtle: var(--color-border-primary, #e2e8f0);
-  --ui-outline: var(--color-border-secondary, #cbd5e1);
+  --ui-on-accent: var(--ui-accent-fg);
+  --ui-tonal-bg: color-mix(in oklab, var(--ui-accent) 14%, var(--ui-bg));
+  --ui-tonal-hover: color-mix(in oklab, var(--ui-accent) 22%, var(--ui-bg));
+  --ui-tonal-border: color-mix(in oklab, var(--ui-accent) 32%, var(--ui-border-subtle));
+  --ui-tonal-fg: var(--ui-text);
 
-  --ui-accent: var(--color-ring-primary, #4f46e5);
-  --ui-accent-hover: color-mix(in oklab, var(--ui-accent) 88%, var(--ui-text-primary));
-  --ui-on-accent: var(--color-text-inverse, #ffffff);
-  --ui-tonal-bg: color-mix(in oklab, var(--ui-accent) 14%, var(--ui-surface));
-  --ui-tonal-hover: color-mix(in oklab, var(--ui-accent) 22%, var(--ui-surface));
-  --ui-tonal-border: color-mix(in oklab, var(--ui-accent) 32%, var(--ui-outline-subtle));
-  --ui-tonal-fg: var(--ui-text-primary);
-
-  --ui-info: var(--color-text-info, var(--ui-accent));
-  --ui-success: var(--color-text-success, #10b981);
-  --ui-warning: var(--color-text-warning, #d97706);
-  --ui-danger: var(--color-text-danger, #ef4444);
+  --ui-info: var(--ui-info-fg);
+  --ui-success: var(--ui-success-fg);
+  --ui-warning: var(--ui-warning-fg);
+  --ui-danger: var(--ui-danger-fg);
   --ui-danger-hover: color-mix(in oklab, var(--ui-danger) 85%, #000000);
 
-  --ui-font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
-  --ui-font-mono: var(--font-mono, ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  --ui-radius-pill: var(--ui-radius-full);
 
-  --ui-radius-xs: 4px;
-  --ui-radius-sm: 8px;
-  --ui-radius-md: 12px;
-  --ui-radius-lg: 16px;
-  --ui-radius-pill: 9999px;
-
-  --ui-shadow-sm: 0 1px 2px color-mix(in oklab, var(--ui-text-primary) 8%, transparent);
-  --ui-shadow-md: 0 6px 16px color-mix(in oklab, var(--ui-text-primary) 12%, transparent);
-  --ui-shadow-lg: 0 14px 36px color-mix(in oklab, var(--ui-text-primary) 18%, transparent);
-
-  /* Compatibility aliases for internal components */
-  --bg-color: var(--ui-surface-lowest);
-  --bg-panel: var(--ui-surface);
+  /* Compatibility aliases for canvas tool overlays */
   --surface-color: var(--ui-surface-container);
-  --surface-hover: var(--ui-surface-high);
-  --surface-active: color-mix(in oklab, var(--ui-surface-high) 86%, var(--ui-text-primary));
-  --border-color: var(--ui-outline-subtle);
-  --border-strong: var(--ui-outline);
   --text-primary: var(--ui-text-primary);
-  --text-secondary: var(--ui-text-secondary);
   --text-muted: var(--ui-text-muted);
   --accent-color: var(--ui-accent);
-  --accent-hover: var(--ui-accent-hover);
-  --accent-light: var(--ui-tonal-bg);
-  --accent-text: var(--ui-on-accent);
-  --danger-color: var(--ui-danger);
-  --danger-hover: var(--ui-danger-hover);
-  --success-color: var(--ui-success);
-  --app-font-mono: var(--ui-font-mono);
 
   accent-color: var(--ui-accent);
 }
 
-/* Host dark fallback when host omits --color-* variables */
-[data-theme="dark"] {
-  --ui-surface: var(--color-background-primary, #111827);
-  --ui-surface-container: var(--color-background-secondary, #0d1320);
-  --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, #ffffff);
-  --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #f9fafb));
-  --ui-tooltip-bg: #f8fafc;
-  --ui-tooltip-fg: #0f172a;
+:root[data-theme="dark"] {
   --ui-tooltip-border: #cbd5e1;
-  --ui-tooltip-kbd-bg: #e2e8f0;
   --ui-tooltip-kbd-fg: #0f172a;
   --ui-tooltip-kbd-border: #cbd5e1;
-  --ui-text-primary: var(--color-text-primary, #f9fafb);
-  --ui-text-secondary: var(--color-text-secondary, #9ca3af);
-  --ui-text-muted: var(--color-text-tertiary, #6b7280);
-  --ui-outline-subtle: var(--color-border-primary, #1f2937);
-  --ui-outline: var(--color-border-secondary, #374151);
-  --ui-accent: var(--color-ring-primary, #6366f1);
-  --ui-danger: var(--color-text-danger, #f87171);
   --ui-danger-hover: color-mix(in oklab, var(--ui-danger) 85%, #ffffff);
-  --ui-success: var(--color-text-success, #34d399);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
-    --ui-surface: var(--color-background-primary, #111827);
-    --ui-surface-container: var(--color-background-secondary, #0d1320);
-    --ui-surface-high: color-mix(in oklab, var(--ui-surface) 88%, #ffffff);
-    --ui-surface-highest: color-mix(in oklab, var(--ui-surface) 92%, var(--color-text-primary, #f9fafb));
-    --ui-tooltip-bg: #f8fafc;
-    --ui-tooltip-fg: #0f172a;
     --ui-tooltip-border: #cbd5e1;
-    --ui-tooltip-kbd-bg: #e2e8f0;
     --ui-tooltip-kbd-fg: #0f172a;
     --ui-tooltip-kbd-border: #cbd5e1;
-    --ui-text-primary: var(--color-text-primary, #f9fafb);
-    --ui-text-secondary: var(--color-text-secondary, #9ca3af);
-    --ui-text-muted: var(--color-text-tertiary, #6b7280);
-    --ui-outline-subtle: var(--color-border-primary, #1f2937);
-    --ui-outline: var(--color-border-secondary, #374151);
-    --ui-accent: var(--color-ring-primary, #6366f1);
-    --ui-danger: var(--color-text-danger, #f87171);
     --ui-danger-hover: color-mix(in oklab, var(--ui-danger) 85%, #ffffff);
-    --ui-success: var(--color-text-success, #34d399);
   }
 }
 
 /* Explicit User Theme Override (decoupled from host inline --color-* variables) */
-[data-theme-source="user"][data-theme="light"] {
+:root[data-theme-source="user"][data-theme="light"] {
   color-scheme: light;
-  --ui-surface: #ffffff;
-  --ui-surface-container: #f4f6f9;
-  --ui-surface-high: #e6eaf0;
-  --ui-surface-lowest: color-mix(in oklab, #f4f6f9 82%, #ffffff);
+  --ui-bg: #ffffff;
+  --ui-surface: #f4f6f9;
   --ui-surface-highest: #ffffff;
+  --ui-surface-subtle: #ebeef3;
+  --ui-surface-high: #e6eaf0;
+  --ui-surface-lowest: #f7f8fb;
+  --ui-text: #0f172a;
+  --ui-text-secondary: #475569;
+  --ui-text-muted: #64748b;
+  --ui-text-inverse: #f8fafc;
+  --ui-border: #cbd5e1;
+  --ui-border-subtle: #e2e8f0;
+  --ui-ring: #4f46e5;
+  --ui-accent: #4f46e5;
+  --ui-accent-hover: #4338ca;
+  --ui-accent-fg: #ffffff;
+  --ui-info-bg: #eff6ff;
+  --ui-info-fg: #1d4ed8;
+  --ui-info-border: #bfdbfe;
+  --ui-success-bg: #ecfdf5;
+  --ui-success-fg: #047857;
+  --ui-success-border: #a7f3d0;
+  --ui-warning-bg: #fffbeb;
+  --ui-warning-fg: #b45309;
+  --ui-warning-border: #fde68a;
+  --ui-danger-bg: #fef2f2;
+  --ui-danger-fg: #b91c1c;
+  --ui-danger-border: #fecaca;
+  --ui-danger-hover: #991b1b;
+  --ui-disabled-bg: #e5e7eb;
+  --ui-disabled-fg: #9ca3af;
   --ui-tooltip-bg: #18181b;
   --ui-tooltip-fg: #f8fafc;
   --ui-tooltip-border: #3f3f46;
   --ui-tooltip-kbd-bg: #27272a;
   --ui-tooltip-kbd-fg: #e4e4e7;
   --ui-tooltip-kbd-border: #52525b;
-  --ui-text-primary: #0f172a;
-  --ui-text-secondary: #475569;
-  --ui-text-muted: #64748b;
-  --ui-outline-subtle: #e2e8f0;
-  --ui-outline: #cbd5e1;
-  --ui-accent: #4f46e5;
-  --ui-on-accent: #ffffff;
-  --ui-danger: #dc2626;
-  --ui-danger-hover: #b91c1c;
-  --ui-success: #059669;
+  --ui-backdrop: rgba(15, 23, 42, 0.52);
 }
 
-[data-theme-source="user"][data-theme="dark"] {
+:root[data-theme-source="user"][data-theme="dark"] {
   color-scheme: dark;
-  --ui-surface: #111827;
-  --ui-surface-container: #0b101b;
+  --ui-bg: #111827;
+  --ui-surface: #0b101b;
+  --ui-surface-highest: #1b2434;
+  --ui-surface-subtle: #090d16;
   --ui-surface-high: #1f2937;
   --ui-surface-lowest: #090d16;
-  --ui-surface-highest: #1b2434;
+  --ui-text: #f9fafb;
+  --ui-text-secondary: #9ca3af;
+  --ui-text-muted: #6b7280;
+  --ui-text-inverse: #18181b;
+  --ui-border: #374151;
+  --ui-border-subtle: #1f2937;
+  --ui-ring: #6366f1;
+  --ui-accent: #6366f1;
+  --ui-accent-hover: #818cf8;
+  --ui-accent-fg: #ffffff;
+  --ui-info-bg: #172554;
+  --ui-info-fg: #93c5fd;
+  --ui-info-border: #1e40af;
+  --ui-success-bg: #064e3b;
+  --ui-success-fg: #6ee7b7;
+  --ui-success-border: #047857;
+  --ui-warning-bg: #451a03;
+  --ui-warning-fg: #fcd34d;
+  --ui-warning-border: #92400e;
+  --ui-danger-bg: #450a0a;
+  --ui-danger-fg: #fca5a5;
+  --ui-danger-border: #991b1b;
+  --ui-danger-hover: #ef4444;
+  --ui-disabled-bg: #27272a;
+  --ui-disabled-fg: #71717a;
   --ui-tooltip-bg: #f8fafc;
   --ui-tooltip-fg: #0f172a;
   --ui-tooltip-border: #cbd5e1;
   --ui-tooltip-kbd-bg: #e2e8f0;
   --ui-tooltip-kbd-fg: #0f172a;
   --ui-tooltip-kbd-border: #cbd5e1;
-  --ui-text-primary: #f9fafb;
-  --ui-text-secondary: #9ca3af;
-  --ui-text-muted: #6b7280;
-  --ui-outline-subtle: #1f2937;
-  --ui-outline: #374151;
-  --ui-accent: #6366f1;
-  --ui-on-accent: #ffffff;
-  --ui-danger: #f87171;
-  --ui-danger-hover: #ef4444;
-  --ui-success: #34d399;
-}
-
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+  --ui-backdrop: rgba(0, 0, 0, 0.68);
 }
 
 .visually-hidden {
@@ -211,7 +169,7 @@
 
 body {
   font-family: var(--ui-font-sans);
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   color: var(--ui-text-primary);
   width: 100%;
   height: 100dvh;
@@ -232,9 +190,9 @@ input,
 textarea,
 pre,
 .input-text,
-.auth-env-path,
-.auth-snippet,
-.connect-workspace-error,
+.kit-input,
+.kit-code,
+.kit-status,
 #fatal-error-overlay pre,
 #file-not-found-overlay pre {
   user-select: text;
@@ -251,7 +209,7 @@ pre,
   width: 100%;
   height: 100dvh;
   min-height: 0;
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   overflow: hidden;
 }
 
@@ -318,7 +276,7 @@ pre,
   font-family: var(--ui-font-mono);
   font-size: 12px;
   color: var(--ui-text-secondary);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   border: 1px solid var(--ui-outline-subtle);
   border-radius: 6px;
   padding: 2px 8px;
@@ -445,7 +403,7 @@ pre,
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  background-color: color-mix(in oklab, var(--ui-surface-container) 65%, var(--ui-surface));
+  background-color: color-mix(in oklab, var(--ui-surface-container) 65%, var(--ui-bg));
   border-bottom: 1px solid var(--ui-outline-subtle);
   z-index: 20;
 }
@@ -541,9 +499,6 @@ pre,
   background-color: var(--ui-surface-container);
 }
 
-.ai-refine-strip[hidden] {
-  display: none;
-}
 
 .ai-refine-row {
   display: flex;
@@ -574,7 +529,7 @@ pre,
   padding: 0 7px;
   border-radius: 6px;
   border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-secondary);
   font-family: inherit;
   font-size: 12px;
@@ -599,7 +554,7 @@ pre,
   padding: 0 8px;
   border-radius: 7px;
   border: 1px solid var(--ui-outline);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-primary);
   font-family: inherit;
   font-size: 12px;
@@ -738,7 +693,7 @@ pre,
 
 .prop-swatch {
   border-radius: 5px;
-  border: 2px solid var(--ui-surface);
+  border: 2px solid var(--ui-bg);
   box-shadow: 0 0 0 1px var(--ui-outline);
   cursor: pointer;
   overflow: hidden;
@@ -780,7 +735,7 @@ pre,
   min-block-size: 20px;
   border-radius: 5px;
   border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-secondary);
   cursor: pointer;
   padding: 0;
@@ -842,16 +797,13 @@ pre,
   width: min(272px, calc(100% - 48px));
   display: flex;
   flex-direction: column;
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   border-left: 1px solid var(--ui-outline-subtle);
   box-shadow: var(--ui-shadow-lg);
   overflow: hidden;
   z-index: 22;
 }
 
-.stage-drawer[hidden] {
-  display: none;
-}
 
 .drawer-header {
   display: flex;
@@ -907,7 +859,7 @@ pre,
 .layer-count-badge {
   font-family: var(--ui-font-mono);
   font-size: 11px;
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-muted);
   border: 1px solid var(--ui-outline-subtle);
   padding: 0 5px;
@@ -1013,7 +965,7 @@ pre,
   font-family: inherit;
   font-size: 12px;
   color: var(--ui-text-primary);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   border: 1px solid var(--ui-accent);
   border-radius: 5px;
   outline: none;
@@ -1086,7 +1038,7 @@ pre,
   padding: 8px 10px;
   border-radius: 7px;
   border: 1px solid color-mix(in oklab, var(--ui-danger) 45%, var(--ui-outline-subtle));
-  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
+  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-bg));
   color: var(--ui-danger);
   font-size: 12px;
 }
@@ -1106,7 +1058,7 @@ pre,
   height: 28px;
   border-radius: 5px;
   border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1209,9 +1161,6 @@ pre,
   background: var(--ui-surface-container);
 }
 
-.folder-picker-browser[hidden] {
-  display: none;
-}
 
 .folder-picker-nav {
   display: flex;
@@ -1296,9 +1245,6 @@ pre,
   z-index: 25;
 }
 
-.zone-dock[hidden] {
-  display: none;
-}
 
 .attached-banner {
   display: flex;
@@ -1313,9 +1259,6 @@ pre,
   color: var(--ui-tonal-fg);
 }
 
-.attached-banner[hidden] {
-  display: none;
-}
 
 .attached-banner-info {
   display: inline-flex;
@@ -1356,7 +1299,7 @@ pre,
   font-size: 12px;
   font-weight: 500;
   border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-secondary);
   cursor: pointer;
   white-space: nowrap;
@@ -1396,7 +1339,7 @@ pre,
   padding: 6px 10px;
   border-radius: 8px;
   border: 1px solid var(--ui-outline);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-primary);
   font-family: inherit;
   font-size: 13px;
@@ -1484,7 +1427,7 @@ pre,
   padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   color: var(--ui-text-primary);
   cursor: pointer;
   line-height: 1;
@@ -1556,7 +1499,7 @@ pre,
   border-radius: 50%;
   background: var(--ui-accent);
   cursor: pointer;
-  border: 2px solid var(--ui-surface);
+  border: 2px solid var(--ui-bg);
   box-shadow: var(--ui-shadow-sm);
 }
 
@@ -1569,7 +1512,7 @@ pre,
 }
 
 .select-box {
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   border: 1px solid var(--ui-outline);
   border-radius: 7px;
   color: var(--ui-text-primary);
@@ -1587,7 +1530,7 @@ pre,
 }
 
 .input-text {
-  background-color: var(--ui-surface);
+  background-color: var(--ui-bg);
   border: 1px solid var(--ui-outline);
   border-radius: 7px;
   color: var(--ui-text-primary);
@@ -1616,7 +1559,7 @@ pre,
   display: inline-flex;
   padding: 2px;
   border-radius: 8px;
-  background: var(--ui-surface-container);
+  background: var(--ui-surface-subtle);
   border: 1px solid var(--ui-outline-subtle);
   gap: 2px;
 }
@@ -1633,196 +1576,33 @@ pre,
 }
 
 .seg-btn[aria-pressed="true"] {
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-primary);
   font-weight: 600;
   box-shadow: var(--ui-shadow-sm);
 }
 
 /* ==========================================================================
-   Sole Sanctioned Popup: Native Settings <dialog closedby="any">
+   Settings Dialog App-Specific Rows & Footer (Shell from @danicat/mcp-app-kit-ui)
    ========================================================================== */
-dialog.settings-dialog {
-  width: min(390px, calc(100% - 24px));
-  max-height: calc(100% - 32px);
-  margin: auto;
-  padding: 0;
-  border-radius: var(--ui-radius-lg);
-  border: 1px solid var(--ui-outline);
-  background: var(--ui-surface-highest);
-  color: var(--ui-text-primary);
-  box-shadow: var(--ui-shadow-lg);
-  overflow: hidden;
-  flex-direction: column;
-}
-
-dialog.settings-dialog[open] {
-  display: flex;
-}
-
-dialog.settings-dialog::backdrop {
-  background: color-mix(in oklab, var(--ui-text-primary) 28%, transparent);
-}
-
-.settings-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 44px;
-  padding: 0 14px;
-  background: var(--ui-surface-container);
-  border-bottom: 1px solid var(--ui-outline-subtle);
-  flex-shrink: 0;
-}
-
 .settings-title-wrap {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-}
-
-.settings-body {
-  padding: 14px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  font-size: 12px;
-}
-
-.settings-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.settings-section + .settings-section {
-  padding-top: 12px;
-  border-top: 1px solid var(--ui-outline-subtle);
-}
-
-.settings-section-title {
-  font-size: 11px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--ui-text-muted);
+  min-width: 0;
 }
 
 .settings-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-}
-
-.settings-readonly-card {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--ui-surface);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
-.settings-auth-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--ui-surface);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
-.settings-auth-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   flex-wrap: wrap;
-}
-
-.settings-auth-detail {
-  font-size: 11px;
-  line-height: 1.45;
+  gap: 10px;
+  font-size: 13px;
   color: var(--ui-text-secondary);
-  word-break: break-word;
 }
 
-.settings-auth-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.auth-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: var(--ui-radius-pill);
-  background: var(--ui-surface-container);
-  color: var(--ui-text-secondary);
-  border: 1px solid var(--ui-outline-subtle);
-  white-space: nowrap;
-}
-
-.auth-status-pill.is-ok {
-  background: color-mix(in oklab, var(--ui-success) 14%, var(--ui-surface));
-  color: var(--ui-success);
-  border-color: color-mix(in oklab, var(--ui-success) 42%, var(--ui-outline-subtle));
-}
-
-.auth-status-pill.is-warn {
-  background: color-mix(in oklab, var(--ui-warning) 14%, var(--ui-surface));
-  color: var(--ui-warning);
-  border-color: color-mix(in oklab, var(--ui-warning) 42%, var(--ui-outline-subtle));
-}
-
-.auth-status-pill.is-error {
-  background: color-mix(in oklab, var(--ui-danger) 14%, var(--ui-surface));
-  color: var(--ui-danger);
-  border-color: color-mix(in oklab, var(--ui-danger) 42%, var(--ui-outline-subtle));
-}
-
-.settings-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--ui-surface-container);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
-.settings-status-pill.is-ok {
-  color: var(--ui-success);
-  border-color: color-mix(in oklab, var(--ui-success) 40%, var(--ui-outline-subtle));
-}
-
-.settings-status-pill.is-warn {
-  color: var(--ui-warning);
-  border-color: color-mix(in oklab, var(--ui-warning) 40%, var(--ui-outline-subtle));
-}
-
-.settings-hint {
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--ui-text-muted);
-}
-
-.settings-hint code {
+.settings-preset-select {
   font-family: var(--ui-font-mono);
   font-size: 11px;
 }
@@ -1832,10 +1612,9 @@ dialog.settings-dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 44px;
-  padding: 0 14px;
-  background: var(--ui-surface-container);
-  border-top: 1px solid var(--ui-outline-subtle);
+  padding: 10px 16px;
+  background: var(--ui-surface);
+  border-top: 1px solid var(--ui-border-subtle);
   flex-shrink: 0;
   font-size: 12px;
 }
@@ -1940,7 +1719,7 @@ dialog.settings-dialog::backdrop {
   box-shadow: var(--ui-shadow-md);
   pointer-events: auto;
   font-size: 12px;
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-primary);
   border: 1px solid var(--ui-outline);
 }
@@ -1985,7 +1764,7 @@ dialog.settings-dialog::backdrop {
 }
 
 .toast-success {
-  background: color-mix(in oklab, var(--ui-success) 12%, var(--ui-surface));
+  background: color-mix(in oklab, var(--ui-success) 12%, var(--ui-bg));
   border-color: color-mix(in oklab, var(--ui-success) 42%, var(--ui-outline-subtle));
 }
 
@@ -1994,7 +1773,7 @@ dialog.settings-dialog::backdrop {
 }
 
 .toast-error {
-  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
+  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-bg));
   border-color: color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
 }
 
@@ -2012,7 +1791,7 @@ dialog.settings-dialog::backdrop {
 }
 
 .toast-detail {
-  margin-top: 4px;
+  margin: 4px 0 0;
   font-size: 11px;
   font-family: var(--ui-font-mono);
   color: var(--ui-text-secondary);
@@ -2081,22 +1860,25 @@ dialog.settings-dialog::backdrop {
 }
 
 .file-not-found-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 700;
 }
 
 .file-not-found-desc {
+  margin: 0;
   font-size: 12px;
   color: var(--ui-text-secondary);
   line-height: 1.45;
 }
 
 .file-not-found-path {
+  margin: 0;
   width: 100%;
   padding: 8px;
   border-radius: 7px;
   border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-muted);
   font-family: var(--ui-font-mono);
   font-size: 11px;
@@ -2117,7 +1899,7 @@ dialog.settings-dialog::backdrop {
   z-index: 1000000;
   flex-direction: column;
   text-align: center;
-  background: var(--ui-surface);
+  background: var(--ui-bg);
   color: var(--ui-text-primary);
 }
 
@@ -2127,17 +1909,17 @@ dialog.settings-dialog::backdrop {
 }
 
 .fatal-error-title {
+  margin: 0 0 6px;
   font-size: 18px;
   font-weight: 700;
   color: var(--ui-danger);
-  margin-bottom: 6px;
 }
 
 .fatal-error-desc {
+  margin: 0 0 12px;
   font-size: 13px;
   color: var(--ui-text-secondary);
   max-width: 460px;
-  margin-bottom: 12px;
 }
 
 .fatal-error-context {
@@ -2148,6 +1930,7 @@ dialog.settings-dialog::backdrop {
 }
 
 .fatal-error-pre {
+  margin: 0 0 14px;
   background: var(--ui-surface-container);
   border: 1px solid color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
   color: var(--ui-danger);
@@ -2161,7 +1944,6 @@ dialog.settings-dialog::backdrop {
   text-align: left;
   white-space: pre-wrap;
   word-break: break-word;
-  margin-bottom: 14px;
 }
 
 .fatal-error-actions {
@@ -2179,7 +1961,7 @@ dialog.settings-dialog::backdrop {
 }
 
 /* ==========================================================================
-   Zone 3 Unbound State: Connect Workspace Card
+   Zone 3 Unbound Overlay & Centered Auth Overlay (Cards from @danicat/mcp-app-kit-ui)
    ========================================================================== */
 .connect-workspace-view {
   position: absolute;
@@ -2193,346 +1975,17 @@ dialog.settings-dialog::backdrop {
   overflow-y: auto;
 }
 
-.connect-workspace-view[hidden] {
-  display: none;
+.connect-workspace-view .kit-connect-card {
+  margin: 0;
 }
 
-.connect-workspace-card {
-  width: min(360px, calc(100cqi - 32px));
-  max-width: 100%;
-  padding: 22px 20px;
-  border-radius: var(--ui-radius-lg);
-  border: 1px solid var(--ui-outline);
-  background-color: var(--ui-surface);
-  color: var(--ui-text-primary);
-  box-shadow: var(--ui-shadow-md);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 12px;
-}
-
-.connect-workspace-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 48px;
-  height: 48px;
-  overflow: visible;
-  flex-shrink: 0;
-}
-
-.connect-workspace-logo svg {
-  width: 44px;
-  height: 44px;
-  display: block;
-  overflow: visible;
-}
-
-.connect-workspace-title {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  color: var(--ui-text-primary);
-}
-
-.connect-workspace-desc {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--ui-text-secondary);
-  max-width: 300px;
-}
-
-.connect-workspace-error {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--ui-radius-sm);
-  border: 1px solid color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
-  background-color: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
-  color: var(--ui-danger);
-  font-size: 12px;
-  line-height: 1.45;
-  text-align: left;
-  word-break: break-word;
-}
-
-.connect-workspace-error[hidden] {
-  display: none;
-}
-
-.connect-workspace-btn {
-  min-height: 32px;
-  padding: 0 14px;
-}
-
-.connect-workspace-btn[hidden] {
-  display: none;
-}
-
-.connect-workspace-hint {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--ui-text-muted);
-  padding: 8px 10px;
-  border-radius: var(--ui-radius-sm);
-  background-color: var(--ui-surface-container);
-  border: 1px solid var(--ui-outline-subtle);
-  width: 100%;
-}
-
-.connect-workspace-hint[hidden] {
-  display: none;
-}
-
-/* ==========================================================================
-   Centered 2-Tab Configure AI Support Screen (Opaque Surface)
-   ========================================================================== */
 .auth-setup-overlay {
   position: absolute;
   inset: 0;
   z-index: 400;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background-color: var(--ui-surface-lowest);
-  overflow-y: auto;
-}
-
-.auth-setup-overlay[hidden] {
-  display: none;
-}
-
-.auth-setup-card {
-  width: min(440px, calc(100cqi - 24px));
-  max-width: 100%;
-  max-height: calc(100% - 16px);
-  overflow-y: auto;
-  border-radius: var(--ui-radius-lg);
-  border: 1px solid var(--ui-outline);
-  background-color: var(--ui-surface);
-  color: var(--ui-text-primary);
-  box-shadow: var(--ui-shadow-lg);
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.auth-setup-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.auth-setup-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.auth-setup-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  flex-shrink: 0;
-  overflow: visible;
-}
-
-.auth-setup-logo svg {
-  width: 38px;
-  height: 38px;
   display: block;
-  overflow: visible;
-}
-
-.auth-setup-heading-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.auth-setup-title {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  color: var(--ui-text-primary);
-}
-
-.auth-setup-subtitle {
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--ui-text-secondary);
-}
-
-.auth-setup-close[hidden] {
-  display: none;
-}
-
-.auth-tabs {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
-  padding: 3px;
-  border-radius: 9px;
-  background-color: var(--ui-surface-container);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
-.auth-tab {
-  min-height: 30px;
-  padding: 4px 10px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-text-secondary);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-@media (hover: hover) {
-  .auth-tab:hover:not([aria-selected="true"]) {
-    color: var(--ui-text-primary);
-    background-color: var(--ui-surface-high);
-  }
-}
-
-.auth-tab:focus-visible {
-  outline: 2px solid var(--ui-accent);
-  outline-offset: 1px;
-}
-
-.auth-tab[aria-selected="true"] {
-  background-color: var(--ui-surface);
-  color: var(--ui-text-primary);
-  border-color: var(--ui-outline-subtle);
-  box-shadow: var(--ui-shadow-sm);
-}
-
-.auth-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.auth-panel[hidden] {
-  display: none;
-}
-
-.auth-panel-intro {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--ui-text-secondary);
-}
-
-.auth-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.auth-field-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ui-text-secondary);
-}
-
-.auth-env-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.auth-env-path {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface-container);
-  color: var(--ui-text-primary);
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  line-height: 1.35;
-  overflow-x: auto;
-  white-space: nowrap;
-}
-
-.auth-copy-btn {
-  flex-shrink: 0;
-  min-height: 28px;
-}
-
-.auth-snippet {
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface-container);
-  color: var(--ui-text-primary);
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  line-height: 1.5;
-  overflow-x: auto;
-  white-space: pre;
-}
-
-.auth-status {
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--ui-outline-subtle);
-  background-color: var(--ui-surface-container);
-  color: var(--ui-text-secondary);
-  font-size: 12px;
-  line-height: 1.45;
-  word-break: break-word;
-}
-
-.auth-status[hidden] {
-  display: none;
-}
-
-.auth-status.is-info {
-  background-color: var(--ui-tonal-bg);
-  border-color: var(--ui-tonal-border);
-  color: var(--ui-text-primary);
-}
-
-.auth-status.is-ok {
-  background-color: color-mix(in oklab, var(--ui-success) 14%, var(--ui-surface));
-  border-color: color-mix(in oklab, var(--ui-success) 45%, var(--ui-outline-subtle));
-  color: var(--ui-success);
-}
-
-.auth-status.is-error {
-  background-color: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-surface));
-  border-color: color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
-  color: var(--ui-danger);
-}
-
-.auth-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 2px;
-  flex-wrap: wrap;
-}
-
-.auth-continue-btn {
-  margin-left: auto;
+  overflow-y: auto;
+  background-color: var(--ui-bg);
 }
 
 /* ==========================================================================
@@ -2549,18 +2002,6 @@ dialog.settings-dialog::backdrop {
 
   .ai-preset-btn span {
     display: none;
-  }
-
-  .auth-setup-card {
-    padding: 14px;
-  }
-
-  .auth-env-row {
-    flex-wrap: wrap;
-  }
-
-  .auth-copy-btn {
-    width: 100%;
   }
 }
 
@@ -2579,18 +2020,6 @@ dialog.settings-dialog::backdrop {
 
   .range-xs {
     width: 42px;
-  }
-
-  .auth-actions {
-    justify-content: stretch;
-  }
-
-  .auth-actions .btn {
-    flex: 1 1 auto;
-  }
-
-  .auth-continue-btn {
-    margin-left: 0;
   }
 }
 
@@ -2613,20 +2042,20 @@ dialog.settings-dialog::backdrop {
   .m3-chip,
   .active-file-pill,
   .worktree-branch-btn,
-  .settings-auth-card,
-  .auth-status-pill,
-  .auth-setup-card,
-  .auth-tab,
-  .connect-workspace-card,
+  .kit-settings-card,
+  .kit-pill,
+  .kit-auth-card,
+  .kit-auth-tab,
+  .kit-connect-card,
   .studio-hint-popover[popover="hint"],
-  dialog.settings-dialog {
+  dialog.kit-settings-dialog {
     border: 1px solid ButtonBorder;
   }
 
   .icon-btn[aria-pressed="true"],
   .tool-btn[aria-pressed="true"],
   .m3-chip[aria-pressed="true"],
-  .auth-tab[aria-selected="true"],
+  .kit-auth-tab[aria-selected="true"],
   .btn-dock-send,
   .btn-primary {
     background-color: Highlight;

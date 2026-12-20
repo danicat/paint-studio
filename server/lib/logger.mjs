@@ -17,17 +17,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function redactSecrets(text) {
-  return String(text)
-    .replace(/(x-paint-studio-token["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
-    .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
-    .replace(/((?:GEMINI_API_KEY|GOOGLE_API_KEY)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
-    .replace(/((?:[?&]|\b)token["']?\s*[:=]\s*["']?)[^&\s"',}]+/gi, '$1[REDACTED]')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
-    .replace(/ya29\.[0-9A-Za-z._-]+/g, '[REDACTED]')
-    .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED]');
-}
-
 export function createLogger(dataDir, options = {}) {
   const maxBytes = options.maxBytes ?? 512 * 1024;
   const keepBytes = options.keepBytes ?? 256 * 1024;
@@ -60,7 +49,7 @@ export function createLogger(dataDir, options = {}) {
           ? String(detail)
           : '';
     const combined = rawDetail ? `${message} — ${rawDetail}` : message;
-    return `${ts} [${level}] ${redactSecrets(combined)}`;
+    return `${ts} [${level}] ${combined}`;
   }
 
   return {

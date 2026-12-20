@@ -16,9 +16,6 @@
 
 import {
   App,
-  applyDocumentTheme,
-  applyHostFonts,
-  applyHostStyleVariables,
   type McpUiDisplayMode,
   type McpUiHostCapabilities,
   type McpUiHostContext,
@@ -28,9 +25,58 @@ import {
   type McpUiToolResultNotification,
   type McpUiUpdateModelContextRequest,
 } from '@modelcontextprotocol/ext-apps';
-import type { AuthSettingsState } from '../ui/AuthSetupScreen.ts';
+import type { AuthBackend, AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
+import { generateBindToken } from '@danicat/mcp-app-kit-ui/bind';
+import {
+  applyHostContext as applyKitHostContext,
+  applyTheme,
+} from '@danicat/mcp-app-kit-ui/theme';
 
-export type { AuthSettingsState };
+export { generateBindToken };
+export type { AuthBackend, AuthStatusSnapshot };
+
+export interface AuthStatusInfo {
+  configured: boolean;
+  backend: AuthBackend;
+  source: string;
+  project: string;
+  location: string;
+  detail: string;
+}
+
+export interface AuthSettingsState {
+  env_path: string;
+  env_exists: boolean;
+  auth: AuthStatusInfo;
+  model?: string;
+}
+
+export function toAuthStatusSnapshot(
+  settings?: AuthSettingsState | null
+): AuthStatusSnapshot {
+  if (!settings?.auth) {
+    return {
+      configured: false,
+      backend: 'none',
+      envPath: settings?.env_path ?? '',
+      envExists: Boolean(settings?.env_exists),
+      source: 'none',
+      project: '',
+      location: 'global',
+      detail: '',
+    };
+  }
+  return {
+    configured: Boolean(settings.auth.configured),
+    backend: settings.auth.backend,
+    envPath: settings.env_path || '',
+    envExists: Boolean(settings.env_exists),
+    source: settings.auth.source || '',
+    project: settings.auth.project || '',
+    location: settings.auth.location || 'global',
+    detail: settings.auth.detail || '',
+  };
+}
 
 export type ServerToolRequestOptions = Parameters<App['callServerTool']>[1];
 export type ToolProgressCallback = NonNullable<
@@ -290,15 +336,6 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(parts.join(''));
 }
 
-/**
- * Generate a cryptographically random 32-character URL-safe workspace bind token.
- */
-export function generateBindToken(): string {
-  const bytes = new Uint8Array(24);
-  crypto.getRandomValues(bytes);
-  return uint8ArrayToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
 export function formatErrorMessage(err: unknown, fallback = 'Request failed.'): string {
   if (err instanceof Error && err.message.trim()) {
     return err.message.trim();
@@ -364,7 +401,6 @@ const appStore: CanonicalAppStore = {
 };
 
 let pendingStateFetch: Promise<PaintStudioStatePayload> | null = null;
-const stateListeners = new Set<(state: PaintStudioStatePayload) => void>();
 
 let userThemePreference: ThemePreference = 'host';
 let lastHostTheme: 'light' | 'dark' | null = null;
@@ -425,15 +461,15 @@ export function setUserThemePreference(theme: ThemePreference): void {
   if (theme === 'host') {
     document.documentElement.dataset.themeSource = 'host';
     const hostTheme = lastHostTheme ?? mcpApp.getHostContext()?.theme;
-    if (hostTheme) {
-      applyDocumentTheme(hostTheme);
+    if (hostTheme === 'light' || hostTheme === 'dark') {
+      applyTheme(hostTheme);
     } else {
       document.documentElement.removeAttribute('data-theme');
       document.documentElement.style.colorScheme = 'light dark';
     }
   } else {
     document.documentElement.dataset.themeSource = 'user';
-    applyDocumentTheme(theme);
+    applyTheme(theme);
   }
 }
 
@@ -449,21 +485,19 @@ export function callServerToolQueued(
 
 export function applyHostContext(ctx?: McpUiHostContext | null): void {
   if (!ctx) return;
-  if (ctx.theme) {
+  if (ctx.theme === 'light' || ctx.theme === 'dark') {
     lastHostTheme = ctx.theme;
-    if (userThemePreference === 'host') {
-      if (typeof document !== 'undefined' && document.documentElement) {
-        document.documentElement.dataset.themeSource = 'host';
-      }
-      applyDocumentTheme(ctx.theme);
-    }
   }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
+  const effectiveTheme =
+    userThemePreference === 'host' ? ctx.theme : userThemePreference;
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.dataset.themeSource =
+      userThemePreference === 'host' ? 'host' : 'user';
   }
-  if (ctx.styles?.css?.fonts) {
-    applyHostFonts(ctx.styles.css.fonts);
-  }
+  applyKitHostContext({
+    theme: effectiveTheme,
+    styles: ctx.styles,
+  });
 }
 
 export async function initMcpApp(handlers: {
@@ -533,18 +567,10 @@ export function setAppState(next: PaintStudioStatePayload): void {
     settings,
   };
   appStore.state = synced;
-  for (const listener of stateListeners) {
-    listener(synced);
-  }
 }
 
 export function getAppState(): PaintStudioStatePayload | null {
   return appStore.state;
-}
-
-export function onAppStateChange(listener: (state: PaintStudioStatePayload) => void): () => void {
-  stateListeners.add(listener);
-  return () => stateListeners.delete(listener);
 }
 
 function normalizeTransferConfig(raw: { origin?: string; token?: string } | undefined): TransferConfig {
@@ -691,15 +717,16 @@ export async function callWaitWorkspaceBind(
       ? { signal: signalOrOptions }
       : { ...(signalOrOptions ?? {}) };
   const { app: appClient, ...requestOptions } = rawOptions;
+  const clampedTimeoutMs = Math.max(500, Math.min(15_000, Math.round(timeoutMs)));
   const mergedOptions: ServerToolRequestOptions = {
     ...requestOptions,
-    timeout: requestOptions.timeout ?? Math.max(timeoutMs + 10_000, 25_000),
+    timeout: requestOptions.timeout ?? Math.max(clampedTimeoutMs + 10_000, 25_000),
   };
   const params = {
     name: 'paint_studio_wait_workspace_bind',
     arguments: {
       bind_token: bindToken,
-      timeout_ms: timeoutMs,
+      timeout_ms: clampedTimeoutMs,
     },
   };
   const res = appClient

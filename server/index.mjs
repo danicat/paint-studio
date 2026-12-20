@@ -16,6 +16,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import util from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -29,7 +30,7 @@ import {
 import { DEFAULT_MODEL, GeminiService } from './services/gemini.mjs';
 import { runSetupAuthCli } from './cli/setup-auth.mjs';
 import { WorkspaceBindStore, isValidBindToken } from './lib/bind-store.mjs';
-import { createLogger, redactSecrets } from './lib/logger.mjs';
+import { createLogger } from './lib/logger.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
 import {
   PreferencesStore,
@@ -335,7 +336,7 @@ export async function createPaintStudioMcpServer(options = {}) {
 
         if (rawBindToken && !isValidBindToken(rawBindToken)) {
           throw createAppError(
-            'Invalid bind_token: must be 16 to 128 URL-safe characters ([A-Za-z0-9_-]).',
+            'Invalid bind_token: must be 24 to 64 URL-safe characters ([A-Za-z0-9_-]).',
             400
           );
         }
@@ -492,7 +493,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to open Paint Studio.'),
+              text: err?.message || 'Failed to open Paint Studio.',
             },
           ],
         };
@@ -509,7 +510,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description: 'Wait for a single-use workspace bind_token to be fulfilled by open_paint_studio.',
       inputSchema: z.object({
         bind_token: z.string(),
-        timeout_ms: z.number().int().min(500).max(15000).optional(),
+        timeout_ms: z.number().int().min(1).max(15000).optional(),
       }),
       _meta: {
         ui: { visibility: ['app'] },
@@ -542,7 +543,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed waiting for workspace bind.'),
+              text: err?.message || 'Failed waiting for workspace bind.',
             },
           ],
         };
@@ -599,7 +600,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to load state.'),
+              text: err?.message || 'Failed to load state.',
             },
           ],
         };
@@ -648,7 +649,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to save preferences.'),
+              text: err?.message || 'Failed to save preferences.',
             },
           ],
         };
@@ -715,7 +716,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to list files.'),
+              text: err?.message || 'Failed to list files.',
             },
           ],
         };
@@ -828,7 +829,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'AI refinement failed.'),
+              text: err?.message || 'AI refinement failed.',
             },
           ],
         };
@@ -872,7 +873,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to read AI settings.'),
+              text: err?.message || 'Failed to read AI settings.',
             },
           ],
         };
@@ -921,7 +922,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'Failed to save Enterprise authentication settings.'),
+              text: err?.message || 'Failed to save Enterprise authentication settings.',
             },
           ],
         };
@@ -968,7 +969,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           content: [
             {
               type: 'text',
-              text: redactSecrets(err?.message || 'AI authentication verification failed.'),
+              text: err?.message || 'AI authentication verification failed.',
             },
           ],
         };
@@ -1004,16 +1005,28 @@ function isDirectExecution() {
   }
 }
 
+function redirectConsoleStdoutToStderr() {
+  const writeToStderr = (...args) => {
+    process.stderr.write(`${util.format(...args)}\n`);
+  };
+  console.log = writeToStderr;
+  console.info = writeToStderr;
+  console.debug = writeToStderr;
+}
+
 if (isDirectExecution()) {
   if (process.argv[2] === 'setup' && process.argv[3] === 'auth') {
     try {
       const exitCode = await runSetupAuthCli(process.argv.slice(4));
       process.exit(exitCode);
     } catch (err) {
-      process.stderr.write(`[paint-studio] setup auth failed: ${redactSecrets(err?.message || err)}\n`);
+      process.stderr.write(`[paint-studio] setup auth failed: ${err?.message || String(err)}\n`);
       process.exit(1);
     }
   } else {
+    // Keep process.stdout strictly reserved for MCP stdio JSON-RPC framing so
+    // third-party SDK diagnostics (e.g. @google/genai console.debug) never corrupt it.
+    redirectConsoleStdoutToStderr();
     let ctx = null;
     try {
       ctx = await createPaintStudioMcpServer();
@@ -1031,7 +1044,7 @@ if (isDirectExecution()) {
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
     } catch (err) {
-      process.stderr.write(`[paint-studio] Fatal startup error: ${redactSecrets(err?.stack || err)}\n`);
+      process.stderr.write(`[paint-studio] Fatal startup error: ${err?.stack || String(err)}\n`);
       await ctx?.close().catch(() => {});
       process.exit(1);
     }

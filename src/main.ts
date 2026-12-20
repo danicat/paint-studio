@@ -14,12 +14,18 @@
  * limitations under the License.
  */
 
+import '@danicat/mcp-app-kit-ui/tokens.css';
+import '@danicat/mcp-app-kit-ui/primitives.css';
+import '@danicat/mcp-app-kit-ui/auth-setup.css';
 import './style.css';
+import {
+  AuthSetupController,
+  createConfigureAISupportView,
+} from '@danicat/mcp-app-kit-ui/auth-setup';
+import { createConnectWorkspaceView } from '@danicat/mcp-app-kit-ui/bind';
 import { CanvasEngine } from './engine/CanvasEngine.ts';
 import { AgentDock } from './ui/AgentDock.ts';
 import { mountAiRefineBar } from './ui/AiRefineBar.ts';
-import { createAuthSetupScreen } from './ui/AuthSetupScreen.ts';
-import { createConnectWorkspaceView } from './ui/ConnectWorkspaceView.ts';
 import { Header } from './ui/Header.ts';
 import { LayerPanel } from './ui/LayerPanel.ts';
 import { NotificationManager } from './ui/Notification.ts';
@@ -39,7 +45,6 @@ import {
   callWaitWorkspaceBind,
   extractWorkspaceFromPayload,
   formatErrorMessage,
-  generateBindToken,
   getActiveWorkspace,
   getActiveWorktree,
   getAppState,
@@ -50,8 +55,9 @@ import {
   openFileBinary,
   sendChatMessage,
   setActiveWorkspaceState,
-  setAuthSettings,
   setUserThemePreference,
+  toAuthStatusSnapshot,
+  type AuthSettingsState,
   type CanvasPreset,
   type InitialFileSpec,
   type PaintStudioOpenPayload,
@@ -70,6 +76,38 @@ function parseCanvasPreset(
     return null;
   }
   return { width, height };
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (!text) {
+    throw new Error('No credentials file path available to copy.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback for sandboxed iframes
+    }
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.top = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    if (!ok) {
+      throw new Error('Clipboard access is unavailable.');
+    }
+  } finally {
+    textarea.remove();
+  }
 }
 
 async function loadInitialFile(engine: CanvasEngine, fileSpec: InitialFileSpec): Promise<void> {
@@ -138,12 +176,11 @@ async function initStudio(): Promise<void> {
     let applyingInitialPrefs = false;
     let connected = false;
     let startupReady = false;
+    let handlingExternalBind = false;
 
     let currentFilePath: string | null = null;
     let currentFileMtimeMs: number | null = null;
     let pendingToolResultPayload: PaintStudioOpenPayload | null = null;
-    let bindWaitSessionId = 0;
-    let activeBindAbortController: AbortController | null = null;
 
     let prefTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -157,14 +194,6 @@ async function initStudio(): Promise<void> {
 
     const resetDocumentEditState = () => {
       userHasEdited = false;
-    };
-
-    const cancelActiveBindWait = () => {
-      bindWaitSessionId++;
-      if (activeBindAbortController) {
-        activeBindAbortController.abort();
-        activeBindAbortController = null;
-      }
     };
 
     const engine = new CanvasEngine(viewportContainer, 800, 600);
@@ -282,26 +311,6 @@ async function initStudio(): Promise<void> {
       }
     };
 
-    const syncWorkspaceGate = () => {
-      const bound = Boolean(getActiveWorkspace());
-      header.refreshWorkspaceHeader();
-
-      if (bound) {
-        connectWorkspaceView.hide();
-        setStageInteractive(true);
-      } else {
-        header.closeAllDrawers();
-        aiRefine?.close();
-        setStageInteractive(false);
-        if (!authSetupScreen.isOpen()) {
-          const canSendMessage = Boolean(getHostCapabilities()?.message);
-          connectWorkspaceView.show({ canSendMessage });
-        } else {
-          connectWorkspaceView.hide();
-        }
-      }
-    };
-
     const drainPendingToolResult = async (): Promise<void> => {
       if (pendingToolResultPayload) {
         const queued = pendingToolResultPayload;
@@ -310,111 +319,132 @@ async function initStudio(): Promise<void> {
       }
     };
 
-    const authSetupScreen = createAuthSetupScreen(authSetupRoot, {
-      onConfigureEnterprise: (input) => callConfigureEnterpriseAuth(input),
-      onRefreshAuth: (expectedBackend) => callRefreshAuth(expectedBackend),
-      onContinue: (settings) => {
-        setAuthSettings(settings);
+    // Gate 1 (Auth): Kit-powered centered 2-tab Configure AI support screen
+    const authController = new AuthSetupController({
+      status: toAuthStatusSnapshot(getAuthSettings()),
+      open: false,
+      allowDismiss: false,
+      bridge: {
+        configureEnterpriseAuth: async ({ project, location }) => {
+          const updated = await callConfigureEnterpriseAuth({ project, location });
+          return { status: toAuthStatusSnapshot(updated) };
+        },
+        refreshAuth: async ({ expected_backend }) => {
+          const updated = await callRefreshAuth(expected_backend);
+          const status = toAuthStatusSnapshot(updated);
+          const ok = Boolean(
+            updated.auth.configured && updated.auth.backend === expected_backend
+          );
+          return {
+            ok,
+            status,
+            message: updated.auth.detail || undefined,
+          };
+        },
+      },
+      onContinue: () => {
+        authSetupRoot.hidden = true;
         void drainPendingToolResult().finally(() => {
           syncWorkspaceGate();
         });
       },
-      onClose: () => {
+      onDismiss: () => {
+        authSetupRoot.hidden = true;
         void drainPendingToolResult().finally(() => {
           syncWorkspaceGate();
         });
+      },
+      onStateChange: (snap) => {
+        authSetupRoot.hidden = !snap.authSetupOpen;
       },
     });
 
-    const handleConnectWorkspace = async (): Promise<void> => {
-      cancelActiveBindWait();
-      const sessionId = bindWaitSessionId;
-      const abortController = new AbortController();
-      activeBindAbortController = abortController;
-      const bindToken = generateBindToken();
-      connectWorkspaceView.setConnecting(true);
+    const authSetupView = createConfigureAISupportView({
+      controller: authController,
+      copyText: copyTextToClipboard,
+    });
+    authSetupRoot.replaceChildren(authSetupView.element);
 
-      try {
-        const envelope = [
-          '[Paint Studio · Connect Workspace]',
-          `Open this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${bindToken}".`,
-        ].join('\n');
-
-        await sendChatMessage(envelope);
-
-        const MAX_BURSTS = 5;
-        const BURST_TIMEOUT_MS = 12_000;
-
-        for (let burst = 0; burst < MAX_BURSTS; burst++) {
-          if (
-            sessionId !== bindWaitSessionId ||
-            abortController.signal.aborted ||
-            getActiveWorkspace()
-          ) {
-            return;
-          }
-          let res: { bound: boolean; payload: PaintStudioOpenPayload | null };
-          try {
-            res = await callWaitWorkspaceBind(
-              bindToken,
-              BURST_TIMEOUT_MS,
-              abortController.signal
-            );
-          } catch (err) {
-            if (
-              abortController.signal.aborted ||
-              sessionId !== bindWaitSessionId ||
-              Boolean(getActiveWorkspace())
-            ) {
-              return;
-            }
-            throw err;
-          }
-          if (
-            sessionId !== bindWaitSessionId ||
-            abortController.signal.aborted ||
-            getActiveWorkspace()
-          ) {
-            return;
-          }
-          if (res.bound && res.payload) {
-            await applyPayload(res.payload);
-            return;
-          }
-        }
-
-        if (
-          sessionId === bindWaitSessionId &&
-          !abortController.signal.aborted &&
-          !getActiveWorkspace()
-        ) {
-          connectWorkspaceView.setConnecting(false);
-          connectWorkspaceView.setError(
-            'Timed out waiting for the workspace to connect. Click Retry or ask your assistant in chat to open Paint Studio.'
-          );
-        }
-      } finally {
-        if (activeBindAbortController === abortController) {
-          activeBindAbortController = null;
-        }
-      }
+    const openAuthSetup = (settings: AuthSettingsState, allowDismiss: boolean) => {
+      const status = toAuthStatusSnapshot(settings);
+      authController.resetLocationEdited();
+      authController.receiveStatusUpdate(status);
+      authController.setEnterpriseFields({
+        project: status.project ?? '',
+        location: status.location ?? 'global',
+      });
+      authController.resetLocationEdited();
+      authController.open({
+        allowDismiss,
+        tab: status.backend === 'gemini_api' ? 'api_key' : 'enterprise',
+      });
+      syncWorkspaceGate();
     };
 
-    const connectWorkspaceView = createConnectWorkspaceView(connectWorkspaceRoot, {
-      onConnect: handleConnectWorkspace,
+    window.addEventListener(
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (e.key !== 'Escape') return;
+        const snap = authController.getSnapshot();
+        if (!snap.authSetupOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (snap.allowDismiss && snap.busyAction === null) {
+          authController.dismiss();
+        }
+      },
+      true
+    );
+
+    // Gate 2 (Connect Workspace): Kit-powered Zone 3 unbound card + sequential wait loop
+    const connectWorkspaceHandle = createConnectWorkspaceView<PaintStudioOpenPayload>({
+      appName: 'Paint Studio',
+      entrypointTool: 'open_paint_studio',
+      canSendMessage: Boolean(getHostCapabilities()?.message),
+      sendMessage: async (text) => {
+        await sendChatMessage(text);
+      },
+      callWaitTool: async ({ bind_token, timeout_ms }, signal) => {
+        const res = await callWaitWorkspaceBind(bind_token, timeout_ms, signal);
+        if (res.bound && res.payload) {
+          return { status: 'bound', payload: res.payload };
+        }
+        return { status: 'pending' };
+      },
+      onBound: (payload) => {
+        if (handlingExternalBind) return;
+        void applyPayload(payload);
+      },
     });
+    connectWorkspaceRoot.replaceChildren(connectWorkspaceHandle.element);
+
+    const syncWorkspaceGate = () => {
+      const bound = Boolean(getActiveWorkspace());
+      const authOpen = authController.getSnapshot().authSetupOpen;
+      header.refreshWorkspaceHeader();
+      authSetupRoot.hidden = !authOpen;
+
+      if (bound) {
+        connectWorkspaceRoot.hidden = true;
+        setStageInteractive(!authOpen);
+      } else {
+        header.closeAllDrawers();
+        aiRefine?.close();
+        setStageInteractive(false);
+        connectWorkspaceHandle.setCanSendMessage(Boolean(getHostCapabilities()?.message));
+        connectWorkspaceRoot.hidden = authOpen;
+      }
+    };
 
     settingsDialog = new SettingsDialog({
       onOpenConfigureAi: async () => {
         try {
           const fresh = await callAppGetSettings();
-          authSetupScreen.open(fresh, { dismissible: fresh.auth.configured });
+          openAuthSetup(fresh, fresh.auth.configured);
         } catch (err) {
           const cached = getAuthSettings();
           if (cached) {
-            authSetupScreen.open(cached, {
-              dismissible: cached.auth.configured,
-            });
+            openAuthSetup(cached, cached.auth.configured);
           } else {
             NotificationManager.error(
               'Could Not Open AI Setup',
@@ -430,7 +460,7 @@ async function initStudio(): Promise<void> {
     });
 
     const flushPendingSaves = async (): Promise<void> => {
-      cancelActiveBindWait();
+      connectWorkspaceHandle.cancel();
       if (prefTimer) {
         clearTimeout(prefTimer);
         prefTimer = null;
@@ -487,7 +517,12 @@ async function initStudio(): Promise<void> {
     const applyPayload = async (payload: PaintStudioOpenPayload) => {
       const incomingWorkspace = extractWorkspaceFromPayload(payload);
       if (incomingWorkspace) {
-        cancelActiveBindWait();
+        handlingExternalBind = true;
+        try {
+          connectWorkspaceHandle.notifyExternalBound(payload);
+        } finally {
+          handlingExternalBind = false;
+        }
         setActiveWorkspaceState(incomingWorkspace, payload.worktree ?? null);
         if (!getAppState()?.transfer?.token) {
           await callGetState(incomingWorkspace);
@@ -612,7 +647,7 @@ async function initStudio(): Promise<void> {
         const structured = result.structuredContent as unknown as PaintStudioOpenPayload | undefined;
         if (structured) {
           // Never auto-close Configure AI support while it is open; queue until Continue
-          if (!startupReady || authSetupScreen.isOpen()) {
+          if (!startupReady || authController.getSnapshot().authSetupOpen) {
             pendingToolResultPayload = structured;
           } else {
             void applyPayload(structured);
@@ -627,13 +662,9 @@ async function initStudio(): Promise<void> {
       onHostContextChanged: (ctx) => {
         header.syncHostContext(ctx);
         agentDock?.syncCapabilities();
-        if (!getActiveWorkspace() && !authSetupScreen.isOpen()) {
-          const canSendMessage = Boolean(getHostCapabilities()?.message);
-          if (connectWorkspaceView.isVisible()) {
-            connectWorkspaceView.setCanSendMessage(canSendMessage);
-          } else {
-            connectWorkspaceView.show({ canSendMessage });
-          }
+        connectWorkspaceHandle.setCanSendMessage(Boolean(getHostCapabilities()?.message));
+        if (!getActiveWorkspace() && !authController.getSnapshot().authSetupOpen) {
+          connectWorkspaceRoot.hidden = false;
         }
         if (ctx.displayMode !== undefined) {
           requestAnimationFrame(() => {
@@ -647,6 +678,7 @@ async function initStudio(): Promise<void> {
     connected = true;
     header.syncHostContext(getHostContext());
     agentDock.syncCapabilities();
+    connectWorkspaceHandle.setCanSendMessage(Boolean(getHostCapabilities()?.message));
 
     // Single startup RPC bootstrapping transfer, settings, preferences, and staged state
     const appState = await callGetState();
@@ -669,10 +701,11 @@ async function initStudio(): Promise<void> {
 
     // Gate 1 (Auth): Require configured AI support before entering the workspace
     if (!authSettings.auth.configured) {
-      authSetupScreen.open(authSettings, { dismissible: false });
-      syncWorkspaceGate();
+      openAuthSetup(authSettings, false);
       return;
     }
+
+    authController.receiveStatusUpdate(toAuthStatusSnapshot(authSettings));
 
     // Apply queued tool result (from open_paint_studio) if any arrived during startup
     await drainPendingToolResult();

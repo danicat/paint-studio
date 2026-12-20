@@ -31,7 +31,6 @@ import {
   validateWorkspacePath,
   writeAtomicSecureFile,
 } from './storage.mjs';
-import { redactSecrets } from './logger.mjs';
 
 export function safeDecodeURIComponent(value, fieldName = 'parameter') {
   if (typeof value !== 'string') return '';
@@ -46,11 +45,7 @@ export function safeDecodeURIComponent(value, fieldName = 'parameter') {
 }
 
 function sendJson(res, statusCode, payload) {
-  const safePayload =
-    payload && typeof payload === 'object' && typeof payload.error === 'string'
-      ? { ...payload, error: redactSecrets(payload.error) }
-      : payload;
-  const body = JSON.stringify(safePayload);
+  const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -369,7 +364,7 @@ export async function startLoopbackServer({
       const statusCode = mapErrorStatus(err);
       logger?.error(`Loopback HTTP error (${statusCode}) on ${req.method} ${url.pathname}`, err);
       sendJson(res, statusCode, {
-        error: redactSecrets(err?.message || 'Internal server error'),
+        error: err?.message || 'Internal server error',
         statusCode,
       });
     }

@@ -62,6 +62,8 @@ const BLOCKED_SYSTEM_PREFIXES = [
   '/etc',
   '/private/etc',
   '/System',
+  '/System/Library/Keychains',
+  '/Library/Keychains',
   '/usr',
   '/bin',
   '/sbin',
@@ -93,7 +95,6 @@ const BLOCKED_CREDENTIAL_SEGMENTS = new Set([
   '.git-credentials',
   '.netrc',
   '.npmrc',
-  'keychains',
 ]);
 
 export function createAppError(message, statusCode = 400) {
@@ -249,18 +250,48 @@ function hasBlockedCredentialSegment(normalizedPath) {
   return false;
 }
 
+const BLOCKED_HOME_SUBPATHS = [
+  'library/keychains',
+  'appdata/local/microsoft/credentials',
+  'appdata/roaming/microsoft/credentials',
+  'appdata/roaming/microsoft/protect',
+  'appdata/local/microsoft/vault',
+  'appdata/roaming/microsoft/vault',
+];
+
 export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, homeDir = os.homedir() } = {}) {
   if (typeof candidatePath !== 'string' || !candidatePath.trim()) {
     return true;
   }
+  const trimmed = candidatePath.trim();
   // Check raw input first for cross-platform Windows paths (e.g. C:\Windows\System32)
-  if (isWindowsBlockedPath(candidatePath.trim())) {
+  if (isWindowsBlockedPath(trimmed)) {
     return true;
   }
+  // Check raw leading-'/' POSIX paths before path.resolve() turns '/etc' into 'D:\etc' on Windows
+  if (trimmed.startsWith('/')) {
+    const rawPosix = normalizeForPrefixCheck(trimmed).replace(/\/+/g, '/').replace(/\/+$/, '') || '/';
+    if (rawPosix === '/' || hasBlockedCredentialSegment(rawPosix)) {
+      return true;
+    }
+    for (const prefix of BLOCKED_SYSTEM_PREFIXES) {
+      const lowerPrefix = normalizeForPrefixCheck(prefix).replace(/\/+$/, '');
+      if (rawPosix === lowerPrefix || rawPosix.startsWith(`${lowerPrefix}/`)) {
+        return true;
+      }
+    }
+  }
 
-  const candidates = new Set([path.resolve(candidatePath)]);
+  let normalizedInput = trimmed;
+  if (trimmed === '~') {
+    normalizedInput = homeDir;
+  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    normalizedInput = path.join(homeDir, trimmed.slice(2));
+  }
+
+  const candidates = new Set([path.resolve(normalizedInput)]);
   try {
-    candidates.add(resolveWithDeepestExistingAncestor(candidatePath));
+    candidates.add(resolveWithDeepestExistingAncestor(normalizedInput));
   } catch {
     // Keep lexical candidate
   }
@@ -273,6 +304,15 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
     }
   } catch {
     // Keep lexical home
+  }
+
+  const homeBlockedPrefixes = [];
+  for (const h of new Set([resolvedHome, realHome])) {
+    const lowerHome = normalizeForPrefixCheck(h).replace(/\/+$/, '');
+    if (!lowerHome) continue;
+    for (const sub of BLOCKED_HOME_SUBPATHS) {
+      homeBlockedPrefixes.push(`${lowerHome}/${sub}`);
+    }
   }
 
   const envWindowsBlocked = [
@@ -297,6 +337,11 @@ export function isBlockedSystemPath(candidatePath, { rejectBareHome = false, hom
     const lowerCandidate = normalizeForPrefixCheck(candidate).replace(/\/+$/, '') || '/';
     if (hasBlockedCredentialSegment(lowerCandidate)) {
       return true;
+    }
+    for (const homePrefix of homeBlockedPrefixes) {
+      if (lowerCandidate === homePrefix || lowerCandidate.startsWith(`${homePrefix}/`)) {
+        return true;
+      }
     }
     for (const prefix of BLOCKED_SYSTEM_PREFIXES) {
       const lowerPrefix = normalizeForPrefixCheck(prefix).replace(/\/+$/, '');

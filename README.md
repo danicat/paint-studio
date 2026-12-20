@@ -85,10 +85,9 @@ node dist/server.mjs setup auth --init
 
 # Configure Google Cloud ADC (Enterprise)
 node dist/server.mjs setup auth --enterprise your-gcp-project-id --location global
-
-# Prompt on a TTY with hidden input and save an API key (sets GOOGLE_GENAI_USE_ENTERPRISE=false)
-node dist/server.mjs setup auth --set-secret GEMINI_API_KEY
 ```
+
+To use a Gemini API key, edit `${PLUGIN_DATA}/.env` directly using the path and 2-line snippet shown in **Configure AI support -> API Key**.
 
 ---
 

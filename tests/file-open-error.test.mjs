@@ -256,6 +256,7 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
       for (const gate of [
         '#auth-setup-root:not([hidden])',
         '#connect-workspace-view:not([hidden])',
+        '.kit-auth-setup:not([hidden])',
         'dialog[open]',
         '.modal-overlay',
       ]) {

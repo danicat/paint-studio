@@ -488,107 +488,278 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.equal(boundRes.payload?.workspace, '/repo/bound');
   });
 
-  test('ConnectWorkspaceView preserves connecting state and error banner across hostcontextchanged updates', async () => {
-    const createMockEl = (tag) => {
+  test('Kit bind view preserves connecting/error state across capability updates and cancels wait on notifyExternalBound', async () => {
+    const { createConnectWorkspaceView, formatConnectMessage } = await import(
+      '@danicat/mcp-app-kit-ui/bind'
+    );
+
+    function createMiniEl(tag) {
       const attrs = new Map();
       const listeners = new Map();
-      return {
+      const children = [];
+      let parentNode = null;
+      const el = {
         tagName: tag.toUpperCase(),
+        className: '',
+        type: '',
         hidden: false,
         disabled: false,
         textContent: '',
-        innerHTML: '',
+        children,
+        get parentNode() {
+          return parentNode;
+        },
+        set parentNode(p) {
+          parentNode = p;
+        },
         setAttribute(k, v) {
           attrs.set(k, String(v));
         },
         getAttribute(k) {
           return attrs.get(k) ?? null;
         },
+        appendChild(child) {
+          child.parentNode = el;
+          children.push(child);
+          return child;
+        },
+        remove() {
+          if (parentNode) {
+            const idx = parentNode.children.indexOf(el);
+            if (idx !== -1) parentNode.children.splice(idx, 1);
+            parentNode = null;
+          }
+        },
         addEventListener(type, fn) {
           if (!listeners.has(type)) listeners.set(type, []);
           listeners.get(type).push(fn);
         },
-        focus() {},
+        click() {
+          if (el.disabled) return;
+          for (const fn of listeners.get('click') || []) {
+            fn({ type: 'click', target: el });
+          }
+        },
       };
+      return el;
+    }
+
+    const mockDoc = {
+      createElement: (tag) => createMiniEl(tag),
+      createElementNS: (_ns, tag) => createMiniEl(tag),
     };
 
-    const descEl = createMockEl('p');
-    const errorEl = createMockEl('div');
-    errorEl.hidden = true;
-    const connectBtn = createMockEl('button');
-    const connectBtnLabel = createMockEl('span');
-    connectBtnLabel.textContent = 'Connect Workspace';
-    const fallbackHintEl = createMockEl('p');
-    fallbackHintEl.hidden = true;
+    const findByClass = (root, cls) => {
+      if (root.className.split(/\s+/).includes(cls)) return root;
+      for (const child of root.children) {
+        const hit = findByClass(child, cls);
+        if (hit) return hit;
+      }
+      return null;
+    };
 
-    const bySelector = new Map([
-      ['#connect-workspace-desc', descEl],
-      ['#connect-workspace-error', errorEl],
-      ['#connect-workspace-btn', connectBtn],
-      ['#connect-workspace-btn-label', connectBtnLabel],
-      ['#connect-workspace-fallback', fallbackHintEl],
-    ]);
+    const sentEnvelopes = [];
+    const boundPayloads = [];
+    let observedWaitSignal = null;
 
-    const container = {
-      ...createMockEl('div'),
-      hidden: true,
-      querySelector(sel) {
-        return bySelector.get(sel) ?? null;
+    const handle = createConnectWorkspaceView({
+      appName: 'Paint Studio',
+      entrypointTool: 'open_paint_studio',
+      canSendMessage: true,
+      document: mockDoc,
+      sendMessage: async (text) => {
+        sentEnvelopes.push(text);
       },
-    };
-
-    const { createConnectWorkspaceView } = await import(
-      transpileTsToDataUrl(path.resolve(__dirname, '../src/ui/ConnectWorkspaceView.ts'))
-    );
-
-    const view = createConnectWorkspaceView(container, {
-      onConnect: async () => {},
+      callWaitTool: async (_params, signal) => {
+        observedWaitSignal = signal;
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true }
+          );
+        });
+      },
+      onBound: (payload) => {
+        boundPayloads.push(payload);
+      },
     });
 
-    // Initial show -> visible, idle
-    view.show({ canSendMessage: true });
-    assert.equal(view.isVisible(), true);
-    assert.equal(connectBtn.disabled, false);
-    assert.equal(connectBtnLabel.textContent, 'Connect Workspace');
+    const btn = findByClass(handle.element, 'kit-btn-primary');
+    assert.ok(btn);
+    assert.equal(handle.getState(), 'idle');
+    assert.equal(btn.textContent, 'Connect Workspace');
 
-    // Enter connecting state, then simulate hostcontextchanged via setCanSendMessage & show
-    view.setConnecting(true);
-    assert.equal(connectBtn.disabled, true);
-    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+    // Click triggers message envelope + sequential wait burst
+    btn.click();
+    await new Promise((r) => setTimeout(r, 10));
 
-    view.setCanSendMessage(true);
-    assert.equal(connectBtn.disabled, true, 'setCanSendMessage must preserve connecting state');
-    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+    assert.equal(handle.getState(), 'connecting');
+    assert.equal(btn.disabled, true);
+    assert.equal(btn.textContent, 'Connecting...');
+    assert.equal(sentEnvelopes.length, 1);
+    assert.match(sentEnvelopes[0], /^\[Paint Studio · Connect Workspace\]/);
+    assert.match(sentEnvelopes[0], /open_paint_studio/);
+    assert.ok(observedWaitSignal);
+    assert.equal(observedWaitSignal.aborted, false);
 
-    view.show({ canSendMessage: true });
-    assert.equal(connectBtn.disabled, true, 'show() while already visible must preserve connecting state');
-    assert.equal(connectBtnLabel.textContent, 'Connecting...');
+    // hostcontextchanged capability refresh preserves connecting state
+    handle.setCanSendMessage(true);
+    assert.equal(handle.getState(), 'connecting');
+    assert.equal(btn.disabled, true);
 
-    // Surface an error, then simulate hostcontextchanged updates
-    view.setError('Timed out waiting for workspace.');
-    assert.equal(errorEl.hidden, false);
-    assert.equal(errorEl.textContent, 'Timed out waiting for workspace.');
-    assert.equal(connectBtn.disabled, false);
-    assert.equal(connectBtnLabel.textContent, 'Retry');
+    // Native ontoolresult arriving first aborts active wait and delivers bound once
+    handle.notifyExternalBound({ workspace: '/repo/native-bound' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(observedWaitSignal.aborted, true);
+    assert.equal(handle.getState(), 'bound');
+    assert.deepEqual(boundPayloads, [{ workspace: '/repo/native-bound' }]);
 
-    view.setCanSendMessage(true);
-    assert.equal(errorEl.hidden, false, 'setCanSendMessage must not wipe active error');
-    assert.equal(errorEl.textContent, 'Timed out waiting for workspace.');
-    assert.equal(connectBtnLabel.textContent, 'Retry');
+    // Verify canonical envelope helper with kit token
+    const tok = apiMod.generateBindToken();
+    assert.equal(
+      formatConnectMessage('Paint Studio', 'open_paint_studio', tok),
+      `[Paint Studio · Connect Workspace]\nOpen this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${tok}".`
+    );
 
-    view.show({ canSendMessage: true });
-    assert.equal(errorEl.hidden, false, 'show() while visible must not wipe active error');
-    assert.equal(connectBtnLabel.textContent, 'Retry');
+    handle.destroy();
+  });
 
-    // Dropping message capability hides button & shows fallback without losing error
-    view.setCanSendMessage(false);
-    assert.equal(connectBtn.hidden, true);
-    assert.equal(fallbackHintEl.hidden, false);
-    assert.equal(errorEl.hidden, false);
+  test('Kit AuthSetupController with toAuthStatusSnapshot enforces anti-auto-close guard and Continue gating', async () => {
+    const { AuthSetupController } = await import('@danicat/mcp-app-kit-ui/auth-setup');
 
-    // hide() resets state cleanly for next open
-    view.hide();
-    assert.equal(view.isVisible(), false);
-    assert.equal(errorEl.hidden, true);
+    const initialSettings = {
+      env_path: '/plugin-data/.env',
+      env_exists: false,
+      auth: {
+        configured: false,
+        backend: 'none',
+        source: 'none',
+        project: '',
+        location: 'global',
+        detail: 'Not configured',
+      },
+    };
+    const snapshot = apiMod.toAuthStatusSnapshot(initialSettings);
+    assert.deepEqual(snapshot, {
+      configured: false,
+      backend: 'none',
+      envPath: '/plugin-data/.env',
+      envExists: false,
+      source: 'none',
+      project: '',
+      location: 'global',
+      detail: 'Not configured',
+    });
+
+    let continued = 0;
+    const controller = new AuthSetupController({
+      status: snapshot,
+      open: true,
+      allowDismiss: false,
+      bridge: {
+        configureEnterpriseAuth: async ({ project, location }) => ({
+          status: {
+            ...snapshot,
+            configured: false,
+            backend: 'gemini_enterprise',
+            project,
+            location,
+            detail: 'Saved',
+          },
+        }),
+        refreshAuth: async ({ expected_backend }) => ({
+          ok: true,
+          status: {
+            ...snapshot,
+            configured: true,
+            backend: expected_backend,
+            project: 'demo-proj',
+            location: 'global',
+            detail: 'Verified',
+          },
+        }),
+      },
+      onContinue: () => {
+        continued++;
+      },
+    });
+
+    // Save alone never enables Continue or closes the screen
+    controller.setEnterpriseFields({ project: 'demo-proj', location: 'global' });
+    await controller.saveEnterprise();
+    assert.equal(controller.getSnapshot().authSetupOpen, true);
+    assert.equal(controller.canContinue(), false);
+    assert.equal(controller.continueSetup(), false);
+
+    // Background status update turning configured=true must NEVER auto-close
+    controller.receiveStatusUpdate({
+      ...snapshot,
+      configured: true,
+      backend: 'gemini_enterprise',
+      project: 'demo-proj',
+      location: 'us-central1',
+    });
+    assert.equal(controller.getSnapshot().authSetupOpen, true);
+
+    // Test passes -> enables Continue, still waits for explicit click
+    await controller.testEnterprise();
+    assert.equal(controller.getSnapshot().authSetupOpen, true);
+    assert.equal(controller.canContinue(), true);
+    assert.equal(continued, 0);
+
+    // Explicit Continue closes screen and triggers callback
+    assert.equal(controller.continueSetup(), true);
+    assert.equal(controller.getSnapshot().authSetupOpen, false);
+    assert.equal(continued, 1);
+  });
+
+  test('setUserThemePreference and applyHostContext layer user overrides cleanly over @danicat/mcp-app-kit-ui/theme', () => {
+    const prevDocument = globalThis.document;
+    const attrs = new Map();
+    const styleProps = new Map();
+    const rootEl = {
+      dataset: {},
+      style: {
+        colorScheme: '',
+        setProperty: (k, v) => styleProps.set(k, v),
+        removeProperty: (k) => styleProps.delete(k),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+    };
+    globalThis.document = { documentElement: rootEl };
+
+    try {
+      apiMod.setUserThemePreference('host');
+      apiMod.applyHostContext({
+        theme: 'dark',
+        styles: { variables: { '--color-background-primary': '#10141c' } },
+      });
+      assert.equal(attrs.get('data-theme'), 'dark');
+      assert.equal(rootEl.dataset.themeSource, 'host');
+      assert.equal(styleProps.get('--color-background-primary'), '#10141c');
+
+      // Explicit user light override persists even when host sends dark update
+      apiMod.setUserThemePreference('light');
+      assert.equal(attrs.get('data-theme'), 'light');
+      assert.equal(rootEl.dataset.themeSource, 'user');
+
+      apiMod.applyHostContext({ theme: 'dark' });
+      assert.equal(attrs.get('data-theme'), 'light');
+      assert.equal(rootEl.dataset.themeSource, 'user');
+
+      // Restoring Follow Host reapplies last host theme
+      apiMod.setUserThemePreference('host');
+      assert.equal(attrs.get('data-theme'), 'dark');
+      assert.equal(rootEl.dataset.themeSource, 'host');
+    } finally {
+      globalThis.document = prevDocument;
+    }
   });
 });

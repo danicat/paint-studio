@@ -22,7 +22,7 @@ export function isOverlayBlocking(): boolean {
   if (typeof document === 'undefined') return false;
   return Boolean(
     document.querySelector(
-      'dialog[open], .modal-overlay, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden])'
+      'dialog[open], .modal-overlay, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden])'
     )
   );
 }

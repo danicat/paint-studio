@@ -16,12 +16,11 @@
 
 import { GoogleGenAI } from '@google/genai';
 import {
-  ReloadDotEnv,
+  loadDotEnv,
   resolveAuthFromValues,
   resolveEnvPath,
   writeEnterpriseDotEnv,
 } from '../lib/dotenv.mjs';
-import { redactSecrets } from '../lib/logger.mjs';
 
 export const DEFAULT_MODEL = 'gemini-3.1-flash-lite-image';
 
@@ -110,6 +109,83 @@ function extractBase64Payload(image) {
   return cleanBase64;
 }
 
+const SAFE_ERROR_CODE_RE = /^[A-Za-z][A-Za-z0-9_-]{1,39}$/;
+
+function createSafeSummaryError(message) {
+  const err = new Error(message);
+  err.isSafeSummary = true;
+  return err;
+}
+
+function formatSafeGeminiError(err, operation = 'request') {
+  if (err?.isSafeSummary && typeof err.message === 'string' && err.message.trim()) {
+    return err.message.trim();
+  }
+
+  const rawStatus = Number.isInteger(err?.status)
+    ? err.status
+    : Number.isInteger(err?.statusCode)
+      ? err.statusCode
+      : null;
+  const rawCode =
+    typeof err?.code === 'string' && SAFE_ERROR_CODE_RE.test(err.code.trim())
+      ? err.code.trim()
+      : null;
+  const upperCode = rawCode ? rawCode.toUpperCase() : '';
+  const rawName =
+    typeof err?.name === 'string' && SAFE_ERROR_CODE_RE.test(err.name.trim())
+      ? err.name.trim()
+      : '';
+
+  if (rawName === 'AbortError' || upperCode === 'ABORT_ERR') {
+    return `Gemini ${operation} was aborted.`;
+  }
+  if (rawStatus === 400 || upperCode === 'INVALID_ARGUMENT') {
+    return 'Invalid request sent to Gemini API (HTTP 400).';
+  }
+  if (rawStatus === 401 || upperCode === 'UNAUTHENTICATED') {
+    return 'Authentication failed (HTTP 401): verify your credentials and try again.';
+  }
+  if (rawStatus === 403 || upperCode === 'PERMISSION_DENIED') {
+    return 'Permission denied (HTTP 403): verify API access and project permissions.';
+  }
+  if (rawStatus === 404 || upperCode === 'NOT_FOUND') {
+    return 'Requested Gemini model or endpoint was not found (HTTP 404).';
+  }
+  if (rawStatus === 429 || upperCode === 'RESOURCE_EXHAUSTED') {
+    return 'Gemini API rate limit or quota exceeded (HTTP 429).';
+  }
+  if (rawStatus !== null && rawStatus >= 500 && rawStatus <= 599) {
+    return `Upstream Gemini service error (HTTP ${rawStatus}).`;
+  }
+  if (upperCode === 'UNAVAILABLE' || upperCode === 'INTERNAL') {
+    return `Upstream Gemini service error (${rawCode}).`;
+  }
+  if (
+    upperCode === 'ENOTFOUND' ||
+    upperCode === 'EAI_AGAIN' ||
+    upperCode === 'ECONNREFUSED' ||
+    upperCode === 'ECONNRESET' ||
+    upperCode === 'ETIMEDOUT' ||
+    upperCode === 'UND_ERR_CONNECT_TIMEOUT'
+  ) {
+    return `Network error (${rawCode}): could not reach Gemini API.`;
+  }
+  if (rawStatus !== null && rawCode) {
+    return `Upstream Gemini ${operation} failed (HTTP ${rawStatus}, ${rawCode}).`;
+  }
+  if (rawStatus !== null) {
+    return `Upstream Gemini ${operation} failed (HTTP ${rawStatus}).`;
+  }
+  if (rawCode) {
+    return `Upstream Gemini ${operation} failed (${rawCode}).`;
+  }
+  if (rawName && rawName !== 'Error') {
+    return `Upstream Gemini ${operation} failed (${rawName}).`;
+  }
+  return `Upstream Gemini ${operation} failed. Check your credentials and network connection.`;
+}
+
 function formatBackendLabel(backend) {
   return BACKEND_LABELS[backend] || String(backend || 'none');
 }
@@ -150,7 +226,7 @@ export class GeminiService {
       return { exists: false, values: {}, settings };
     }
 
-    const loaded = ReloadDotEnv(this.envPath);
+    const loaded = loadDotEnv(this.envPath);
     const values = loaded?.values && typeof loaded.values === 'object' ? loaded.values : {};
     const exists = Boolean(loaded?.exists);
     const auth = resolveAuthFromValues(values, exists);
@@ -271,7 +347,7 @@ export class GeminiService {
     const timeoutPromise = new Promise((_, reject) => {
       timerId = setTimeout(() => {
         controller.abort();
-        reject(new Error(`Authentication check timed out after ${probeTimeoutMs}ms.`));
+        reject(createSafeSummaryError(`Authentication check timed out after ${probeTimeoutMs}ms.`));
       }, probeTimeoutMs);
     });
 
@@ -292,8 +368,11 @@ export class GeminiService {
       await Promise.race([probePromise, timeoutPromise]);
     } catch (err) {
       this.client = null;
-      const safeMessage = redactSecrets(err?.message || String(err));
-      throw new Error(`Authentication check failed: ${safeMessage}`);
+      const summary = formatSafeGeminiError(err, 'authentication');
+      const wrapped = new Error(`Authentication check failed: ${summary}`);
+      if (err?.status !== undefined) wrapped.status = err.status;
+      if (err?.code !== undefined) wrapped.code = err.code;
+      throw wrapped;
     } finally {
       if (timerId !== null) {
         clearTimeout(timerId);
@@ -386,7 +465,7 @@ export class GeminiService {
     const timeoutPromise = new Promise((_, reject) => {
       timeoutId = setTimeout(() => {
         abortController.abort();
-        reject(new Error(`AI refine request timed out after ${effectiveTimeoutMs}ms.`));
+        reject(createSafeSummaryError(`AI refine request timed out after ${effectiveTimeoutMs}ms.`));
       }, effectiveTimeoutMs);
     });
 
@@ -394,7 +473,7 @@ export class GeminiService {
       ? new Promise((_, reject) => {
           onExternalAbort = () => {
             abortController.abort();
-            reject(new Error('AI refine request was cancelled.'));
+            reject(createSafeSummaryError('AI refine request was cancelled.'));
           };
           if (signal.aborted) {
             onExternalAbort();
@@ -429,8 +508,8 @@ export class GeminiService {
       if (cancelPromise) racers.push(cancelPromise);
       response = await Promise.race(racers);
     } catch (err) {
-      const safeMessage = redactSecrets(err?.message || String(err));
-      const wrapped = new Error(safeMessage);
+      const summary = formatSafeGeminiError(err, 'refinement');
+      const wrapped = new Error(summary);
       if (err?.status !== undefined) wrapped.status = err.status;
       if (err?.code !== undefined) wrapped.code = err.code;
       throw wrapped;

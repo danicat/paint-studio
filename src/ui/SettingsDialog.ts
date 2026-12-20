@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+import {
+  createSettingsDialog,
+  type SettingsDialogHandle,
+} from '@danicat/mcp-app-kit-ui/settings-dialog';
 import logoSvg from '../../assets/logo.svg?raw';
 import {
   callAppGetSettings,
@@ -22,7 +26,7 @@ import {
   getAuthSettings,
   getUserThemePreference,
   setUserThemePreference,
-  type AuthSettingsState,
+  toAuthStatusSnapshot,
   type CanvasPreset,
   type ThemePreference,
 } from '../utils/api.ts';
@@ -41,17 +45,9 @@ const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
   { value: '1920x1080', label: '1920 × 1080' },
 ];
 
-function isPointInsideRect(x: number, y: number, rect: DOMRect): boolean {
-  return (
-    rect.top <= y &&
-    y <= rect.top + rect.height &&
-    rect.left <= x &&
-    x <= rect.left + rect.width
-  );
-}
-
 /**
- * Sole sanctioned `<dialog closedby="any">` popup in Paint Studio.
+ * Sole sanctioned `<dialog closedby="any">` popup in Paint Studio, powered by
+ * `@danicat/mcp-app-kit-ui/settings-dialog`.
  *
  * Covers:
  * - AI Authentication summary card + "Configure AI support" action
@@ -59,134 +55,121 @@ function isPointInsideRect(x: number, y: number, rect: DOMRect): boolean {
  * - Appearance (Theme override: Follow Host | Light | Dark)
  */
 export class SettingsDialog {
-  private dialog: HTMLDialogElement | null = null;
-  private options: SettingsDialogOptions;
+  private readonly handle: SettingsDialogHandle;
+  private readonly options: SettingsDialogOptions;
+  private readonly presetSelect: HTMLSelectElement;
+  private readonly themeButtons: HTMLButtonElement[];
+  private readonly statusText: HTMLElement;
+  private readonly shortcutHandler: (e: KeyboardEvent) => void;
 
   constructor(options: SettingsDialogOptions) {
     this.options = options;
-  }
 
-  public open(): void {
-    this.close();
+    this.handle = createSettingsDialog({
+      title: 'Paint Studio Settings',
+      titleId: 'settings-dialog-title',
+      mountParent: document.getElementById('app-root') ?? document.body,
+      bindShortcut: false,
+      onOpen: () => {
+        this.syncOnOpen();
+      },
+    });
+    this.handle.dialog.id = 'paint-studio-settings-dialog';
 
-    const state = getAppState();
-    const prefs = state?.preferences;
-    const initialSettings = getAuthSettings();
-
-    const activeTheme: ThemePreference = prefs?.theme ?? getUserThemePreference();
-    const activePreset: CanvasPreset = prefs?.canvasPreset ?? '800x600';
-
-    const dialog = document.createElement('dialog');
-    dialog.id = 'paint-studio-settings-dialog';
-    dialog.className = 'settings-dialog';
-    dialog.setAttribute('closedby', 'any');
-    dialog.setAttribute('aria-labelledby', 'settings-dialog-title');
-
-    const dialogLogoSvg = logoSvg.replaceAll('ps-sticker-halo', 'ps-sticker-halo-settings');
-
-    dialog.innerHTML = `
-      <div class="settings-header">
-        <div class="settings-title-wrap">
-          <span class="brand-logo">${dialogLogoSvg}</span>
-          <h2 id="settings-dialog-title" style="font-size:14px;font-weight:600;margin:0;">Paint Studio Settings</h2>
-        </div>
-        <button type="button" id="settings-close-btn" class="icon-btn" title="Close (Esc)" aria-label="Close settings">
-          ${ICONS.close}
-        </button>
-      </div>
-
-      <div class="settings-body">
-        <section class="settings-section" aria-label="AI Authentication">
-          <div class="settings-section-title">AI Authentication</div>
-          <div class="settings-auth-card">
-            <div class="settings-auth-card-header">
-              <span>Gemini</span>
-              <span id="settings-auth-pill" class="auth-status-pill"></span>
-            </div>
-            <p id="settings-auth-detail" class="settings-auth-detail"></p>
-            <div class="settings-auth-actions">
-              <button type="button" id="settings-configure-ai-btn" class="btn btn-xs btn-outline">Configure AI support</button>
-            </div>
-          </div>
-        </section>
-
-        <section class="settings-section" aria-label="Canvas settings">
-          <div class="settings-section-title">Canvas</div>
-
-          <label class="settings-row">
-            <span>Default new canvas size</span>
-            <select id="settings-canvas-preset" class="select-box" style="font-family:var(--ui-font-mono);font-size:11px;">
-              ${CANVAS_PRESETS.map((p) => `<option value="${p.value}">${p.label}</option>`).join('')}
-            </select>
-          </label>
-        </section>
-
-        <section class="settings-section" aria-label="Appearance settings">
-          <div class="settings-section-title">Appearance</div>
-          <div class="settings-row">
-            <span>Theme</span>
-            <div class="seg-control" role="group" aria-label="Theme preference">
-              <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="${activeTheme === 'host'}">Follow Host</button>
-              <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="${activeTheme === 'light'}">Light</button>
-              <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="${activeTheme === 'dark'}">Dark</button>
-            </div>
-          </div>
-        </section>
-      </div>
-
-      <div class="settings-footer">
-        <span id="settings-save-status" class="settings-save-status">
-          ${ICONS.check}
-          <span id="settings-save-status-text">Saved</span>
-        </span>
-        <button type="button" id="settings-done-btn" class="btn btn-sm btn-primary">Done</button>
-      </div>
-    `;
-
-    document.body.appendChild(dialog);
-    this.dialog = dialog;
-
-    const authPill = dialog.querySelector('#settings-auth-pill') as HTMLElement;
-    const authDetail = dialog.querySelector('#settings-auth-detail') as HTMLElement;
-    const configureAiBtn = dialog.querySelector('#settings-configure-ai-btn') as HTMLButtonElement;
-    const presetSelect = dialog.querySelector('#settings-canvas-preset') as HTMLSelectElement;
-    const statusText = dialog.querySelector('#settings-save-status-text') as HTMLElement;
-
-    const renderAuthStatus = (settings: AuthSettingsState | null | undefined) => {
-      authPill.classList.remove('is-ok', 'is-warn', 'is-error');
-      if (!settings) {
-        authPill.textContent = 'Checking...';
-        authDetail.textContent = '';
+    this.shortcutHandler = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key !== ',') return;
+      // Never raise Settings over the mandatory first-launch Auth Gate or error overlays
+      if (
+        document.querySelector(
+          '#auth-setup-root:not([hidden]), .kit-auth-setup:not([hidden]), .modal-overlay'
+        )
+      ) {
         return;
       }
-      if (settings.auth.configured && settings.auth.backend === 'gemini_enterprise') {
-        authPill.classList.add('is-ok');
-        authPill.textContent = 'Enterprise / ADC';
-      } else if (settings.auth.configured && settings.auth.backend === 'gemini_api') {
-        authPill.classList.add('is-ok');
-        authPill.textContent = 'API Key';
+      e.preventDefault();
+      if (this.handle.dialog.open) {
+        this.close();
       } else {
-        authPill.classList.add('is-warn');
-        authPill.textContent = 'Not configured';
+        this.open();
       }
-      authDetail.textContent = settings.auth.detail || '';
     };
+    window.addEventListener('keydown', this.shortcutHandler);
 
-    renderAuthStatus(initialSettings);
-    presetSelect.value = activePreset;
+    // Brand header with Cat-Verse logo (deduplicated filter ID)
+    const headerEl = this.handle.dialog.querySelector('.kit-settings-header');
+    const titleEl = this.handle.dialog.querySelector('.kit-settings-title');
+    if (headerEl && titleEl) {
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'settings-title-wrap';
+      const logoSpan = document.createElement('span');
+      logoSpan.className = 'brand-logo';
+      logoSpan.innerHTML = logoSvg.replaceAll(
+        'ps-sticker-halo',
+        'ps-sticker-halo-settings'
+      );
+      titleWrap.appendChild(logoSpan);
+      titleWrap.appendChild(titleEl);
+      headerEl.prepend(titleWrap);
+    }
 
-    // Refresh AI authentication status live from ${PLUGIN_DATA}/.env
-    void callAppGetSettings()
-      .then((fresh) => {
-        if (this.dialog === dialog) {
-          renderAuthStatus(fresh);
-        }
-      })
-      .catch(() => {});
+    // AI Authentication card (mounted at top of body by kit)
+    this.handle.renderAIAuthCard(toAuthStatusSnapshot(getAuthSettings()), () => {
+      void this.options.onOpenConfigureAi();
+    });
 
-    const setSavedStatus = (label: string) => {
-      statusText.textContent = label;
-    };
+    // Canvas defaults card
+    const canvasCard = document.createElement('section');
+    canvasCard.className = 'kit-settings-card';
+    canvasCard.setAttribute('aria-label', 'Canvas settings');
+    canvasCard.innerHTML = `
+      <div class="kit-settings-card-header">
+        <h3 class="kit-settings-card-title">Canvas</h3>
+      </div>
+      <label class="settings-row">
+        <span>Default new canvas size</span>
+        <select id="settings-canvas-preset" class="select-box settings-preset-select">
+          ${CANVAS_PRESETS.map((p) => `<option value="${p.value}">${p.label}</option>`).join('')}
+        </select>
+      </label>
+    `;
+    this.handle.body.appendChild(canvasCard);
+
+    // Appearance card
+    const appearanceCard = document.createElement('section');
+    appearanceCard.className = 'kit-settings-card';
+    appearanceCard.setAttribute('aria-label', 'Appearance settings');
+    appearanceCard.innerHTML = `
+      <div class="kit-settings-card-header">
+        <h3 class="kit-settings-card-title">Appearance</h3>
+      </div>
+      <div class="settings-row">
+        <span>Theme</span>
+        <div class="seg-control" role="group" aria-label="Theme preference">
+          <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="true">Follow Host</button>
+          <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="false">Light</button>
+          <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+    `;
+    this.handle.body.appendChild(appearanceCard);
+
+    // Compact footer with save confirmation & Done button
+    const footer = document.createElement('footer');
+    footer.className = 'settings-footer';
+    footer.innerHTML = `
+      <span id="settings-save-status" class="settings-save-status">
+        ${ICONS.check}
+        <span id="settings-save-status-text">Saved</span>
+      </span>
+      <button type="button" id="settings-done-btn" class="kit-btn kit-btn-primary">Done</button>
+    `;
+    this.handle.dialog.querySelector('.kit-settings-shell')?.appendChild(footer);
+
+    this.presetSelect = canvasCard.querySelector('#settings-canvas-preset') as HTMLSelectElement;
+    this.themeButtons = Array.from(
+      appearanceCard.querySelectorAll<HTMLButtonElement>('[data-theme-pref]')
+    );
+    this.statusText = footer.querySelector('#settings-save-status-text') as HTMLElement;
 
     const persistPatch = async (
       patch: Parameters<typeof callSavePreferences>[0],
@@ -194,7 +177,7 @@ export class SettingsDialog {
     ) => {
       try {
         await callSavePreferences(patch);
-        setSavedStatus(savedLabel);
+        this.statusText.textContent = savedLabel;
       } catch (err: unknown) {
         NotificationManager.error(
           'Failed to Save Setting',
@@ -203,74 +186,65 @@ export class SettingsDialog {
       }
     };
 
-    presetSelect.addEventListener('change', () => {
-      const val = presetSelect.value as CanvasPreset;
+    this.presetSelect.addEventListener('change', () => {
+      const val = this.presetSelect.value as CanvasPreset;
       void persistPatch({ canvasPreset: val }, 'Saved');
     });
 
-    dialog.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach((btn) => {
+    for (const btn of this.themeButtons) {
       btn.addEventListener('click', () => {
         const pref = btn.dataset.themePref as ThemePreference;
-        dialog.querySelectorAll<HTMLButtonElement>('[data-theme-pref]').forEach((b) => {
-          b.setAttribute('aria-pressed', String(b === btn));
-        });
+        this.syncThemeButtons(pref);
         setUserThemePreference(pref);
         void persistPatch({ theme: pref }, 'Saved');
       });
-    });
-
-    const finalizeClose = () => {
-      if (this.dialog === dialog) {
-        this.dialog = null;
-      }
-      if (dialog.open) {
-        dialog.close();
-      }
-      dialog.remove();
-    };
-
-    configureAiBtn.addEventListener('click', () => {
-      finalizeClose();
-      void this.options.onOpenConfigureAi();
-    });
-
-    dialog.querySelector('#settings-close-btn')?.addEventListener('click', finalizeClose);
-    dialog.querySelector('#settings-done-btn')?.addEventListener('click', finalizeClose);
-    dialog.addEventListener('close', finalizeClose);
-
-    // Safe light-dismiss fallback for browsers without native closedby="any"
-    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
-      let backdropPointerDown = false;
-      dialog.addEventListener('pointerdown', (event) => {
-        if (event.target !== dialog) {
-          backdropPointerDown = false;
-          return;
-        }
-        backdropPointerDown = !isPointInsideRect(
-          event.clientX,
-          event.clientY,
-          dialog.getBoundingClientRect()
-        );
-      });
-      dialog.addEventListener('pointerup', (event) => {
-        const startedOnBackdrop = backdropPointerDown;
-        backdropPointerDown = false;
-        if (!startedOnBackdrop || event.target !== dialog) return;
-        if (!isPointInsideRect(event.clientX, event.clientY, dialog.getBoundingClientRect())) {
-          finalizeClose();
-        }
-      });
     }
 
-    dialog.showModal();
+    footer.querySelector('#settings-done-btn')?.addEventListener('click', () => {
+      this.close();
+    });
+  }
+
+  private syncThemeButtons(activeTheme: ThemePreference): void {
+    for (const btn of this.themeButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.themePref === activeTheme));
+    }
+  }
+
+  private syncOnOpen(): void {
+    const prefs = getAppState()?.preferences;
+    const activeTheme: ThemePreference = prefs?.theme ?? getUserThemePreference();
+    const activePreset: CanvasPreset = prefs?.canvasPreset ?? '800x600';
+
+    this.presetSelect.value = activePreset;
+    this.syncThemeButtons(activeTheme);
+    this.statusText.textContent = 'Saved';
+
+    const onConfigure = () => {
+      void this.options.onOpenConfigureAi();
+    };
+    this.handle.renderAIAuthCard(toAuthStatusSnapshot(getAuthSettings()), onConfigure);
+
+    // Refresh AI authentication status live from ${PLUGIN_DATA}/.env
+    void callAppGetSettings()
+      .then((fresh) => {
+        if (this.handle.dialog.open) {
+          this.handle.renderAIAuthCard(toAuthStatusSnapshot(fresh), onConfigure);
+        }
+      })
+      .catch(() => {});
+  }
+
+  public open(): void {
+    this.handle.open();
   }
 
   public close(): void {
-    if (this.dialog) {
-      const d = this.dialog;
-      this.dialog = null;
-      if (d.open) d.close();
-      d.remove();
-    }
+    this.handle.close();
+  }
+
+  public destroy(): void {
+    window.removeEventListener('keydown', this.shortcutHandler);
+    this.handle.destroy();
   }
 }
