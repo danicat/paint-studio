@@ -19,6 +19,7 @@ import type { SelectionRect } from '../engine/tools/SelectionTool.ts';
 import {
   attachToModelContext,
   clearModelContext,
+  formatErrorMessage,
   getActiveWorktree,
   getHostCapabilities,
   sendChatMessage,
@@ -383,9 +384,10 @@ export class AgentDock {
         this.drawChipThumbnail(this.thumbCanvas);
       }
     } catch (err: unknown) {
+      const actionLabel = action === 'send' ? 'send artwork to chat' : 'attach artwork to context';
       NotificationManager.error(
         action === 'send' ? 'Send Failed' : 'Attach Failed',
-        err instanceof Error ? err.message : String(err)
+        formatErrorMessage(err, `Could not ${actionLabel}. Reload Paint Studio and try again.`)
       );
     } finally {
       this.isSubmitting = false;

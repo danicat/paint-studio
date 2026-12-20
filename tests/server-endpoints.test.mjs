@@ -949,7 +949,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.equal(listEscape.isError, true, 'list_files must reject directory outside explicit workspace');
   });
 
-  test('loopback hardening: Host/Origin validation, authenticated /api/health, strict save confinement, no header echoing, and removed legacy endpoints', async () => {
+  test('loopback hardening: Host check, IDE sandbox CORS, token auth, /api/staged without workspace, strict save confinement, and removed legacy endpoints', async () => {
     const stateRes = await client.callTool({
       name: 'paint_studio_get_state',
       arguments: { workspace: workspaceA },
@@ -971,10 +971,11 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     loopbackPort = Number(new URL(transferConfig.origin).port);
 
     const stageUrl = `${transferConfig.origin}/api/stage`;
+    const stagedUrl = `${transferConfig.origin}/api/staged`;
     const openUrl = `${transferConfig.origin}/api/file`;
     const saveUrl = `${transferConfig.origin}/api/save`;
 
-    // 1. Invalid Host -> 403
+    // 1. Invalid Host -> 403 (DNS rebinding blocked)
     const badHost = await rawHttpRequest({
       port: loopbackPort,
       path: '/api/health',
@@ -985,20 +986,61 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     });
     assert.equal(badHost.statusCode, 403, 'invalid Host header must return 403');
 
-    // 2. Untrusted Origin -> 403 and NO wildcard ACAO
-    const badOrigin = await rawHttpRequest({
+    // 2. External Antigravity sandbox Origin -> OPTIONS preflight 204 + authenticated POST /api/stage 200 (zero ACAC)
+    const sandboxOrigin = 'https://sandbox.antigravity.local';
+    const optSandbox = await rawHttpRequest({
       port: loopbackPort,
-      path: '/api/health',
+      method: 'OPTIONS',
+      path: '/api/stage',
       headers: {
         Host: `127.0.0.1:${loopbackPort}`,
-        Origin: 'https://evil.example',
-        'X-Paint-Studio-Token': transferConfig.token,
+        Origin: sandboxOrigin,
       },
     });
-    assert.equal(badOrigin.statusCode, 403, 'untrusted Origin must return 403');
-    assert.notEqual(badOrigin.headers['access-control-allow-origin'], '*');
+    assert.equal(optSandbox.statusCode, 204, 'IDE sandbox Origin OPTIONS preflight must succeed');
+    assert.equal(optSandbox.headers['access-control-allow-origin'], '*');
+    assert.equal(optSandbox.headers['access-control-allow-credentials'], undefined);
 
-    // 3. Trusted Origin ('null' sandboxed iframe) -> echoed, never '*'
+    const sandboxStage = await fetch(stageUrl, {
+      method: 'POST',
+      headers: {
+        Origin: sandboxOrigin,
+        'Content-Type': 'image/png',
+        'X-Paint-Studio-Token': transferConfig.token,
+        'X-Filename': 'cat-sketch.png',
+      },
+      body: MINIMAL_PNG,
+    });
+    assert.equal(sandboxStage.status, 200, 'authenticated POST /api/stage from IDE sandbox Origin must succeed');
+    const stagedJson = await sandboxStage.json();
+    assert.ok(stagedJson.stagedId && stagedJson.resourceUri.startsWith('paint-studio://staged/'));
+
+    // 2b. Missing or wrong X-Paint-Studio-Token from external Origin -> 401
+    const wrongTokenStage = await fetch(stageUrl, {
+      method: 'POST',
+      headers: {
+        Origin: sandboxOrigin,
+        'Content-Type': 'image/png',
+        'X-Paint-Studio-Token': 'wrong-token-value',
+        'X-Filename': 'cat-sketch.png',
+      },
+      body: MINIMAL_PNG,
+    });
+    assert.equal(wrongTokenStage.status, 401, 'wrong X-Paint-Studio-Token must return 401');
+
+    // 2c. GET /api/staged/:stagedId works with token and NO workspace parameter
+    const stagedReadRes = await fetch(`${stagedUrl}/${encodeURIComponent(stagedJson.stagedId)}`, {
+      headers: { 'X-Paint-Studio-Token': transferConfig.token },
+    });
+    assert.equal(stagedReadRes.status, 200, 'GET /api/staged/:id must work without a workspace');
+    assert.equal(stagedReadRes.headers.get('content-type'), 'image/png');
+    const stagedBytes = Buffer.from(await stagedReadRes.arrayBuffer());
+    assert.deepEqual(stagedBytes, MINIMAL_PNG);
+
+    const unauthStagedRead = await fetch(`${stagedUrl}/${encodeURIComponent(stagedJson.stagedId)}`);
+    assert.equal(unauthStagedRead.status, 401, 'GET /api/staged/:id without token must return 401');
+
+    // 3. 'null' sandboxed iframe Origin -> OPTIONS preflight 204
     const optNull = await rawHttpRequest({
       port: loopbackPort,
       method: 'OPTIONS',
@@ -1009,7 +1051,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       },
     });
     assert.equal(optNull.statusCode, 204);
-    assert.equal(optNull.headers['access-control-allow-origin'], 'null');
+    assert.equal(optNull.headers['access-control-allow-origin'], '*');
 
     // 4. /api/health without token -> 401; with token -> 200
     const unauthHealth = await fetch(`${transferConfig.origin}/api/health`);

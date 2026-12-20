@@ -48,11 +48,16 @@ export function triggerBlobBrowserDownload(blob: Blob, filename: string): void {
 }
 
 let activeEscHandler: ((e: KeyboardEvent) => void) | null = null;
+let activeConnectUnmount: (() => void) | null = null;
 
 export function closeSaveExportDrawer(onVisibilityChange?: (open: boolean) => void): void {
   if (activeEscHandler) {
     window.removeEventListener('keydown', activeEscHandler);
     activeEscHandler = null;
+  }
+  if (activeConnectUnmount) {
+    activeConnectUnmount();
+    activeConnectUnmount = null;
   }
   const drawer = document.getElementById('save-drawer');
   if (drawer && !drawer.hidden) {
@@ -75,11 +80,17 @@ export function openSaveExportModal(options: {
   state: SaveExportState;
   onSaved?: (filename: string, filePath: string, mtimeMs: number) => void;
   onVisibilityChange?: (open: boolean) => void;
+  mountConnectWorkspace?: (container: HTMLElement) => () => void;
 }): void {
   const drawer = document.getElementById('save-drawer');
   if (!drawer) return;
 
-  const { engine, initialFormat, state, onSaved, onVisibilityChange } = options;
+  if (activeConnectUnmount) {
+    activeConnectUnmount();
+    activeConnectUnmount = null;
+  }
+
+  const { engine, initialFormat, state, onSaved, onVisibilityChange, mountConnectWorkspace } = options;
   let currentFormat: SaveFormat = initialFormat;
   const workspace = getActiveWorkspace();
   const baseName = state.lastSaveBasename || `artwork-${Date.now()}`;
@@ -175,18 +186,40 @@ export function openSaveExportModal(options: {
   let folderPicker: ReturnType<typeof mountFolderPicker> | null = null;
 
   const updatePreview = () => {
-    const dir = (folderPicker?.getValue() || initialDir).trim().replace(/\/+$/, '') || '.';
     const fn = ensureExtension(filenameInput.value, currentFormat);
+    if (!workspace) {
+      previewEl.textContent = `Connect a workspace to save "${fn}" to disk, or click Download.`;
+      return;
+    }
+    const dir = (folderPicker?.getValue() || initialDir).trim().replace(/\/+$/, '') || '.';
     previewEl.textContent = `${dir}/${fn}`;
   };
 
-  folderPicker = mountFolderPicker({
-    container: folderPickerHost,
-    initialDir,
-    onChange: () => {
-      updatePreview();
-    },
-  });
+  if (workspace) {
+    folderPicker = mountFolderPicker({
+      container: folderPickerHost,
+      initialDir,
+      onChange: () => {
+        updatePreview();
+      },
+    });
+    confirmBtn.disabled = false;
+  } else {
+    confirmBtn.disabled = true;
+    confirmBtn.title = 'Connect a workspace to save directly to disk';
+    folderPickerHost.textContent = '';
+    if (mountConnectWorkspace) {
+      const host = document.createElement('div');
+      host.className = 'drawer-connect-host';
+      folderPickerHost.appendChild(host);
+      activeConnectUnmount = mountConnectWorkspace(host);
+    } else {
+      const msg = document.createElement('div');
+      msg.className = 'files-status';
+      msg.textContent = 'Connect a workspace from chat to save directly to disk.';
+      folderPickerHost.appendChild(msg);
+    }
+  }
 
   updatePreview();
 

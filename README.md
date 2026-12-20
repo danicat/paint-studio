@@ -58,7 +58,7 @@ Paint Studio keeps credentials outside the browser iframe and binds each tab to 
 
 ### Connect Workspace handshake
 
-Paint Studio never falls back to a global folder or last-used repository. When opened without an explicit workspace path, the canvas shows a **Connect Workspace** card. Clicking **Connect Workspace** sends a bind request to your coding agent, which calls `open_paint_studio` with your conversation's active workspace (or linked Git worktree) and `bind_token` so the tab binds in place.
+Paint Studio opens directly onto a ready-to-draw `800×600` blank canvas so drawing, Local Gemini Refine, and **Attach** / **Send** work immediately without connecting a workspace. It never falls back to a global folder or last-used repository: when you click **Open File** or **Save** while unbound, that drawer shows an on-demand **Connect Workspace** card that sends a bind request to your coding agent (`open_paint_studio` with `workspace` and `bind_token`) to bind the tab in place.
 
 ### Gemini image refinement auth
 

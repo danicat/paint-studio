@@ -1963,20 +1963,16 @@ pre,
 /* ==========================================================================
    Zone 3 Unbound Overlay & Centered Auth Overlay (Cards from @danicat/mcp-app-kit-ui)
    ========================================================================== */
-.connect-workspace-view {
-  position: absolute;
-  inset: 0;
-  z-index: 24;
+.drawer-connect-host {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background-color: var(--ui-surface-lowest);
-  overflow-y: auto;
+  flex-direction: column;
 }
 
-.connect-workspace-view .kit-connect-card {
+.drawer-connect-host .kit-connect-card {
   margin: 0;
+  padding: 12px;
+  max-width: 100%;
+  box-shadow: none;
 }
 
 .auth-setup-overlay {

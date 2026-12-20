@@ -53,9 +53,8 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function setCorsHeaders(res, allowedOrigin) {
-  res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-  res.setHeader('Vary', 'Origin');
+function setCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
@@ -170,6 +169,9 @@ export async function startLoopbackServer({
     // 1. Strict Host validation (prevents DNS rebinding)
     const hostHeader = req.headers.host;
     if (!expectedHost || hostHeader !== expectedHost) {
+      logger?.warn(
+        `Loopback 403 on ${req.method || 'UNKNOWN'} ${req.url || '/'}: invalid Host header (${hostHeader || 'missing'})`
+      );
       sendJson(res, 403, {
         error: 'Forbidden: invalid Host header.',
         statusCode: 403,
@@ -177,22 +179,8 @@ export async function startLoopbackServer({
       return;
     }
 
-    // 2. Strict Origin validation on every request (never emit Access-Control-Allow-Origin: *)
-    const originHeader = req.headers.origin;
-    const isAllowedOrigin =
-      originHeader === undefined ||
-      originHeader === 'null' ||
-      originHeader === expectedOrigin;
-
-    if (!isAllowedOrigin) {
-      sendJson(res, 403, {
-        error: 'Forbidden: untrusted Origin header.',
-        statusCode: 403,
-      });
-      return;
-    }
-
-    setCorsHeaders(res, originHeader || expectedOrigin);
+    // 2. Local IDE webview CORS (no cookies/credentials; auth enforced via 256-bit X-Paint-Studio-Token)
+    setCorsHeaders(res);
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -202,9 +190,12 @@ export async function startLoopbackServer({
 
     const url = new URL(req.url || '/', expectedOrigin);
 
-    // 3. Require valid token on ALL /api/* routes (including /api/health)
+    // 3. Require valid 256-bit per-process token on ALL non-OPTIONS /api/* routes
     const providedToken = extractAuthToken(req);
     if (!tokensMatch(providedToken, token)) {
+      logger?.warn(
+        `Loopback 401 on ${req.method || 'UNKNOWN'} ${url.pathname}: missing or invalid X-Paint-Studio-Token`
+      );
       sendJson(res, 401, {
         error: 'Unauthorized: missing or invalid authentication token.',
         statusCode: 401,
@@ -235,6 +226,26 @@ export async function startLoopbackServer({
           onStaged(staged);
         }
         sendJson(res, 200, staged);
+        return;
+      }
+
+      // 1b. GET /api/staged/:stagedId — read staged artwork without requiring a workspace
+      if (req.method === 'GET' && url.pathname.startsWith('/api/staged/')) {
+        const rawStagedId = url.pathname.slice('/api/staged/'.length);
+        if (!rawStagedId) {
+          throw createAppError('Missing staged image ID.', 400);
+        }
+        const stagedItem = stagedStore.read(rawStagedId);
+        const headers = {
+          'Content-Type': stagedItem.mimeType,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (path.extname(stagedItem.stagedId).toLowerCase() === '.svg') {
+          headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+        }
+        res.writeHead(200, headers);
+        res.end(stagedItem.buffer);
         return;
       }
 
@@ -391,6 +402,7 @@ export async function startLoopbackServer({
     origin,
     token,
     stageUrl: `${origin}/api/stage`,
+    stagedUrl: `${origin}/api/staged`,
     openUrl: `${origin}/api/file`,
     saveUrl: `${origin}/api/save`,
     close: () =>

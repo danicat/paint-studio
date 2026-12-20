@@ -48,6 +48,7 @@ export interface HeaderOptions {
   onNewCanvas?: (width: number, height: number) => void;
   onResizeCanvas?: (width: number, height: number) => void;
   onFileTracked?: (info: { path: string | null; name: string | null; mtimeMs?: number | null }) => void;
+  mountConnectWorkspace?: (container: HTMLElement) => () => void;
 }
 
 /**
@@ -72,6 +73,7 @@ export class Header {
   private onDocumentReset: (() => void) | null = null;
   private onOpenSettings: (() => void) | null = null;
   private onFileTracked: HeaderOptions['onFileTracked'] | null = null;
+  private mountConnectWorkspace: HeaderOptions['mountConnectWorkspace'] | null = null;
   private isFullscreen = false;
   private activeDrawer: StageDrawerName | null = null;
 
@@ -81,6 +83,7 @@ export class Header {
     this.onDocumentReset = options.onDocumentReset ?? null;
     this.onOpenSettings = options.onOpenSettings ?? null;
     this.onFileTracked = options.onFileTracked ?? null;
+    this.mountConnectWorkspace = options.mountConnectWorkspace ?? null;
 
     this.render();
 
@@ -121,6 +124,7 @@ export class Header {
         const input = this.container.querySelector('#hidden-open-any-input') as HTMLInputElement | null;
         input?.click();
       },
+      mountConnectWorkspace: this.mountConnectWorkspace ?? undefined,
       onFileOpened: (filename, filePath, mtimeMs) => {
         this.setCurrentDocumentName(filename);
         this.onFileTracked?.({
@@ -168,45 +172,39 @@ export class Header {
   public refreshWorkspaceHeader(): void {
     const workspace = getActiveWorkspace();
     const bound = Boolean(workspace);
+    const workspaceChanged = workspace !== this.lastWorkspace;
 
-    if (workspace && workspace !== this.lastWorkspace) {
+    if (workspace && workspaceChanged) {
       this.saveExportState.currentDirectory = workspace;
     } else if (!bound) {
       this.saveExportState.currentDirectory = '';
-      this.closeAllDrawers();
     }
     this.lastWorkspace = workspace;
 
     this.syncWorkspaceControls();
     this.syncHistoryButtons();
+
+    // Seamlessly switch an open Files or Save drawer from Connect Workspace to the bound workspace
+    if (bound && workspaceChanged) {
+      if (this.activeDrawer === 'files' && this.filesDrawer.isOpen()) {
+        this.filesDrawer.open();
+      } else if (this.activeDrawer === 'save' && isSaveExportDrawerOpen()) {
+        this.setDrawer('save');
+      }
+    }
   }
 
   private syncWorkspaceControls(): void {
     const bound = this.isWorkspaceBound();
     const pill = this.container.querySelector('#active-file-pill') as HTMLElement | null;
     const worktreeBtn = this.container.querySelector('#worktree-branch-btn') as HTMLButtonElement | null;
-    const canvasBtn = this.container.querySelector('#canvas-size-btn') as HTMLButtonElement | null;
-    const openBtn = this.container.querySelector('#open-file-btn') as HTMLButtonElement | null;
-    const layersBtn = this.container.querySelector('#layers-toggle-btn') as HTMLButtonElement | null;
-    const saveBtn = this.container.querySelector('#save-psd-btn') as HTMLButtonElement | null;
-
-    for (const btn of [canvasBtn, openBtn, layersBtn, saveBtn]) {
-      if (btn) {
-        btn.disabled = !bound;
-      }
-    }
 
     if (pill) {
-      if (!bound) {
-        pill.textContent = 'Connect Workspace';
-        pill.title = 'Connect Workspace';
-      } else {
-        const bareName = this.currentDocumentName
-          ? this.currentDocumentName.split(/[\\/]/).pop() || this.currentDocumentName
-          : 'Untitled';
-        pill.textContent = bareName;
-        pill.title = bareName;
-      }
+      const bareName = this.currentDocumentName
+        ? this.currentDocumentName.split(/[\\/]/).pop() || this.currentDocumentName
+        : 'Untitled';
+      pill.textContent = bareName;
+      pill.title = bareName;
     }
 
     if (worktreeBtn) {
@@ -269,10 +267,6 @@ export class Header {
   }
 
   public setDrawer(next: StageDrawerName | null, saveFormat?: SaveFormat): void {
-    if (next !== null && !this.isWorkspaceBound()) {
-      return;
-    }
-
     const resolvedFormat: SaveFormat = saveFormat ?? this.saveExportState.lastFormat ?? 'psd';
     const layersEl = document.getElementById('layers-container');
 
@@ -302,6 +296,7 @@ export class Header {
         engine: this.engine,
         initialFormat: resolvedFormat,
         state: this.saveExportState,
+        mountConnectWorkspace: this.mountConnectWorkspace ?? undefined,
         onSaved: (filename, filePath, mtimeMs) => {
           this.setCurrentDocumentName(filename);
           this.onFileTracked?.({ path: filePath, name: filename, mtimeMs });

@@ -96,6 +96,7 @@ export interface TransferConfig {
   origin: string;
   token: string;
   stageUrl: string;
+  stagedUrl: string;
   openUrl: string;
   saveUrl: string;
 }
@@ -583,6 +584,7 @@ function normalizeTransferConfig(raw: { origin?: string; token?: string } | unde
     origin,
     token,
     stageUrl: `${origin}/api/stage`,
+    stagedUrl: `${origin}/api/staged`,
     openUrl: `${origin}/api/file`,
     saveUrl: `${origin}/api/save`,
   };
@@ -893,6 +895,50 @@ export async function callRefineImage(
   return staged;
 }
 
+export function formatLoopbackHttpError(
+  status: number,
+  statusText: string,
+  bodyText: string,
+  actionDescription: string
+): string {
+  const detail = parseApiErrorMessage(bodyText, status, statusText);
+  if (status === 401) {
+    return `Could not ${actionDescription}: local session token was rejected (${detail}). Reload Paint Studio to reconnect.`;
+  }
+  if (status === 403) {
+    return `Could not ${actionDescription}: access denied (${detail}). Check the file path or workspace and try again.`;
+  }
+  return detail;
+}
+
+export async function fetchLoopback(
+  url: string,
+  init: RequestInit,
+  actionDescription: string,
+  fetchFn: typeof fetch = fetch
+): Promise<Response> {
+  try {
+    return await fetchFn(url, init);
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    let originLabel = url;
+    try {
+      originLabel = new URL(url).origin;
+    } catch {
+      // Keep raw URL label
+    }
+    const rawDetail = err instanceof Error && err.message ? err.message : String(err || 'network error');
+    const causeHint = /failed to fetch|load failed|networkerror/i.test(rawDetail)
+      ? 'The request was blocked by the browser or the local Paint Studio server stopped responding.'
+      : `Network error: ${rawDetail}.`;
+    throw new Error(
+      `Could not ${actionDescription} via Paint Studio's local server (${originLabel}). ${causeHint} Reload Paint Studio or restart the paint-studio MCP server, and check paint-studio.log for details.`
+    );
+  }
+}
+
 export async function stageBinary(
   bytes: Blob | Uint8Array | ArrayBuffer,
   filename: string,
@@ -911,37 +957,67 @@ export async function stageBinary(
   if (appStore.workspace) {
     headers['X-Paint-Studio-Workspace'] = encodeURIComponent(appStore.workspace);
   }
-  const res = await fetch(transfer.stageUrl, {
-    method: 'POST',
-    headers,
-    body,
-  });
+  const res = await fetchLoopback(
+    transfer.stageUrl,
+    {
+      method: 'POST',
+      headers,
+      body,
+    },
+    `upload "${filename}"`
+  );
 
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(parseApiErrorMessage(text, res.status, res.statusText));
+    throw new Error(formatLoopbackHttpError(res.status, res.statusText, text, `upload "${filename}"`));
   }
   return (await res.json()) as StagedFileInfo;
+}
+
+export async function openStagedBinary(stagedId: string): Promise<Response> {
+  const transfer = await resolveTransferConfig();
+  const url = `${transfer.stagedUrl}/${encodeURIComponent(stagedId)}`;
+  const res = await fetchLoopback(
+    url,
+    {
+      method: 'GET',
+      headers: {
+        'X-Paint-Studio-Token': transfer.token,
+      },
+    },
+    `load staged image "${stagedId}"`
+  );
+  if (!res.ok) {
+    const bodyText = await res.text();
+    throw new Error(
+      formatLoopbackHttpError(res.status, res.statusText, bodyText, `load staged image "${stagedId}"`)
+    );
+  }
+  return res;
 }
 
 export async function openFileBinary(filePath: string): Promise<Response> {
   const workspace = appStore.workspace.trim();
   if (!workspace) {
-    throw new Error('Connect a workspace before opening files.');
+    throw new Error('Connect a workspace before opening workspace files.');
   }
   const transfer = await resolveTransferConfig(workspace);
   const url = `${appendWorkspaceQuery(transfer.openUrl, workspace)}&path=${encodeURIComponent(filePath)}`;
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'X-Paint-Studio-Token': transfer.token,
-      'X-Paint-Studio-Workspace': encodeURIComponent(workspace),
+  const displayName = filePath.split(/[\\/]/).pop() || filePath;
+  const res = await fetchLoopback(
+    url,
+    {
+      method: 'GET',
+      headers: {
+        'X-Paint-Studio-Token': transfer.token,
+        'X-Paint-Studio-Workspace': encodeURIComponent(workspace),
+      },
     },
-  });
+    `open "${displayName}"`
+  );
   if (!res.ok) {
     const bodyText = await res.text();
-    const detail = parseApiErrorMessage(bodyText, res.status, res.statusText);
-    const displayName = filePath.split(/[\\/]/).pop() || filePath;
+    const detail = formatLoopbackHttpError(res.status, res.statusText, bodyText, `open "${displayName}"`);
     throw new FileOpenError(res.status, filePath, displayName, detail);
   }
   return res;
@@ -953,7 +1029,7 @@ export async function saveFileBinary(
 ): Promise<{ success: boolean; filename: string; path: string; size: number }> {
   const workspace = appStore.workspace.trim();
   if (!workspace) {
-    throw new Error('Connect a workspace before saving files.');
+    throw new Error('Connect a workspace before saving files to disk.');
   }
   const transfer = await resolveTransferConfig(workspace);
   const headers: Record<string, string> = {
@@ -974,15 +1050,20 @@ export async function saveFileBinary(
       : bytes;
 
   const url = appendWorkspaceQuery(transfer.saveUrl, workspace);
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body,
-  });
+  const targetLabel = options.filename || options.filePath || 'artwork';
+  const res = await fetchLoopback(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body,
+    },
+    `save "${targetLabel}"`
+  );
 
   if (!res.ok) {
     const bodyText = await res.text();
-    throw new Error(parseApiErrorMessage(bodyText, res.status, res.statusText));
+    throw new Error(formatLoopbackHttpError(res.status, res.statusText, bodyText, `save "${targetLabel}"`));
   }
   return (await res.json()) as { success: boolean; filename: string; path: string; size: number };
 }
@@ -1003,7 +1084,7 @@ export async function refineStagedImage(
       signal: options?.signal,
     }
   );
-  const res = await openFileBinary(refinedHandle.filePath);
+  const res = await openStagedBinary(refinedHandle.stagedId);
   return await res.blob();
 }
 

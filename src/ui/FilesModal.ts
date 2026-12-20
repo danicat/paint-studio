@@ -20,7 +20,9 @@ import {
   callSavePreferences,
   formatWorkspaceRelativePath,
   getActiveWorkspace,
+  getAppState,
   openFileBinary,
+  openStagedBinary,
   type BrowseEntry,
   type StagedFileInfo,
 } from '../utils/api.ts';
@@ -44,6 +46,8 @@ export class FilesModal {
   private onFileOpened: ((filename: string, filePath?: string, mtimeMs?: number) => void) | null =
     null;
   private onVisibilityChange: ((open: boolean) => void) | null = null;
+  private mountConnectWorkspace: ((container: HTMLElement) => () => void) | null = null;
+  private unmountConnect: (() => void) | null = null;
   private onEscKey: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(
@@ -53,6 +57,7 @@ export class FilesModal {
       onPickLocalFile?: () => void;
       onFileOpened?: (filename: string, filePath?: string, mtimeMs?: number) => void;
       onVisibilityChange?: (open: boolean) => void;
+      mountConnectWorkspace?: (container: HTMLElement) => () => void;
     } = {}
   ) {
     this.engine = engine;
@@ -60,6 +65,7 @@ export class FilesModal {
     this.onPickLocalFile = options.onPickLocalFile ?? null;
     this.onFileOpened = options.onFileOpened ?? null;
     this.onVisibilityChange = options.onVisibilityChange ?? null;
+    this.mountConnectWorkspace = options.mountConnectWorkspace ?? null;
   }
 
   public isOpen(): boolean {
@@ -120,7 +126,11 @@ export class FilesModal {
 
     drawer.querySelector('#files-tab-staged')?.addEventListener('click', () => {
       this.viewMode = 'staged';
+      this.cleanupConnectView();
       this.syncTabs();
+      if (this.staged.length === 0) {
+        this.staged = getAppState()?.staged ?? [];
+      }
       this.renderStagedEntries();
     });
 
@@ -145,9 +155,17 @@ export class FilesModal {
 
   public close(): void {
     this.unbindEsc();
+    this.cleanupConnectView();
     if (this.drawerEl && !this.drawerEl.hidden) {
       this.drawerEl.hidden = true;
       this.onVisibilityChange?.(false);
+    }
+  }
+
+  private cleanupConnectView(): void {
+    if (this.unmountConnect) {
+      this.unmountConnect();
+      this.unmountConnect = null;
     }
   }
 
@@ -169,7 +187,7 @@ export class FilesModal {
     stagedTab?.classList.toggle('active', !showingFiles);
     stagedTab?.setAttribute('aria-pressed', String(!showingFiles));
     if (navBar) {
-      navBar.hidden = !showingFiles;
+      navBar.hidden = !showingFiles || !getActiveWorkspace();
     }
   }
 
@@ -179,6 +197,27 @@ export class FilesModal {
     const upBtn = this.drawerEl?.querySelector('#files-up-btn') as HTMLButtonElement | null;
     if (!listEl) return;
 
+    this.cleanupConnectView();
+
+    if (!getActiveWorkspace()) {
+      this.staged = getAppState()?.staged ?? this.staged;
+      this.syncTabs();
+      listEl.textContent = '';
+      if (this.mountConnectWorkspace) {
+        const host = document.createElement('div');
+        host.className = 'drawer-connect-host';
+        listEl.appendChild(host);
+        this.unmountConnect = this.mountConnectWorkspace(host);
+      } else {
+        const msg = document.createElement('div');
+        msg.className = 'files-status';
+        msg.textContent = 'Connect a workspace from chat to browse project files, or use Staged / Local.';
+        listEl.appendChild(msg);
+      }
+      return;
+    }
+
+    this.syncTabs();
     listEl.innerHTML = '<div class="files-status">Loading files...</div>';
 
     try {
@@ -213,9 +252,11 @@ export class FilesModal {
     const listEl = this.drawerEl?.querySelector('#files-list-container') as HTMLElement | null;
     if (!listEl) return;
 
+    const stagedByPath = new Map<string, string>();
     const entries: BrowseEntry[] = this.staged.map((item) => {
       const dotIdx = item.filename.lastIndexOf('.');
       const ext = dotIdx >= 0 ? item.filename.slice(dotIdx).toLowerCase() : '.png';
+      stagedByPath.set(item.filePath, item.stagedId);
       return {
         name: item.filename,
         path: item.filePath,
@@ -235,10 +276,14 @@ export class FilesModal {
       return;
     }
 
-    this.renderEntries(listEl, entries);
+    this.renderEntries(listEl, entries, stagedByPath);
   }
 
-  private renderEntries(listEl: HTMLElement, entries: BrowseEntry[]): void {
+  private renderEntries(
+    listEl: HTMLElement,
+    entries: BrowseEntry[],
+    stagedByPath?: Map<string, string>
+  ): void {
     listEl.textContent = '';
     if (entries.length === 0) {
       const emptyEl = document.createElement('div');
@@ -296,12 +341,13 @@ export class FilesModal {
         });
         actions.appendChild(openDirBtn);
       } else {
+        const stagedId = stagedByPath?.get(entry.path);
         const openBtn = document.createElement('button');
         openBtn.type = 'button';
         openBtn.className = 'btn btn-xs btn-outline';
         openBtn.textContent = 'Open';
         openBtn.addEventListener('click', () => {
-          void this.openFile(entry, false);
+          void this.openFile(entry, false, stagedId);
         });
         actions.appendChild(openBtn);
 
@@ -313,7 +359,7 @@ export class FilesModal {
           layerBtn.title = 'Insert as layer';
           layerBtn.setAttribute('aria-label', `Insert ${entry.name} as layer`);
           layerBtn.addEventListener('click', () => {
-            void this.openFile(entry, true);
+            void this.openFile(entry, true, stagedId);
           });
           actions.appendChild(layerBtn);
         }
@@ -326,10 +372,10 @@ export class FilesModal {
     }
   }
 
-  private async openFile(entry: BrowseEntry, asNewLayer: boolean): Promise<void> {
+  private async openFile(entry: BrowseEntry, asNewLayer: boolean, stagedId?: string): Promise<void> {
     try {
       NotificationManager.info(`Opening "${entry.name}"...`);
-      const res = await openFileBinary(entry.path);
+      const res = stagedId ? await openStagedBinary(stagedId) : await openFileBinary(entry.path);
       if (entry.ext === '.psd') {
         const buffer = await res.arrayBuffer();
         parsePsd(buffer, this.engine);

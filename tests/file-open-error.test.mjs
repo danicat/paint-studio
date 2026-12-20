@@ -279,6 +279,46 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     }
   });
 
+  test('fetchLoopback and formatLoopbackHttpError produce actionable errors instead of raw Failed to fetch', async () => {
+    await assert.rejects(
+      () =>
+        apiMod.fetchLoopback(
+          'http://127.0.0.1:62565/api/stage',
+          { method: 'POST' },
+          'upload "cat-sketch.png"',
+          async () => {
+            throw new TypeError('Failed to fetch');
+          }
+        ),
+      (err) => {
+        assert.notEqual(err.message.trim(), 'Failed to fetch');
+        assert.match(err.message, /Could not upload "cat-sketch\.png"/i);
+        assert.match(err.message, /127\.0\.0\.1:62565/);
+        assert.match(err.message, /Reload Paint Studio|restart/i);
+        assert.match(err.message, /paint-studio\.log/i);
+        return true;
+      }
+    );
+
+    const err401 = apiMod.formatLoopbackHttpError(
+      401,
+      'Unauthorized',
+      JSON.stringify({ error: 'Unauthorized: missing or invalid authentication token.' }),
+      'upload "cat-sketch.png"'
+    );
+    assert.match(err401, /Could not upload "cat-sketch\.png"/i);
+    assert.match(err401, /Reload Paint Studio/i);
+
+    const err403 = apiMod.formatLoopbackHttpError(
+      403,
+      'Forbidden',
+      JSON.stringify({ error: 'Access denied' }),
+      'save "cat-sketch.png"'
+    );
+    assert.match(err403, /Could not save "cat-sketch\.png"/i);
+    assert.match(err403, /Check the file path or workspace/i);
+  });
+
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {
     NotificationManager.info('Opening "logo.svg.png"...');
 
