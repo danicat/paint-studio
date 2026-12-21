@@ -23,8 +23,8 @@ import { NotificationManager } from './Notification.ts';
 import { upgradeToolbarTooltips } from './a11y.ts';
 
 export interface AiRefineController {
-  toggle: () => boolean;
-  open: () => void;
+  toggle: () => Promise<boolean>;
+  open: () => Promise<boolean>;
   close: () => void;
   isOpen: () => boolean;
 }
@@ -34,11 +34,12 @@ export function mountAiRefineBar(
   engine: CanvasEngine,
   options: {
     onVisibilityChange?: (open: boolean) => void;
+    ensureAiConfigured?: () => boolean | Promise<boolean>;
   } = {}
 ): AiRefineController {
   bar.innerHTML = `
     <div class="ai-refine-row">
-      <div class="ai-preset-group" role="group" aria-label="Local Gemini style presets">
+      <div class="ai-preset-group" role="group" aria-label="Gemini Refine style presets">
         <button type="button" class="ai-preset-btn" data-ai-preset="polish" title="Polish image without adding external elements" aria-label="Polish Image" data-tip="Polish Image" data-axis="block-end">
           ${ICONS.aiWand}<span>Polish Image</span>
         </button>
@@ -49,7 +50,7 @@ export function mountAiRefineBar(
           ${ICONS.presetAnime}<span>2D Anime</span>
         </button>
       </div>
-      <button type="button" id="btn-ai-refine-close" class="icon-btn" title="Close Local Gemini Refine (Esc)" aria-label="Close Local Gemini Refine" data-tip="Close" data-kbd="Esc" data-axis="block-end">
+      <button type="button" id="btn-ai-refine-close" class="icon-btn" title="Close Gemini Refine (Esc)" aria-label="Close Gemini Refine" data-tip="Close" data-kbd="Esc" data-axis="block-end">
         ${ICONS.close}
       </button>
     </div>
@@ -59,7 +60,7 @@ export function mountAiRefineBar(
         id="ai-refine-prompt"
         class="ai-prompt-input"
         placeholder="Describe an edit, then press Enter..."
-        aria-label="Local Gemini refinement prompt"
+        aria-label="Gemini Refine prompt"
       />
       <button type="button" id="btn-ai-refine-generate" class="btn-ai-refine-submit" title="Refine canvas as new layer (Enter)">
         ${ICONS.aiWand}
@@ -75,7 +76,13 @@ export function mountAiRefineBar(
   const closeBtn = bar.querySelector('#btn-ai-refine-close') as HTMLButtonElement | null;
   const presetButtons = bar.querySelectorAll<HTMLButtonElement>('.ai-preset-btn');
 
-  const setOpen = (next: boolean): boolean => {
+  const setOpen = async (next: boolean): Promise<boolean> => {
+    if (next && options.ensureAiConfigured) {
+      const ok = await options.ensureAiConfigured();
+      if (!ok) {
+        return false;
+      }
+    }
     bar.hidden = !next;
     options.onVisibilityChange?.(next);
     if (next) {
@@ -85,6 +92,12 @@ export function mountAiRefineBar(
   };
 
   const triggerAiRefine = async (presetOverride?: string) => {
+    if (options.ensureAiConfigured) {
+      const ok = await options.ensureAiConfigured();
+      if (!ok) {
+        return;
+      }
+    }
     if (!promptInput || !generateBtn) return;
     const prompt = promptInput.value.trim();
     const preset = presetOverride || 'polish';
@@ -155,13 +168,13 @@ export function mountAiRefineBar(
   });
 
   closeBtn?.addEventListener('click', () => {
-    setOpen(false);
+    void setOpen(false);
   });
 
   promptInput?.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
-      setOpen(false);
+      void setOpen(false);
       return;
     }
     if (e.key === 'Enter' && !isImeComposing(e)) {
@@ -182,7 +195,10 @@ export function mountAiRefineBar(
   return {
     toggle: () => setOpen(bar.hidden),
     open: () => setOpen(true),
-    close: () => setOpen(false),
+    close: () => {
+      bar.hidden = true;
+      options.onVisibilityChange?.(false);
+    },
     isOpen: () => !bar.hidden,
   };
 }

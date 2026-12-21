@@ -28,12 +28,29 @@ import {
 import type { AuthBackend, AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
 import { generateBindToken } from '@danicat/mcp-app-kit-ui/bind';
 import {
+  fetchLoopback,
+  LoopbackFetchError,
+  type LoopbackFetchOptions,
+} from '@danicat/mcp-app-kit-ui/loopback';
+import {
+  resolveEffectiveSettings,
+  type SettingsScope,
+  type TwoTierSettingsSnapshot,
+} from '@danicat/mcp-app-kit-ui/settings';
+import {
   applyHostContext as applyKitHostContext,
   applyTheme,
+  type HostStyleVariables,
 } from '@danicat/mcp-app-kit-ui/theme';
 
-export { generateBindToken };
-export type { AuthBackend, AuthStatusSnapshot };
+export { fetchLoopback, generateBindToken, LoopbackFetchError };
+export type {
+  AuthBackend,
+  AuthStatusSnapshot,
+  LoopbackFetchOptions,
+  SettingsScope,
+  TwoTierSettingsSnapshot,
+};
 
 export interface AuthStatusInfo {
   configured: boolean;
@@ -99,10 +116,22 @@ export interface TransferConfig {
   stagedUrl: string;
   openUrl: string;
   saveUrl: string;
+  draftUrl: string;
+}
+
+export interface UnsavedDraftInfo {
+  scope: 'workspace' | 'unbound';
+  documentName: string;
+  updatedAt: number;
+  width?: number;
+  height?: number;
+  layerCount?: number;
+  size: number;
 }
 
 export type ThemePreference = 'host' | 'light' | 'dark';
 export type CanvasPreset = '800x600' | '1024x768' | '1280x720' | '1024x1024' | '1920x1080';
+export type ToolbarLayoutMode = 'wrap' | 'scroll';
 
 export interface PaintStudioPreferences {
   lastSaveBasename: string | null;
@@ -113,8 +142,23 @@ export interface PaintStudioPreferences {
   secondaryColor: string | null;
   theme?: ThemePreference;
   canvasPreset?: CanvasPreset;
+  toolbarLayout?: ToolbarLayoutMode;
   recentFiles: string[];
+  [key: string]: unknown;
 }
+
+export const DEFAULT_PAINT_STUDIO_PREFERENCES: PaintStudioPreferences = {
+  lastSaveBasename: null,
+  lastFormat: null,
+  brushSize: null,
+  brushOpacity: null,
+  primaryColor: null,
+  secondaryColor: null,
+  theme: 'host',
+  canvasPreset: '800x600',
+  toolbarLayout: 'wrap',
+  recentFiles: [],
+};
 
 export interface InitialFileSpec {
   path: string;
@@ -153,6 +197,7 @@ export interface BrowseEntry {
 
 export interface ListFilesResult {
   workspace: string;
+  isHomeScope?: boolean;
   currentDir: string;
   parentDir: string | null;
   entries: BrowseEntry[];
@@ -166,6 +211,7 @@ export interface ListFilesResult {
 export interface PaintStudioOpenPayload {
   workspace?: string;
   needsWorkspace?: boolean;
+  bindError?: string | null;
   worktree?: WorktreeInfo | null;
   target?: string | null;
   initialFile?: InitialFileSpec | null;
@@ -183,10 +229,21 @@ export interface PaintStudioOpenPayload {
 export interface PaintStudioStatePayload {
   transfer: TransferConfig;
   workspace: string;
+  homeDir?: string;
   worktree: WorktreeInfo | null;
   preferences?: PaintStudioPreferences;
+  preferencesState?: TwoTierSettingsSnapshot<PaintStudioPreferences>;
   staged: StagedFileInfo[];
+  unsavedDraft?: UnsavedDraftInfo | null;
   settings: AuthSettingsState | null;
+}
+
+export interface WaitWorkspaceBindResponse {
+  status: 'bound' | 'rejected' | 'pending';
+  bound: boolean;
+  rejected: boolean;
+  reason: string | null;
+  payload: PaintStudioOpenPayload | null;
 }
 
 export class FileOpenError extends Error {
@@ -347,13 +404,22 @@ export function formatErrorMessage(err: unknown, fallback = 'Request failed.'): 
   return fallback;
 }
 
-export function formatWorkspaceRelativePath(dir: string, workspace: string): string {
-  if (!dir) return 'Connect a workspace first';
+export function formatWorkspaceRelativePath(
+  dir: string,
+  workspace: string,
+  isHomeScope = false
+): string {
+  if (!dir) return isHomeScope ? '~/' : 'Home (~/)';
   const normalizedWs = workspace.replace(/[\\/]+$/, '');
   const normalizedPath = dir.replace(/[\\/]+$/, '');
-  const wsName = normalizedWs.split(/[\\/]/).filter(Boolean).pop() || normalizedWs;
+  const homeMatch =
+    isHomeScope ||
+    (!appStore.workspace && Boolean(appStore.homeDir) && normalizedWs === appStore.homeDir.replace(/[\\/]+$/, ''));
+  const rootLabel = homeMatch
+    ? '~'
+    : normalizedWs.split(/[\\/]/).filter(Boolean).pop() || normalizedWs;
   if (normalizedWs && normalizedPath === normalizedWs) {
-    return `${wsName}/`;
+    return `${rootLabel}/`;
   }
   if (
     normalizedWs &&
@@ -361,7 +427,7 @@ export function formatWorkspaceRelativePath(dir: string, workspace: string): str
       normalizedPath.startsWith(`${normalizedWs}\\`))
   ) {
     const rel = normalizedPath.slice(normalizedWs.length + 1);
-    return `${wsName}/${rel}`;
+    return `${rootLabel}/${rel}`;
   }
   const parts = normalizedPath.split(/[\\/]/).filter(Boolean);
   if (parts.length <= 2) return dir;
@@ -390,6 +456,7 @@ const serverRpcQueue = createRpcConcurrencyQueue(MAX_CONCURRENT_SERVER_RPCS);
 interface CanonicalAppStore {
   state: PaintStudioStatePayload | null;
   workspace: string;
+  homeDir: string;
   worktree: WorktreeInfo | null;
   settings: AuthSettingsState | null;
 }
@@ -397,6 +464,7 @@ interface CanonicalAppStore {
 const appStore: CanonicalAppStore = {
   state: null,
   workspace: '',
+  homeDir: '',
   worktree: null,
   settings: null,
 };
@@ -404,10 +472,77 @@ const appStore: CanonicalAppStore = {
 let pendingStateFetch: Promise<PaintStudioStatePayload> | null = null;
 
 let userThemePreference: ThemePreference = 'host';
+let userToolbarLayout: ToolbarLayoutMode = 'wrap';
 let lastHostTheme: 'light' | 'dark' | null = null;
+let lastHostStyleVariables: HostStyleVariables | null = null;
+const appliedHostStyleKeys = new Set<string>();
+
+function clearHostInlineStyleVariables(): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  for (const key of appliedHostStyleKeys) {
+    document.documentElement.style.removeProperty(key);
+  }
+  appliedHostStyleKeys.clear();
+}
+
+function recordHostStyleVariables(variables?: HostStyleVariables | null): void {
+  if (!variables) return;
+  for (const [key, value] of Object.entries(variables)) {
+    if (key.startsWith('--') && typeof value === 'string' && value.length > 0) {
+      appliedHostStyleKeys.add(key);
+    }
+  }
+}
 
 export function getActiveWorkspace(): string {
   return appStore.workspace;
+}
+
+export function getActiveHomeDir(): string {
+  return appStore.homeDir;
+}
+
+export function getEffectiveBrowseRoot(): string {
+  return appStore.workspace || appStore.homeDir;
+}
+
+export function getToolbarLayoutMode(): ToolbarLayoutMode {
+  return userToolbarLayout;
+}
+
+export function setToolbarLayoutMode(mode: ToolbarLayoutMode): void {
+  userToolbarLayout = mode === 'scroll' ? 'scroll' : 'wrap';
+  if (typeof document === 'undefined') return;
+  const appRoot = document.getElementById('app-root');
+  if (appRoot) {
+    appRoot.dataset.toolbarLayout = userToolbarLayout;
+  }
+}
+
+export function getPreferencesSnapshot(): TwoTierSettingsSnapshot<PaintStudioPreferences> {
+  const existing = appStore.state?.preferencesState;
+  if (existing) {
+    return existing;
+  }
+  const prefs = appStore.state?.preferences;
+  return resolveEffectiveSettings<PaintStudioPreferences>(
+    DEFAULT_PAINT_STUDIO_PREFERENCES,
+    prefs ? { ...prefs } : {},
+    {},
+    { workspaceBound: Boolean(appStore.workspace) }
+  );
+}
+
+export function setPreferencesSnapshot(
+  snapshot: TwoTierSettingsSnapshot<PaintStudioPreferences>
+): void {
+  if (appStore.state) {
+    setAppState({
+      ...appStore.state,
+      preferences: snapshot.effective,
+      preferencesState: snapshot,
+    });
+  }
 }
 
 export function getActiveWorktree(): WorktreeInfo | null {
@@ -462,14 +597,22 @@ export function setUserThemePreference(theme: ThemePreference): void {
   if (theme === 'host') {
     document.documentElement.dataset.themeSource = 'host';
     const hostTheme = lastHostTheme ?? mcpApp.getHostContext()?.theme;
+    const hostVars = lastHostStyleVariables ?? mcpApp.getHostContext()?.styles?.variables;
     if (hostTheme === 'light' || hostTheme === 'dark') {
-      applyTheme(hostTheme);
+      applyTheme(hostTheme, hostVars);
+      recordHostStyleVariables(hostVars);
     } else {
       document.documentElement.removeAttribute('data-theme');
       document.documentElement.style.colorScheme = 'light dark';
+      if (hostVars) {
+        applyTheme(undefined, hostVars);
+        recordHostStyleVariables(hostVars);
+      }
     }
   } else {
     document.documentElement.dataset.themeSource = 'user';
+    // Clear host inline CSS variables so Light DOM and Shadow DOM modals strictly use the user-chosen palette
+    clearHostInlineStyleVariables();
     applyTheme(theme);
   }
 }
@@ -489,16 +632,28 @@ export function applyHostContext(ctx?: McpUiHostContext | null): void {
   if (ctx.theme === 'light' || ctx.theme === 'dark') {
     lastHostTheme = ctx.theme;
   }
+  if (ctx.styles?.variables) {
+    lastHostStyleVariables = { ...ctx.styles.variables };
+  }
   const effectiveTheme =
     userThemePreference === 'host' ? ctx.theme : userThemePreference;
   if (typeof document !== 'undefined' && document.documentElement) {
     document.documentElement.dataset.themeSource =
       userThemePreference === 'host' ? 'host' : 'user';
   }
-  applyKitHostContext({
-    theme: effectiveTheme,
-    styles: ctx.styles,
-  });
+  if (userThemePreference === 'host') {
+    applyKitHostContext({
+      theme: effectiveTheme,
+      styles: ctx.styles,
+    });
+    recordHostStyleVariables(ctx.styles?.variables);
+  } else {
+    clearHostInlineStyleVariables();
+    applyKitHostContext({
+      theme: effectiveTheme,
+      styles: ctx.styles?.css ? { css: ctx.styles.css } : undefined,
+    });
+  }
 }
 
 export async function initMcpApp(handlers: {
@@ -507,7 +662,13 @@ export async function initMcpApp(handlers: {
   onToolCancelled?: (params: McpUiToolCancelledNotification['params']) => void;
   onHostContextChanged?: (params: McpUiHostContext) => void;
   onTeardown?: () => void | Promise<void>;
-}): Promise<void> {
+}): Promise<boolean> {
+  // When opened directly as a top-level document (no parent MCP host iframe),
+  // skip PostMessageTransport handshake so the standalone blank canvas renders cleanly.
+  if (typeof window !== 'undefined' && window.parent === window) {
+    return false;
+  }
+
   // Register all v2 event listeners and teardown handler BEFORE connect()
   mcpApp.addEventListener('toolinput', (params) => {
     handlers.onToolInput?.(params);
@@ -537,6 +698,7 @@ export async function initMcpApp(handlers: {
 
   await mcpApp.connect();
   applyHostContext(mcpApp.getHostContext());
+  return true;
 }
 
 export function getHostCapabilities(): McpUiHostCapabilities | undefined {
@@ -554,16 +716,22 @@ export async function requestDisplayMode(mode: McpUiDisplayMode): Promise<McpUiD
 
 export function setAppState(next: PaintStudioStatePayload): void {
   const workspace = typeof next.workspace === 'string' ? next.workspace.trim() : '';
+  const homeDir =
+    typeof next.homeDir === 'string' && next.homeDir.trim()
+      ? next.homeDir.trim()
+      : appStore.homeDir;
   const worktree = workspace ? (next.worktree ?? null) : null;
   const settings = next.settings !== undefined ? next.settings : appStore.settings;
 
   appStore.workspace = workspace;
+  appStore.homeDir = homeDir;
   appStore.worktree = worktree;
   appStore.settings = settings;
 
   const synced: PaintStudioStatePayload = {
     ...next,
     workspace,
+    homeDir,
     worktree,
     settings,
   };
@@ -587,6 +755,7 @@ function normalizeTransferConfig(raw: { origin?: string; token?: string } | unde
     stagedUrl: `${origin}/api/staged`,
     openUrl: `${origin}/api/file`,
     saveUrl: `${origin}/api/save`,
+    draftUrl: `${origin}/api/drafts/current`,
   };
 }
 
@@ -713,7 +882,7 @@ export async function callWaitWorkspaceBind(
   signalOrOptions?:
     | AbortSignal
     | (ServerToolRequestOptions & { app?: Pick<App, 'callServerTool'> })
-): Promise<{ bound: boolean; payload: PaintStudioOpenPayload | null }> {
+): Promise<WaitWorkspaceBindResponse> {
   const rawOptions: ServerToolRequestOptions & { app?: Pick<App, 'callServerTool'> } =
     signalOrOptions && 'aborted' in signalOrOptions
       ? { signal: signalOrOptions }
@@ -741,10 +910,26 @@ export async function callWaitWorkspaceBind(
     throw new Error(extractToolTextError(res));
   }
   const structured = res.structuredContent as unknown as
-    | { bound?: boolean; payload?: PaintStudioOpenPayload | null }
+    | {
+        status?: 'bound' | 'rejected' | 'pending';
+        bound?: boolean;
+        rejected?: boolean;
+        reason?: string | null;
+        payload?: PaintStudioOpenPayload | null;
+      }
     | undefined;
+  const bound = Boolean(structured?.bound);
+  const rejected = Boolean(structured?.rejected || structured?.status === 'rejected');
+  const status: 'bound' | 'rejected' | 'pending' = bound
+    ? 'bound'
+    : rejected
+      ? 'rejected'
+      : 'pending';
   return {
-    bound: Boolean(structured?.bound),
+    status,
+    bound,
+    rejected,
+    reason: typeof structured?.reason === 'string' && structured.reason.trim() ? structured.reason.trim() : null,
     payload: structured?.payload ?? null,
   };
 }
@@ -768,44 +953,78 @@ export async function callGetState(
     | {
         transfer?: { origin?: string; token?: string };
         workspace?: string;
+        homeDir?: string;
         worktree?: WorktreeInfo | null;
         preferences?: PaintStudioPreferences;
+        preferencesState?: TwoTierSettingsSnapshot<PaintStudioPreferences>;
         staged?: StagedFileInfo[];
+        unsavedDraft?: UnsavedDraftInfo | null;
         settings?: AuthSettingsState | null;
       }
     | undefined;
   const transfer = normalizeTransferConfig(raw?.transfer);
   const resolvedWs = extractWorkspaceFromPayload(raw) || appStore.workspace;
+  const resolvedHomeDir =
+    typeof raw?.homeDir === 'string' && raw.homeDir.trim()
+      ? raw.homeDir.trim()
+      : appStore.homeDir;
   const resolvedWorktree = resolvedWs ? (raw?.worktree ?? appStore.worktree ?? null) : null;
   const staged = Array.isArray(raw?.staged) ? raw.staged : [];
 
   const normalized: PaintStudioStatePayload = {
     transfer,
     workspace: resolvedWs,
+    homeDir: resolvedHomeDir,
     worktree: resolvedWorktree,
     preferences: raw?.preferences,
+    preferencesState: raw?.preferencesState,
     staged,
+    unsavedDraft: raw?.unsavedDraft ?? null,
     settings: raw?.settings ?? appStore.settings ?? null,
   };
   setAppState(normalized);
   return normalized;
 }
 
+export type PreferencePatch = {
+  [K in keyof PaintStudioPreferences]?: PaintStudioPreferences[K] | null;
+} & {
+  addRecentFile?: string;
+};
+
 export async function callSavePreferences(
-  patch: Partial<PaintStudioPreferences> & { addRecentFile?: string },
-  options?: ServerToolRequestOptions
+  patch: PreferencePatch,
+  options?: ServerToolRequestOptions & {
+    scope?: SettingsScope;
+    workspace?: string;
+  }
 ): Promise<PaintStudioPreferences> {
+  const scope: SettingsScope = options?.scope === 'workspace' ? 'workspace' : 'global';
+  const targetWorkspace = (options?.workspace ?? appStore.workspace).trim();
+  const payloadArgs: Record<string, unknown> = {
+    ...(patch as Record<string, unknown>),
+    scope,
+  };
+  if (targetWorkspace) {
+    payloadArgs.workspace = targetWorkspace;
+  }
+
   const res = await callServerToolQueued(
     {
       name: 'paint_studio_save_preferences',
-      arguments: patch as Record<string, unknown>,
+      arguments: payloadArgs,
     },
     options
   );
   if (res.isError) {
     throw new Error(extractToolTextError(res));
   }
-  const structured = res.structuredContent as { preferences?: PaintStudioPreferences } | undefined;
+  const structured = res.structuredContent as
+    | {
+        preferences?: PaintStudioPreferences;
+        preferencesState?: TwoTierSettingsSnapshot<PaintStudioPreferences>;
+      }
+    | undefined;
   if (!structured?.preferences) {
     throw new Error('Could not save your preferences. Try again.');
   }
@@ -813,6 +1032,7 @@ export async function callSavePreferences(
     setAppState({
       ...appStore.state,
       preferences: structured.preferences,
+      preferencesState: structured.preferencesState ?? appStore.state.preferencesState,
     });
   }
   return structured.preferences;
@@ -823,14 +1043,18 @@ export async function callListFiles(
   options?: ServerToolRequestOptions
 ): Promise<ListFilesResult> {
   const workspace = appStore.workspace.trim();
-  if (!workspace) {
-    throw new Error('Connect a workspace before browsing project files.');
-  }
   const trimmedDir = typeof dir === 'string' ? dir.trim() : '';
+  const args: Record<string, string> = {};
+  if (workspace) {
+    args.workspace = workspace;
+  }
+  if (trimmedDir) {
+    args.dir = trimmedDir;
+  }
   const res = await callServerToolQueued(
     {
       name: 'paint_studio_list_files',
-      arguments: trimmedDir ? { workspace, dir: trimmedDir } : { workspace },
+      arguments: args,
     },
     options
   );
@@ -838,10 +1062,15 @@ export async function callListFiles(
     throw new Error(extractToolTextError(res));
   }
   const raw = res.structuredContent as unknown as Partial<ListFilesResult> | undefined;
+  const resolvedRoot = raw?.workspace ?? (workspace || appStore.homeDir);
+  if (!workspace && raw?.isHomeScope && resolvedRoot && !appStore.homeDir) {
+    appStore.homeDir = resolvedRoot;
+  }
 
   return {
-    workspace: raw?.workspace ?? workspace,
-    currentDir: raw?.currentDir ?? workspace,
+    workspace: resolvedRoot,
+    isHomeScope: Boolean(raw?.isHomeScope ?? !workspace),
+    currentDir: raw?.currentDir ?? resolvedRoot,
     parentDir: raw?.parentDir ?? null,
     entries: Array.isArray(raw?.entries) ? raw.entries : [],
     staged: Array.isArray(raw?.staged) ? raw.staged : [],
@@ -895,50 +1124,6 @@ export async function callRefineImage(
   return staged;
 }
 
-export function formatLoopbackHttpError(
-  status: number,
-  statusText: string,
-  bodyText: string,
-  actionDescription: string
-): string {
-  const detail = parseApiErrorMessage(bodyText, status, statusText);
-  if (status === 401) {
-    return `Could not ${actionDescription}: local session token was rejected (${detail}). Reload Paint Studio to reconnect.`;
-  }
-  if (status === 403) {
-    return `Could not ${actionDescription}: access denied (${detail}). Check the file path or workspace and try again.`;
-  }
-  return detail;
-}
-
-export async function fetchLoopback(
-  url: string,
-  init: RequestInit,
-  actionDescription: string,
-  fetchFn: typeof fetch = fetch
-): Promise<Response> {
-  try {
-    return await fetchFn(url, init);
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw err;
-    }
-    let originLabel = url;
-    try {
-      originLabel = new URL(url).origin;
-    } catch {
-      // Keep raw URL label
-    }
-    const rawDetail = err instanceof Error && err.message ? err.message : String(err || 'network error');
-    const causeHint = /failed to fetch|load failed|networkerror/i.test(rawDetail)
-      ? 'The request was blocked by the browser or the local Paint Studio server stopped responding.'
-      : `Network error: ${rawDetail}.`;
-    throw new Error(
-      `Could not ${actionDescription} via Paint Studio's local server (${originLabel}). ${causeHint} Reload Paint Studio or restart the paint-studio MCP server, and check paint-studio.log for details.`
-    );
-  }
-}
-
 export async function stageBinary(
   bytes: Blob | Uint8Array | ArrayBuffer,
   filename: string,
@@ -957,70 +1142,161 @@ export async function stageBinary(
   if (appStore.workspace) {
     headers['X-Paint-Studio-Workspace'] = encodeURIComponent(appStore.workspace);
   }
-  const res = await fetchLoopback(
-    transfer.stageUrl,
-    {
-      method: 'POST',
-      headers,
-      body,
-    },
-    `upload "${filename}"`
-  );
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(formatLoopbackHttpError(res.status, res.statusText, text, `upload "${filename}"`));
-  }
+  const res = await fetchLoopback(transfer.stageUrl, {
+    method: 'POST',
+    token: transfer.token,
+    headers,
+    body,
+    timeoutMs: 30_000,
+    action: `Upload "${filename}"`,
+  });
   return (await res.json()) as StagedFileInfo;
 }
 
 export async function openStagedBinary(stagedId: string): Promise<Response> {
   const transfer = await resolveTransferConfig();
   const url = `${transfer.stagedUrl}/${encodeURIComponent(stagedId)}`;
-  const res = await fetchLoopback(
-    url,
-    {
-      method: 'GET',
-      headers: {
-        'X-Paint-Studio-Token': transfer.token,
-      },
+  return await fetchLoopback(url, {
+    method: 'GET',
+    token: transfer.token,
+    headers: {
+      'X-Paint-Studio-Token': transfer.token,
     },
-    `load staged image "${stagedId}"`
-  );
-  if (!res.ok) {
-    const bodyText = await res.text();
-    throw new Error(
-      formatLoopbackHttpError(res.status, res.statusText, bodyText, `load staged image "${stagedId}"`)
-    );
+    timeoutMs: 30_000,
+    action: `Load staged image "${stagedId}"`,
+  });
+}
+
+export async function persistUnsavedDraft(
+  psdBytes: ArrayBuffer | Uint8Array | Blob,
+  meta: {
+    documentName?: string | null;
+    width?: number;
+    height?: number;
+    layerCount?: number;
+  } = {}
+): Promise<UnsavedDraftInfo> {
+  const transfer = await resolveTransferConfig();
+  const workspace = appStore.workspace.trim();
+  const url = workspace
+    ? `${transfer.draftUrl}?workspace=${encodeURIComponent(workspace)}`
+    : transfer.draftUrl;
+  const headers: Record<string, string> = {
+    'Content-Type': 'image/vnd.adobe.photoshop',
+    'X-Paint-Studio-Token': transfer.token,
+    'X-Document-Name': encodeURIComponent((meta.documentName || 'Untitled').trim() || 'Untitled'),
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
   }
-  return res;
+  if (typeof meta.width === 'number' && meta.width > 0) {
+    headers['X-Canvas-Width'] = String(Math.round(meta.width));
+  }
+  if (typeof meta.height === 'number' && meta.height > 0) {
+    headers['X-Canvas-Height'] = String(Math.round(meta.height));
+  }
+  if (typeof meta.layerCount === 'number' && meta.layerCount > 0) {
+    headers['X-Layer-Count'] = String(Math.round(meta.layerCount));
+  }
+  const body: BodyInit =
+    psdBytes instanceof Uint8Array ? new Uint8Array(psdBytes).buffer : psdBytes;
+  const res = await fetchLoopback(url, {
+    method: 'POST',
+    token: transfer.token,
+    headers,
+    body,
+    timeoutMs: 20_000,
+    action: 'Autosave unsaved draft',
+  });
+  const json = (await res.json()) as { draft?: UnsavedDraftInfo };
+  if (!json?.draft) {
+    throw new Error('Autosave did not return draft metadata.');
+  }
+  if (appStore.state) {
+    setAppState({
+      ...appStore.state,
+      unsavedDraft: json.draft,
+    });
+  }
+  return json.draft;
+}
+
+export async function fetchUnsavedDraft(): Promise<ArrayBuffer> {
+  const transfer = await resolveTransferConfig();
+  const workspace = appStore.workspace.trim();
+  const url = workspace
+    ? `${transfer.draftUrl}?workspace=${encodeURIComponent(workspace)}`
+    : transfer.draftUrl;
+  const headers: Record<string, string> = {
+    'X-Paint-Studio-Token': transfer.token,
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
+  const res = await fetchLoopback(url, {
+    method: 'GET',
+    token: transfer.token,
+    headers,
+    timeoutMs: 20_000,
+    action: 'Load unsaved draft',
+  });
+  return await res.arrayBuffer();
+}
+
+export async function discardUnsavedDraft(): Promise<void> {
+  const transfer = await resolveTransferConfig();
+  const workspace = appStore.workspace.trim();
+  const url = workspace
+    ? `${transfer.draftUrl}?workspace=${encodeURIComponent(workspace)}`
+    : transfer.draftUrl;
+  const headers: Record<string, string> = {
+    'X-Paint-Studio-Token': transfer.token,
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
+  await fetchLoopback(url, {
+    method: 'DELETE',
+    token: transfer.token,
+    headers,
+    timeoutMs: 15_000,
+    action: 'Clear unsaved draft',
+  });
+  if (appStore.state) {
+    setAppState({
+      ...appStore.state,
+      unsavedDraft: null,
+    });
+  }
 }
 
 export async function openFileBinary(filePath: string): Promise<Response> {
   const workspace = appStore.workspace.trim();
-  if (!workspace) {
-    throw new Error('Connect a workspace before opening workspace files.');
-  }
-  const transfer = await resolveTransferConfig(workspace);
-  const url = `${appendWorkspaceQuery(transfer.openUrl, workspace)}&path=${encodeURIComponent(filePath)}`;
+  const transfer = await resolveTransferConfig(workspace || undefined);
+  const url = workspace
+    ? `${appendWorkspaceQuery(transfer.openUrl, workspace)}&path=${encodeURIComponent(filePath)}`
+    : `${transfer.openUrl}?path=${encodeURIComponent(filePath)}`;
   const displayName = filePath.split(/[\\/]/).pop() || filePath;
-  const res = await fetchLoopback(
-    url,
-    {
-      method: 'GET',
-      headers: {
-        'X-Paint-Studio-Token': transfer.token,
-        'X-Paint-Studio-Workspace': encodeURIComponent(workspace),
-      },
-    },
-    `open "${displayName}"`
-  );
-  if (!res.ok) {
-    const bodyText = await res.text();
-    const detail = formatLoopbackHttpError(res.status, res.statusText, bodyText, `open "${displayName}"`);
-    throw new FileOpenError(res.status, filePath, displayName, detail);
+  const headers: Record<string, string> = {
+    'X-Paint-Studio-Token': transfer.token,
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
   }
-  return res;
+  try {
+    return await fetchLoopback(url, {
+      method: 'GET',
+      token: transfer.token,
+      headers,
+      timeoutMs: 30_000,
+      action: `Open "${displayName}"`,
+    });
+  } catch (err: unknown) {
+    if (err instanceof LoopbackFetchError && typeof err.status === 'number') {
+      throw new FileOpenError(err.status, filePath, displayName, err.message);
+    }
+    throw err;
+  }
 }
 
 export async function saveFileBinary(
@@ -1028,15 +1304,14 @@ export async function saveFileBinary(
   options: { directory?: string; filename?: string; filePath?: string; mimeType: string }
 ): Promise<{ success: boolean; filename: string; path: string; size: number }> {
   const workspace = appStore.workspace.trim();
-  if (!workspace) {
-    throw new Error('Connect a workspace before saving files to disk.');
-  }
-  const transfer = await resolveTransferConfig(workspace);
+  const transfer = await resolveTransferConfig(workspace || undefined);
   const headers: Record<string, string> = {
     'Content-Type': options.mimeType,
     'X-Paint-Studio-Token': transfer.token,
-    'X-Paint-Studio-Workspace': encodeURIComponent(workspace),
   };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
   if (options.directory && options.filename) {
     headers['X-Directory'] = encodeURIComponent(options.directory);
     headers['X-Filename'] = encodeURIComponent(options.filename);
@@ -1049,22 +1324,18 @@ export async function saveFileBinary(
       ? new Uint8Array(bytes).buffer
       : bytes;
 
-  const url = appendWorkspaceQuery(transfer.saveUrl, workspace);
+  const url = workspace
+    ? appendWorkspaceQuery(transfer.saveUrl, workspace)
+    : transfer.saveUrl;
   const targetLabel = options.filename || options.filePath || 'artwork';
-  const res = await fetchLoopback(
-    url,
-    {
-      method: 'POST',
-      headers,
-      body,
-    },
-    `save "${targetLabel}"`
-  );
-
-  if (!res.ok) {
-    const bodyText = await res.text();
-    throw new Error(formatLoopbackHttpError(res.status, res.statusText, bodyText, `save "${targetLabel}"`));
-  }
+  const res = await fetchLoopback(url, {
+    method: 'POST',
+    token: transfer.token,
+    headers,
+    body,
+    timeoutMs: 30_000,
+    action: `Save "${targetLabel}"`,
+  });
   return (await res.json()) as { success: boolean; filename: string; path: string; size: number };
 }
 
@@ -1155,12 +1426,19 @@ export function supportsContextResourceLink(caps?: McpUiHostCapabilities | null)
   return Boolean(ctxCap.resourceLink) || keys.length === 0;
 }
 
+export interface ChatAttachmentItem {
+  imageBlob?: Blob;
+  mimeType?: string;
+  resourceLink?: { uri: string; name: string; mimeType: string; description?: string };
+}
+
 export async function sendChatMessage(
   text: string,
   options?: {
     imageBlob?: Blob;
     mimeType?: string;
     resourceLink?: { uri: string; name: string; mimeType: string; description?: string };
+    items?: ChatAttachmentItem[];
     app?: Pick<App, 'getHostCapabilities' | 'sendMessage'>;
   }
 ): Promise<void> {
@@ -1171,27 +1449,43 @@ export async function sendChatMessage(
   }
 
   const content: McpUiMessageRequest['params']['content'] = [{ type: 'text', text }];
+  const items: ChatAttachmentItem[] =
+    options?.items && options.items.length > 0
+      ? options.items
+      : options?.imageBlob || options?.resourceLink
+        ? [
+            {
+              imageBlob: options.imageBlob,
+              mimeType: options.mimeType,
+              resourceLink: options.resourceLink,
+            },
+          ]
+        : [];
 
-  if (
-    caps.message.image &&
-    options?.imageBlob &&
-    options.imageBlob.size > 0 &&
-    options.imageBlob.size <= MAX_INLINE_BINARY_BYTES
-  ) {
-    const bytes = new Uint8Array(await options.imageBlob.arrayBuffer());
-    content.push({
-      type: 'image',
-      data: uint8ArrayToBase64(bytes),
-      mimeType: options.mimeType || options.imageBlob.type || 'image/png',
-    });
-  } else if (caps.message.resourceLink && options?.resourceLink) {
-    content.push({
-      type: 'resource_link',
-      uri: options.resourceLink.uri,
-      name: options.resourceLink.name,
-      mimeType: options.resourceLink.mimeType,
-      description: options.resourceLink.description,
-    });
+  let inlineBytesRemaining = MAX_INLINE_BINARY_BYTES;
+  for (const item of items) {
+    if (
+      caps.message.image &&
+      item.imageBlob &&
+      item.imageBlob.size > 0 &&
+      item.imageBlob.size <= inlineBytesRemaining
+    ) {
+      const bytes = new Uint8Array(await item.imageBlob.arrayBuffer());
+      inlineBytesRemaining -= item.imageBlob.size;
+      content.push({
+        type: 'image',
+        data: uint8ArrayToBase64(bytes),
+        mimeType: item.mimeType || item.imageBlob.type || 'image/png',
+      });
+    } else if (caps.message.resourceLink && item.resourceLink) {
+      content.push({
+        type: 'resource_link',
+        uri: item.resourceLink.uri,
+        name: item.resourceLink.name,
+        mimeType: item.resourceLink.mimeType,
+        description: item.resourceLink.description,
+      });
+    }
   }
 
   const result = await appClient.sendMessage({
@@ -1205,11 +1499,12 @@ export async function sendChatMessage(
 
 export async function attachToModelContext(options: {
   text?: string;
-  resourceUri: string;
-  name: string;
-  mimeType: string;
+  resourceUri?: string;
+  name?: string;
+  mimeType?: string;
   description?: string;
   imageBlob?: Blob;
+  items?: ChatAttachmentItem[];
   app?: Pick<App, 'getHostCapabilities' | 'updateModelContext'>;
 }): Promise<void> {
   const appClient = options.app ?? mcpApp;
@@ -1219,35 +1514,55 @@ export async function attachToModelContext(options: {
   }
 
   const content: NonNullable<McpUiUpdateModelContextRequest['params']['content']> = [];
+  const items: ChatAttachmentItem[] =
+    options.items && options.items.length > 0
+      ? options.items
+      : options.resourceUri && options.name && options.mimeType
+        ? [
+            {
+              imageBlob: options.imageBlob,
+              mimeType: options.mimeType,
+              resourceLink: {
+                uri: options.resourceUri,
+                name: options.name,
+                mimeType: options.mimeType,
+                description: options.description,
+              },
+            },
+          ]
+        : [];
 
-  if (supportsContextResourceLink(caps)) {
-    content.push({
-      type: 'resource_link',
-      uri: options.resourceUri,
-      name: options.name,
-      mimeType: options.mimeType,
-      description: options.description,
-    });
-  }
-
-  if (
-    caps.updateModelContext.image &&
-    options.imageBlob &&
-    options.imageBlob.size > 0 &&
-    options.imageBlob.size <= MAX_INLINE_BINARY_BYTES
-  ) {
-    const bytes = new Uint8Array(await options.imageBlob.arrayBuffer());
-    content.push({
-      type: 'image',
-      data: uint8ArrayToBase64(bytes),
-      mimeType: options.mimeType || options.imageBlob.type || 'image/png',
-    });
+  let inlineBytesRemaining = MAX_INLINE_BINARY_BYTES;
+  for (const item of items) {
+    if (supportsContextResourceLink(caps) && item.resourceLink) {
+      content.push({
+        type: 'resource_link',
+        uri: item.resourceLink.uri,
+        name: item.resourceLink.name,
+        mimeType: item.resourceLink.mimeType,
+        description: item.resourceLink.description,
+      });
+    }
+    if (
+      caps.updateModelContext.image &&
+      item.imageBlob &&
+      item.imageBlob.size > 0 &&
+      item.imageBlob.size <= inlineBytesRemaining
+    ) {
+      const bytes = new Uint8Array(await item.imageBlob.arrayBuffer());
+      inlineBytesRemaining -= item.imageBlob.size;
+      content.push({
+        type: 'image',
+        data: uint8ArrayToBase64(bytes),
+        mimeType: item.mimeType || item.imageBlob.type || 'image/png',
+      });
+    }
   }
 
   const trimmedText = options.text?.trim();
   if (trimmedText) {
     content.push({ type: 'text', text: trimmedText });
-  } else if (content.length === 0) {
+  } else if (content.length === 0 && options.name && options.resourceUri) {
     content.push({
       type: 'text',
       text: `${options.name}\nResource: ${options.resourceUri}`,

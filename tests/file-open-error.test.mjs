@@ -257,6 +257,9 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
         '#auth-setup-root:not([hidden])',
         '#connect-workspace-view:not([hidden])',
         '.kit-auth-setup:not([hidden])',
+        '.kit-auth-host:not([hidden])',
+        '.kit-bind-overlay-host:not([hidden])',
+        '[data-kit-bind-locked="true"]',
         'dialog[open]',
         '.modal-overlay',
       ]) {
@@ -271,6 +274,19 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
 
       activeGate = null;
       assert.equal(modalMod.isOverlayBlocking(), false);
+
+      // Shadow-DOM open <dialog> inside .kit-settings-host or .kit-auth-dialog-host must also block canvas shortcuts
+      const prevQuerySelectorAll = dom.documentMock.querySelectorAll;
+      dom.documentMock.querySelectorAll = (selector) =>
+        selector.includes('.kit-settings-host')
+          ? [{ shadowRoot: { querySelector: (s) => (s === 'dialog[open]' ? { open: true } : null) } }]
+          : [];
+      try {
+        assert.equal(modalMod.isOverlayBlocking(), true);
+        assert.equal(modalMod.shouldIgnoreCanvasShortcut(spaceEvent), true);
+      } finally {
+        dom.documentMock.querySelectorAll = prevQuerySelectorAll;
+      }
     } finally {
       dom.documentMock.querySelector = prevQuerySelector;
       globalThis.HTMLInputElement = prevInput;
@@ -279,44 +295,70 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     }
   });
 
-  test('fetchLoopback and formatLoopbackHttpError produce actionable errors instead of raw Failed to fetch', async () => {
+  test('fetchLoopback (from @danicat/mcp-app-kit-ui/loopback) produces actionable LoopbackFetchError diagnostics', async () => {
     await assert.rejects(
       () =>
-        apiMod.fetchLoopback(
-          'http://127.0.0.1:62565/api/stage',
-          { method: 'POST' },
-          'upload "cat-sketch.png"',
-          async () => {
+        apiMod.fetchLoopback('http://127.0.0.1:62565/api/stage', {
+          method: 'POST',
+          action: 'Upload "cat-sketch.png"',
+          fetchImpl: async () => {
             throw new TypeError('Failed to fetch');
-          }
-        ),
+          },
+        }),
       (err) => {
+        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
         assert.notEqual(err.message.trim(), 'Failed to fetch');
-        assert.match(err.message, /Could not upload "cat-sketch\.png"/i);
-        assert.match(err.message, /127\.0\.0\.1:62565/);
-        assert.match(err.message, /Reload Paint Studio|restart/i);
-        assert.match(err.message, /paint-studio\.log/i);
+        assert.match(err.message, /Upload "cat-sketch\.png" failed/i);
+        assert.match(err.message, /re-open|reconnect|local loopback server/i);
         return true;
       }
     );
 
-    const err401 = apiMod.formatLoopbackHttpError(
-      401,
-      'Unauthorized',
-      JSON.stringify({ error: 'Unauthorized: missing or invalid authentication token.' }),
-      'upload "cat-sketch.png"'
+    await assert.rejects(
+      () =>
+        apiMod.fetchLoopback('http://127.0.0.1:62565/api/stage', {
+          method: 'POST',
+          token: 'test-token',
+          action: 'Upload "cat-sketch.png"',
+          fetchImpl: async (_url, init) => {
+            const headers = new Headers(init?.headers);
+            assert.equal(headers.get('Authorization'), 'Bearer test-token');
+            return new Response(
+              JSON.stringify({ error: 'Unauthorized: missing or invalid authentication token.' }),
+              { status: 401, statusText: 'Unauthorized' }
+            );
+          },
+        }),
+      (err) => {
+        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
+        assert.equal(err.status, 401);
+        assert.equal(err.causeKind, 'auth');
+        assert.match(err.message, /Upload "cat-sketch\.png" failed/i);
+        assert.match(err.message, /token/i);
+        return true;
+      }
     );
-    assert.match(err401, /Could not upload "cat-sketch\.png"/i);
-    assert.match(err401, /Reload Paint Studio/i);
 
-    const err403 = apiMod.formatLoopbackHttpError(
-      403,
-      'Forbidden',
-      JSON.stringify({ error: 'Access denied' }),
-      'save "cat-sketch.png"'
+    await assert.rejects(
+      () =>
+        apiMod.fetchLoopback('http://127.0.0.1:62565/api/save', {
+          method: 'POST',
+          action: 'Save "cat-sketch.png"',
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ error: 'Access denied' }), {
+              status: 403,
+              statusText: 'Forbidden',
+            }),
+        }),
+      (err) => {
+        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
+        assert.equal(err.status, 403);
+        assert.equal(err.causeKind, 'auth');
+        assert.match(err.message, /Save "cat-sketch\.png" failed/i);
+        assert.match(err.message, /workspace|session token/i);
+        return true;
+      }
     );
-    assert.match(err403, /Could not save "cat-sketch\.png"/i);
-    assert.match(err403, /Check the file path or workspace/i);
   });
 
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {

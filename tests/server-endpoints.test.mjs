@@ -278,7 +278,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const openPropKeys = Object.keys(openTool.inputSchema?.properties || {}).sort();
       assert.deepEqual(
         openPropKeys,
-        ['asLayer', 'bind_token', 'height', 'target', 'width', 'workspace'],
+        ['asLayer', 'bind_error', 'bind_token', 'height', 'target', 'width', 'workspace'],
         'open_paint_studio must expose ONLY canonical schema properties (no workspaceDir or file aliases)'
       );
       const refineTool = tools.find((t) => t.name === 'paint_studio_refine_image');
@@ -304,6 +304,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const sc = res.structuredContent;
       assert.deepEqual(Object.keys(sc).sort(), [
         'asLayer',
+        'bindError',
         'hasExplicitCanvasDims',
         'height',
         'initialFile',
@@ -369,9 +370,54 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
 
       const waitRes1 = await waitPromise1;
       assert.ok(!waitRes1.isError);
+      assert.equal(waitRes1.structuredContent.status, 'bound');
       assert.equal(waitRes1.structuredContent.bound, true);
       assert.equal(waitRes1.structuredContent.payload.workspace, fs.realpathSync(workspaceDir));
       assert.equal(waitRes1.structuredContent.payload.needsWorkspace, false);
+
+      // 1b. Wait-before-reject (#5 agent-callable bind_error unlocks UI immediately)
+      const rejectToken1 = 'bind_token_reject_wait_0001';
+      const rejectWaitPromise = pair.client.callTool({
+        name: 'paint_studio_wait_workspace_bind',
+        arguments: { bind_token: rejectToken1, timeout_ms: 5000 },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const rejectOpen1 = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: {
+          bind_token: rejectToken1,
+          bind_error: 'No active workspace is open in this conversation.',
+        },
+      });
+      assert.ok(!rejectOpen1.isError);
+      assert.equal(
+        rejectOpen1.structuredContent.bindError,
+        'No active workspace is open in this conversation.'
+      );
+      const rejectWaitRes = await rejectWaitPromise;
+      assert.ok(!rejectWaitRes.isError);
+      assert.equal(rejectWaitRes.structuredContent.status, 'rejected');
+      assert.equal(rejectWaitRes.structuredContent.bound, false);
+      assert.equal(rejectWaitRes.structuredContent.rejected, true);
+      assert.equal(
+        rejectWaitRes.structuredContent.reason,
+        'No active workspace is open in this conversation.'
+      );
+
+      // 1c. Reject-before-wait via bind_token without workspace auto-rejects cleanly
+      const rejectToken2 = 'bind_token_reject_first_002';
+      const rejectOpen2 = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: { bind_token: rejectToken2 },
+      });
+      assert.ok(!rejectOpen2.isError);
+      const rejectWaitRes2 = await pair.client.callTool({
+        name: 'paint_studio_wait_workspace_bind',
+        arguments: { bind_token: rejectToken2, timeout_ms: 2000 },
+      });
+      assert.equal(rejectWaitRes2.structuredContent.status, 'rejected');
+      assert.equal(rejectWaitRes2.structuredContent.rejected, true);
+      assert.match(rejectWaitRes2.structuredContent.reason, /No active workspace/i);
 
       // 2. Fulfill-before-wait
       const token2 = 'bind_token_fulfill_first_0002';
@@ -922,7 +968,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.ok(!listRoot.isError);
     assert.deepEqual(
       Object.keys(listRoot.structuredContent).sort(),
-      ['currentDir', 'entries', 'parentDir', 'staged', 'workspace'],
+      ['currentDir', 'entries', 'isHomeScope', 'parentDir', 'staged', 'workspace'],
       'paint_studio_list_files must return strictly canonical keys'
     );
     assert.equal(listRoot.structuredContent.parentDir, null, 'parentDir must be null at workspace root');
@@ -957,7 +1003,17 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.ok(!stateRes.isError);
     assert.deepEqual(
       Object.keys(stateRes.structuredContent).sort(),
-      ['preferences', 'settings', 'staged', 'transfer', 'workspace', 'worktree'],
+      [
+        'homeDir',
+        'preferences',
+        'preferencesState',
+        'settings',
+        'staged',
+        'transfer',
+        'unsavedDraft',
+        'workspace',
+        'worktree',
+      ],
       'paint_studio_get_state must return strictly canonical keys'
     );
     transferConfig = stateRes.structuredContent.transfer;
@@ -1262,6 +1318,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       arguments: {
         theme: 'dark',
         canvasPreset: '1280x720',
+        toolbarLayout: 'scroll',
         brushSize: 18,
         brushOpacity: 0.75,
         primaryColor: '#ff3366',
@@ -1272,6 +1329,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     const prefs = saveRes.structuredContent.preferences;
     assert.equal(prefs.theme, 'dark');
     assert.equal(prefs.canvasPreset, '1280x720');
+    assert.equal(prefs.toolbarLayout, 'scroll');
     assert.equal(prefs.brushSize, 18);
     assert.equal(prefs.primaryColor, '#ff3366');
     assert.equal('autosaveDraft' in prefs, false);
@@ -1282,5 +1340,201 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(prefsFile).mode & 0o777, 0o600);
     }
+
+    // Two-tier settings (#10): workspace override stays scoped to workspaceA and resets cleanly to General
+    const wsSaveRes = await client.callTool({
+      name: 'paint_studio_save_preferences',
+      arguments: {
+        scope: 'workspace',
+        workspace: workspaceA,
+        toolbarLayout: 'wrap',
+        theme: 'light',
+      },
+    });
+    assert.ok(!wsSaveRes.isError);
+    assert.equal(wsSaveRes.structuredContent.preferences.toolbarLayout, 'wrap');
+    assert.equal(wsSaveRes.structuredContent.preferences.theme, 'light');
+    assert.deepEqual(wsSaveRes.structuredContent.preferencesState.overrides, ['theme', 'toolbarLayout']);
+    const wsSettingsFile = path.join(workspaceA, '.paint-studio', 'settings.json');
+    assert.equal(fs.existsSync(wsSettingsFile), true);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(wsSettingsFile).mode & 0o777, 0o600);
+    }
+
+    // Unbound state still sees global General settings (dark / scroll)
+    const unboundState = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: {},
+    });
+    assert.equal(unboundState.structuredContent.preferences.theme, 'dark');
+    assert.equal(unboundState.structuredContent.preferences.toolbarLayout, 'scroll');
+
+    // Bound state for workspaceA sees workspace overrides (light / wrap)
+    const boundState = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: { workspace: workspaceA },
+    });
+    assert.equal(boundState.structuredContent.preferences.theme, 'light');
+    assert.equal(boundState.structuredContent.preferences.toolbarLayout, 'wrap');
+    assert.equal(boundState.structuredContent.preferencesState.workspaceBound, true);
+
+    // Resetting a workspace override key restores General value
+    const resetRes = await client.callTool({
+      name: 'paint_studio_save_preferences',
+      arguments: {
+        scope: 'workspace',
+        workspace: workspaceA,
+        toolbarLayout: null,
+      },
+    });
+    assert.ok(!resetRes.isError);
+    assert.equal(resetRes.structuredContent.preferences.toolbarLayout, 'scroll');
+    assert.deepEqual(resetRes.structuredContent.preferencesState.overrides, ['theme']);
+  });
+
+  test('unbound $HOME browsing and saving strictly confines to $HOME and blocks escapes and credential paths', async () => {
+    const listRes = await client.callTool({
+      name: 'paint_studio_list_files',
+      arguments: {},
+    });
+    assert.ok(!listRes.isError, `Expected unbound list_files in $HOME to succeed: ${JSON.stringify(listRes)}`);
+    assert.equal(listRes.structuredContent.isHomeScope, true);
+    assert.equal(listRes.structuredContent.parentDir, null);
+
+    // Attempt to browse outside $HOME must fail closed (403)
+    const outsideList = await client.callTool({
+      name: 'paint_studio_list_files',
+      arguments: { dir: '/etc' },
+    });
+    assert.equal(outsideList.isError, true);
+
+    // Unbound POST /api/save under $HOME writes cleanly and returns real absolute path
+    const stateRes = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: {},
+    });
+    assert.ok(!stateRes.isError);
+    const { transfer } = stateRes.structuredContent;
+    const saveUrl = `${transfer.origin}/api/save`;
+    const homeDir = listRes.structuredContent.workspace;
+    const tempHomeSubdir = fs.mkdtempSync(path.join(homeDir, '.paint-studio-test-save-'));
+    try {
+      const saveRes = await fetch(saveUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Paint-Studio-Token': transfer.token,
+          'X-Directory': encodeURIComponent(tempHomeSubdir),
+          'X-Filename': encodeURIComponent('unbound-home.png'),
+        },
+        body: MINIMAL_PNG,
+      });
+      assert.equal(saveRes.status, 200);
+      const saved = await saveRes.json();
+      assert.equal(saved.success, true);
+      assert.equal(fs.existsSync(saved.path), true);
+
+      // Unbound POST /api/save into ~/.ssh must be rejected (403)
+      const sshSave = await fetch(saveUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Paint-Studio-Token': transfer.token,
+          'X-Directory': encodeURIComponent(path.join(homeDir, '.ssh')),
+          'X-Filename': encodeURIComponent('evil.png'),
+        },
+        body: MINIMAL_PNG,
+      });
+      assert.equal(sshSave.status, 403);
+    } finally {
+      fs.rmSync(tempHomeSubdir, { recursive: true, force: true });
+    }
+  });
+
+  test('scoped unsaved drafts isolate workspaceA, workspaceB, and unbound $PLUGIN_DATA with zero cross-contamination and auto-gitignore', async () => {
+    const stateUnbound0 = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: {},
+    });
+    const { transfer } = stateUnbound0.structuredContent;
+    const draftUrl = `${transfer.origin}/api/drafts/current`;
+    const psdA = Buffer.from('8BPS\x00\x01draft-workspace-A', 'binary');
+    const psdUnbound = Buffer.from('8BPS\x00\x01draft-unbound', 'binary');
+
+    // 1. Save draft in workspaceA -> stored under <workspaceA>/.paint-studio/drafts/ + .gitignore
+    const postA = await fetch(`${draftUrl}?workspace=${encodeURIComponent(workspaceA)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/vnd.adobe.photoshop',
+        'X-Paint-Studio-Token': transfer.token,
+        'X-Document-Name': encodeURIComponent('cat-sketch'),
+        'X-Canvas-Width': '800',
+        'X-Canvas-Height': '600',
+        'X-Layer-Count': '2',
+      },
+      body: psdA,
+    });
+    assert.equal(postA.status, 200);
+    const savedA = await postA.json();
+    assert.equal(savedA.draft.scope, 'workspace');
+    assert.equal(savedA.draft.documentName, 'cat-sketch');
+    assert.equal(fs.existsSync(path.join(workspaceA, '.paint-studio', 'drafts', 'unsaved.psd')), true);
+    const gitignore = fs.readFileSync(path.join(workspaceA, '.paint-studio', '.gitignore'), 'utf-8');
+    assert.match(gitignore, /^drafts\/$/m);
+
+    // 2. Verify zero cross-contamination across workspaceB and unbound scope
+    const stateA = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: { workspace: workspaceA },
+    });
+    assert.equal(stateA.structuredContent.unsavedDraft?.documentName, 'cat-sketch');
+    assert.equal(stateA.structuredContent.unsavedDraft?.scope, 'workspace');
+
+    const stateB = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: { workspace: workspaceB },
+    });
+    assert.equal(stateB.structuredContent.unsavedDraft, null, 'workspaceB must never see workspaceA draft');
+
+    const stateUnbound1 = await client.callTool({
+      name: 'paint_studio_get_state',
+      arguments: {},
+    });
+    assert.equal(stateUnbound1.structuredContent.unsavedDraft, null, 'unbound scope must never see workspaceA draft');
+
+    // 3. Save unbound draft under ${PLUGIN_DATA}/drafts/ and verify GET + DELETE isolation
+    const postUnbound = await fetch(draftUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'image/vnd.adobe.photoshop',
+        'X-Paint-Studio-Token': transfer.token,
+        'X-Document-Name': encodeURIComponent('scratch-doodle'),
+      },
+      body: psdUnbound,
+    });
+    assert.equal(postUnbound.status, 200);
+    assert.equal(fs.existsSync(path.join(dataDir, 'drafts', 'unsaved.psd')), true);
+
+    const getA = await fetch(`${draftUrl}?workspace=${encodeURIComponent(workspaceA)}`, {
+      headers: { 'X-Paint-Studio-Token': transfer.token },
+    });
+    assert.equal(getA.status, 200);
+    assert.deepEqual(Buffer.from(await getA.arrayBuffer()), psdA);
+
+    const delUnbound = await fetch(draftUrl, {
+      method: 'DELETE',
+      headers: { 'X-Paint-Studio-Token': transfer.token },
+    });
+    assert.equal(delUnbound.status, 200);
+    assert.equal(fs.existsSync(path.join(dataDir, 'drafts', 'unsaved.psd')), false);
+    // workspaceA draft must still be untouched after clearing unbound draft
+    assert.equal(fs.existsSync(path.join(workspaceA, '.paint-studio', 'drafts', 'unsaved.psd')), true);
+
+    const delA = await fetch(`${draftUrl}?workspace=${encodeURIComponent(workspaceA)}`, {
+      method: 'DELETE',
+      headers: { 'X-Paint-Studio-Token': transfer.token },
+    });
+    assert.equal(delA.status, 200);
+    assert.equal(fs.existsSync(path.join(workspaceA, '.paint-studio', 'drafts', 'unsaved.psd')), false);
   });
 });

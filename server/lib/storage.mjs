@@ -594,21 +594,22 @@ export function parseEnvAllowedRoots(env = process.env) {
 export function buildAllowedFilesystemRoots({
   workspaceDir = null,
   extraDirs = [],
+  allowHomeRoot = false,
 } = {}) {
   const roots = new Set();
-  const addRoot = (dirPath) => {
+  const addRoot = (dirPath, permitBareHome = false) => {
     if (typeof dirPath !== 'string' || !dirPath.trim()) {
       return;
     }
     const resolved = path.resolve(dirPath);
-    if (isBlockedSystemPath(resolved, { rejectBareHome: true })) {
+    if (isBlockedSystemPath(resolved, { rejectBareHome: !permitBareHome })) {
       return;
     }
     roots.add(resolved);
     try {
       if (fs.existsSync(resolved)) {
         const real = fs.realpathSync(resolved);
-        if (!isBlockedSystemPath(real, { rejectBareHome: true })) {
+        if (!isBlockedSystemPath(real, { rejectBareHome: !permitBareHome })) {
           roots.add(real);
         }
       }
@@ -617,9 +618,9 @@ export function buildAllowedFilesystemRoots({
     }
   };
 
-  if (workspaceDir) addRoot(workspaceDir);
+  if (workspaceDir) addRoot(workspaceDir, allowHomeRoot);
   for (const dir of extraDirs) {
-    addRoot(dir);
+    addRoot(dir, false);
   }
 
   const allowedRoots = Array.from(roots);
@@ -691,6 +692,7 @@ export function resolveReadableFile(
     extraAllowedDirs = [],
     allowedExtensions = ALLOWED_READ_EXTENSIONS,
     maxBytes = MAX_STAGE_BYTES,
+    allowHomeRoot = false,
   } = {}
 ) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
@@ -700,6 +702,7 @@ export function resolveReadableFile(
   const { isWithinAllowedRoot } = buildAllowedFilesystemRoots({
     workspaceDir,
     extraDirs: extraAllowedDirs,
+    allowHomeRoot,
   });
 
   const expanded = expandInputPath(rawPath, os.homedir());
@@ -770,15 +773,17 @@ export function resolveWritableFile(
   {
     workspaceDir,
     allowedExtensions = ALLOWED_SAVE_EXTENSIONS,
+    allowHomeRoot = false,
   } = {}
 ) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
     throw createAppError('Workspace directory is required to save files.', 400);
   }
 
-  // Strictly confine user saves to workspaceDir only (never plugin dataDir or stagedDir)
+  // Strictly confine user saves to workspaceDir (or $HOME when unbound; never plugin dataDir or stagedDir)
   const { isWithinAllowedRoot } = buildAllowedFilesystemRoots({
     workspaceDir,
+    allowHomeRoot,
   });
 
   const expanded = expandInputPath(rawPath, os.homedir());
@@ -897,7 +902,7 @@ export function writeAtomicSecureFile(filePath, content, encoding = undefined) {
   }
 }
 
-const DEFAULT_PREFERENCES = Object.freeze({
+export const DEFAULT_PREFERENCES = Object.freeze({
   lastSaveBasename: null,
   lastFormat: null,
   brushSize: null,
@@ -906,13 +911,227 @@ const DEFAULT_PREFERENCES = Object.freeze({
   secondaryColor: null,
   theme: 'host',
   canvasPreset: '800x600',
+  toolbarLayout: 'wrap',
   recentFiles: [],
 });
+
+const TIERED_PREF_KEYS = new Set([
+  'lastSaveBasename',
+  'lastFormat',
+  'brushSize',
+  'brushOpacity',
+  'primaryColor',
+  'secondaryColor',
+  'theme',
+  'canvasPreset',
+  'toolbarLayout',
+]);
+
+function sanitizePartialPreferences(parsed) {
+  const out = {};
+  if ('lastSaveBasename' in parsed) {
+    if (typeof parsed.lastSaveBasename === 'string' && parsed.lastSaveBasename.trim()) {
+      out.lastSaveBasename = parsed.lastSaveBasename.trim().slice(0, 128);
+    }
+  }
+  if ('lastFormat' in parsed && ['psd', 'png', 'jpg', 'webp'].includes(parsed.lastFormat)) {
+    out.lastFormat = parsed.lastFormat;
+  }
+  if (
+    'brushSize' in parsed &&
+    typeof parsed.brushSize === 'number' &&
+    Number.isFinite(parsed.brushSize)
+  ) {
+    out.brushSize = Math.max(1, Math.min(100, Math.round(parsed.brushSize)));
+  }
+  if (
+    'brushOpacity' in parsed &&
+    typeof parsed.brushOpacity === 'number' &&
+    Number.isFinite(parsed.brushOpacity)
+  ) {
+    out.brushOpacity = Math.max(0.01, Math.min(1, parsed.brushOpacity));
+  }
+  if (
+    'primaryColor' in parsed &&
+    typeof parsed.primaryColor === 'string' &&
+    /^#[0-9a-fA-F]{6}$/.test(parsed.primaryColor)
+  ) {
+    out.primaryColor = parsed.primaryColor;
+  }
+  if (
+    'secondaryColor' in parsed &&
+    typeof parsed.secondaryColor === 'string' &&
+    /^#[0-9a-fA-F]{6}$/.test(parsed.secondaryColor)
+  ) {
+    out.secondaryColor = parsed.secondaryColor;
+  }
+  if ('theme' in parsed && ['host', 'light', 'dark'].includes(parsed.theme)) {
+    out.theme = parsed.theme;
+  }
+  if (
+    'canvasPreset' in parsed &&
+    ['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'].includes(parsed.canvasPreset)
+  ) {
+    out.canvasPreset = parsed.canvasPreset;
+  }
+  if ('toolbarLayout' in parsed && ['wrap', 'scroll'].includes(parsed.toolbarLayout)) {
+    out.toolbarLayout = parsed.toolbarLayout;
+  }
+  return out;
+}
+
+function validatePreferenceValue(key, value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  switch (key) {
+    case 'lastSaveBasename':
+      return typeof value === 'string' && value.trim() ? value.trim().slice(0, 128) : null;
+    case 'lastFormat':
+      if (['psd', 'png', 'jpg', 'webp'].includes(value)) return value;
+      throw createAppError(`Invalid lastFormat "${value}".`, 400);
+    case 'brushSize':
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return Math.max(1, Math.min(100, Math.round(value)));
+      }
+      throw createAppError('Invalid brushSize: must be a finite number.', 400);
+    case 'brushOpacity':
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return Math.max(0.01, Math.min(1, value));
+      }
+      throw createAppError('Invalid brushOpacity: must be a finite number.', 400);
+    case 'primaryColor':
+      if (typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value)) return value;
+      throw createAppError('Invalid primaryColor: expected #RRGGBB hex string.', 400);
+    case 'secondaryColor':
+      if (typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value)) return value;
+      throw createAppError('Invalid secondaryColor: expected #RRGGBB hex string.', 400);
+    case 'theme':
+      if (['host', 'light', 'dark'].includes(value)) return value;
+      throw createAppError(`Invalid theme "${value}": expected host, light, or dark.`, 400);
+    case 'canvasPreset':
+      if (['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'].includes(value)) {
+        return value;
+      }
+      throw createAppError(`Invalid canvasPreset "${value}".`, 400);
+    case 'toolbarLayout':
+      if (['wrap', 'scroll'].includes(value)) return value;
+      throw createAppError(
+        `Invalid toolbarLayout "${value}": expected wrap or scroll.`,
+        400
+      );
+    default:
+      return undefined;
+  }
+}
 
 export class PreferencesStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, 'preferences.json');
+  }
+
+  resolveWorkspaceSettingsPath(workspaceDir) {
+    const { workspaceDir: realWorkspace } = validateWorkspacePath(workspaceDir);
+    const settingsDir = path.join(realWorkspace, '.paint-studio');
+    const settingsPath = path.join(settingsDir, 'settings.json');
+    assertNoDanglingSymlinkInChain(settingsPath);
+    const realTarget = resolveWithDeepestExistingAncestor(settingsPath);
+    if (!realTarget.startsWith(realWorkspace + path.sep)) {
+      throw createAppError(
+        'Access denied: workspace settings path escapes the active workspace.',
+        403
+      );
+    }
+    return { settingsDir, settingsPath };
+  }
+
+  readGlobal() {
+    if (!fs.existsSync(this.filePath)) {
+      return {};
+    }
+    const raw = fs.readFileSync(this.filePath, 'utf-8');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw createAppError(
+        `Corrupted preferences file at "${this.filePath}": ${err.message}`,
+        500
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw createAppError(
+        `Invalid preferences format at "${this.filePath}": expected JSON object.`,
+        500
+      );
+    }
+    return sanitizePartialPreferences(parsed);
+  }
+
+  readWorkspace(workspaceDir) {
+    if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
+      return {};
+    }
+    const { settingsPath } = this.resolveWorkspaceSettingsPath(workspaceDir);
+    if (!fs.existsSync(settingsPath)) {
+      return {};
+    }
+    const raw = fs.readFileSync(settingsPath, 'utf-8');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw createAppError(
+        `Corrupted workspace settings file at "${settingsPath}": ${err.message}`,
+        500
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw createAppError(
+        `Invalid workspace settings format at "${settingsPath}": expected JSON object.`,
+        500
+      );
+    }
+    return sanitizePartialPreferences(parsed);
+  }
+
+  readTwoTier(workspaceDir = '') {
+    const hasWorkspace = typeof workspaceDir === 'string' && workspaceDir.trim().length > 0;
+    const globalFull = this.read();
+    const globalPartial = this.readGlobal();
+    let workspacePartial = {};
+    let workspacePath = '';
+
+    if (hasWorkspace) {
+      const { settingsPath } = this.resolveWorkspaceSettingsPath(workspaceDir);
+      workspacePath = settingsPath;
+      workspacePartial = this.readWorkspace(workspaceDir);
+    }
+
+    const effective = {
+      ...DEFAULT_PREFERENCES,
+      ...globalFull,
+      ...(hasWorkspace ? workspacePartial : {}),
+      recentFiles: globalFull.recentFiles,
+    };
+
+    const overrides = hasWorkspace
+      ? Object.keys(workspacePartial)
+          .filter((k) => TIERED_PREF_KEYS.has(k) && workspacePartial[k] !== undefined)
+          .sort()
+      : [];
+
+    return {
+      defaults: { ...DEFAULT_PREFERENCES, recentFiles: [] },
+      global: globalPartial,
+      workspace: workspacePartial,
+      effective,
+      overrides,
+      workspaceBound: hasWorkspace,
+      globalPath: this.filePath,
+      workspacePath,
+    };
   }
 
   read() {
@@ -935,38 +1154,10 @@ export class PreferencesStore {
         500
       );
     }
+    const clean = sanitizePartialPreferences(parsed);
     return {
-      lastSaveBasename:
-        typeof parsed.lastSaveBasename === 'string' && parsed.lastSaveBasename.trim()
-          ? parsed.lastSaveBasename.trim().slice(0, 128)
-          : DEFAULT_PREFERENCES.lastSaveBasename,
-      lastFormat: ['psd', 'png', 'jpg', 'webp'].includes(parsed.lastFormat)
-        ? parsed.lastFormat
-        : DEFAULT_PREFERENCES.lastFormat,
-      brushSize:
-        typeof parsed.brushSize === 'number' && Number.isFinite(parsed.brushSize)
-          ? parsed.brushSize
-          : DEFAULT_PREFERENCES.brushSize,
-      brushOpacity:
-        typeof parsed.brushOpacity === 'number' && Number.isFinite(parsed.brushOpacity)
-          ? parsed.brushOpacity
-          : DEFAULT_PREFERENCES.brushOpacity,
-      primaryColor:
-        typeof parsed.primaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.primaryColor)
-          ? parsed.primaryColor
-          : DEFAULT_PREFERENCES.primaryColor,
-      secondaryColor:
-        typeof parsed.secondaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.secondaryColor)
-          ? parsed.secondaryColor
-          : DEFAULT_PREFERENCES.secondaryColor,
-      theme: ['host', 'light', 'dark'].includes(parsed.theme)
-        ? parsed.theme
-        : DEFAULT_PREFERENCES.theme,
-      canvasPreset: ['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'].includes(
-        parsed.canvasPreset
-      )
-        ? parsed.canvasPreset
-        : DEFAULT_PREFERENCES.canvasPreset,
+      ...DEFAULT_PREFERENCES,
+      ...clean,
       recentFiles: Array.isArray(parsed.recentFiles)
         ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
         : [],
@@ -980,77 +1171,46 @@ export class PreferencesStore {
     const current = this.read();
     const next = { ...current };
 
-    if ('lastSaveBasename' in patch) {
-      next.lastSaveBasename =
-        typeof patch.lastSaveBasename === 'string' && patch.lastSaveBasename.trim()
-          ? patch.lastSaveBasename.trim().slice(0, 128)
-          : null;
-    }
-    if ('lastFormat' in patch) {
-      if (patch.lastFormat === null) {
-        next.lastFormat = null;
-      } else if (['psd', 'png', 'jpg', 'webp'].includes(patch.lastFormat)) {
-        next.lastFormat = patch.lastFormat;
-      } else {
-        throw createAppError(`Invalid lastFormat "${patch.lastFormat}".`, 400);
+    for (const key of TIERED_PREF_KEYS) {
+      if (key in patch) {
+        const validated = validatePreferenceValue(key, patch[key]);
+        if (validated === null) {
+          next[key] = DEFAULT_PREFERENCES[key];
+        } else if (validated !== undefined) {
+          next[key] = validated;
+        }
       }
     }
-    if ('brushSize' in patch) {
-      if (patch.brushSize === null) {
-        next.brushSize = null;
-      } else if (typeof patch.brushSize === 'number' && Number.isFinite(patch.brushSize)) {
-        next.brushSize = Math.max(1, Math.min(100, Math.round(patch.brushSize)));
-      } else {
-        throw createAppError('Invalid brushSize: must be a finite number.', 400);
-      }
-    }
-    if ('brushOpacity' in patch) {
-      if (patch.brushOpacity === null) {
-        next.brushOpacity = null;
-      } else if (typeof patch.brushOpacity === 'number' && Number.isFinite(patch.brushOpacity)) {
-        next.brushOpacity = Math.max(0.01, Math.min(1, patch.brushOpacity));
-      } else {
-        throw createAppError('Invalid brushOpacity: must be a finite number.', 400);
-      }
-    }
-    if ('primaryColor' in patch) {
-      if (patch.primaryColor === null) {
-        next.primaryColor = null;
-      } else if (typeof patch.primaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(patch.primaryColor)) {
-        next.primaryColor = patch.primaryColor;
-      } else {
-        throw createAppError('Invalid primaryColor: expected #RRGGBB hex string.', 400);
-      }
-    }
-    if ('secondaryColor' in patch) {
-      if (patch.secondaryColor === null) {
-        next.secondaryColor = null;
-      } else if (typeof patch.secondaryColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(patch.secondaryColor)) {
-        next.secondaryColor = patch.secondaryColor;
-      } else {
-        throw createAppError('Invalid secondaryColor: expected #RRGGBB hex string.', 400);
-      }
-    }
-    if ('theme' in patch) {
-      if (['host', 'light', 'dark'].includes(patch.theme)) {
-        next.theme = patch.theme;
-      } else {
-        throw createAppError(`Invalid theme "${patch.theme}": expected host, light, or dark.`, 400);
-      }
-    }
-    if ('canvasPreset' in patch) {
-      if (['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'].includes(patch.canvasPreset)) {
-        next.canvasPreset = patch.canvasPreset;
-      } else {
-        throw createAppError(`Invalid canvasPreset "${patch.canvasPreset}".`, 400);
-      }
-    }
+
     if ('addRecentFile' in patch && typeof patch.addRecentFile === 'string' && patch.addRecentFile.trim()) {
       const file = path.resolve(patch.addRecentFile.trim());
       next.recentFiles = [file, ...current.recentFiles.filter((f) => f !== file)].slice(0, 10);
     }
 
     writeAtomicSecureFile(this.filePath, JSON.stringify(next, null, 2), 'utf-8');
+    return next;
+  }
+
+  updateWorkspace(workspaceDir, patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw createAppError('Workspace settings update must be a JSON object.', 400);
+    }
+    const { settingsPath } = this.resolveWorkspaceSettingsPath(workspaceDir);
+    const current = this.readWorkspace(workspaceDir);
+    const next = { ...current };
+
+    for (const key of TIERED_PREF_KEYS) {
+      if (key in patch) {
+        const validated = validatePreferenceValue(key, patch[key]);
+        if (validated === null || validated === undefined) {
+          delete next[key];
+        } else {
+          next[key] = validated;
+        }
+      }
+    }
+
+    writeAtomicSecureFile(settingsPath, JSON.stringify(next, null, 2), 'utf-8');
     return next;
   }
 }
@@ -1164,13 +1324,239 @@ export class StagedStore {
   }
 }
 
-export function listBrowseDirectory(dirPath, workspaceRoot) {
+export class DraftStore {
+  constructor(dataDir) {
+    this.dataDir = path.resolve(dataDir);
+    this.unboundDraftsDir = path.join(this.dataDir, 'drafts');
+  }
+
+  resolveScopeDir(workspaceDir = '') {
+    const rawWorkspace = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
+    if (rawWorkspace) {
+      const { workspaceDir: realWorkspace } = validateWorkspacePath(rawWorkspace);
+      const paintStudioDir = path.join(realWorkspace, '.paint-studio');
+      const draftsDir = path.join(paintStudioDir, 'drafts');
+      assertNoDanglingSymlinkInChain(draftsDir);
+      const realDraftsTarget = resolveWithDeepestExistingAncestor(draftsDir);
+      if (!realDraftsTarget.startsWith(realWorkspace + path.sep)) {
+        throw createAppError(
+          'Access denied: workspace drafts directory escapes the active workspace.',
+          403
+        );
+      }
+      return {
+        scope: 'workspace',
+        paintStudioDir,
+        draftsDir,
+        psdPath: path.join(draftsDir, 'unsaved.psd'),
+        metaPath: path.join(draftsDir, 'meta.json'),
+      };
+    }
+
+    return {
+      scope: 'unbound',
+      paintStudioDir: null,
+      draftsDir: this.unboundDraftsDir,
+      psdPath: path.join(this.unboundDraftsDir, 'unsaved.psd'),
+      metaPath: path.join(this.unboundDraftsDir, 'meta.json'),
+    };
+  }
+
+  _ensureWorkspaceGitignore(paintStudioDir) {
+    if (!paintStudioDir) return;
+    fs.mkdirSync(paintStudioDir, { recursive: true });
+    const gitignorePath = path.join(paintStudioDir, '.gitignore');
+    let existing = '';
+    try {
+      if (fs.existsSync(gitignorePath)) {
+        existing = fs.readFileSync(gitignorePath, 'utf-8');
+      }
+    } catch {
+      existing = '';
+    }
+    const lines = existing.split(/\r?\n/).map((line) => line.trim());
+    if (!lines.includes('drafts/') && !lines.includes('drafts')) {
+      const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
+      writeAtomicSecureFile(gitignorePath, `${prefix}drafts/\n`, 'utf-8');
+    }
+  }
+
+  inspect(workspaceDir = '') {
+    const loc = this.resolveScopeDir(workspaceDir);
+    if (!fs.existsSync(loc.psdPath)) {
+      return null;
+    }
+    assertNoDanglingSymlinkInChain(loc.psdPath);
+    let stat;
+    try {
+      stat = fs.statSync(loc.psdPath);
+    } catch {
+      return null;
+    }
+    if (!stat.isFile() || stat.size < 4) {
+      return null;
+    }
+
+    let parsedMeta = {};
+    if (fs.existsSync(loc.metaPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(loc.metaPath, 'utf-8'));
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsedMeta = raw;
+        }
+      } catch {
+        parsedMeta = {};
+      }
+    }
+
+    const documentName =
+      typeof parsedMeta.documentName === 'string' && parsedMeta.documentName.trim()
+        ? parsedMeta.documentName.trim().slice(0, 128)
+        : 'Untitled';
+    const updatedAt =
+      typeof parsedMeta.updatedAt === 'number' && Number.isFinite(parsedMeta.updatedAt)
+        ? parsedMeta.updatedAt
+        : Math.round(stat.mtimeMs);
+    const width =
+      typeof parsedMeta.width === 'number' && Number.isFinite(parsedMeta.width) && parsedMeta.width > 0
+        ? Math.round(parsedMeta.width)
+        : undefined;
+    const height =
+      typeof parsedMeta.height === 'number' && Number.isFinite(parsedMeta.height) && parsedMeta.height > 0
+        ? Math.round(parsedMeta.height)
+        : undefined;
+    const layerCount =
+      typeof parsedMeta.layerCount === 'number' &&
+      Number.isFinite(parsedMeta.layerCount) &&
+      parsedMeta.layerCount > 0
+        ? Math.round(parsedMeta.layerCount)
+        : undefined;
+
+    return {
+      scope: loc.scope,
+      documentName,
+      updatedAt,
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      ...(layerCount ? { layerCount } : {}),
+      size: stat.size,
+    };
+  }
+
+  write(buffer, meta = {}, workspaceDir = '') {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
+      throw createAppError('Cannot save empty or invalid draft payload.', 400);
+    }
+    if (buffer.length > MAX_STAGE_BYTES) {
+      throw createAppError(
+        `Draft payload exceeds maximum allowed size of ${MAX_STAGE_BYTES} bytes.`,
+        413
+      );
+    }
+    if (buffer.subarray(0, 4).toString('ascii') !== '8BPS') {
+      throw createAppError('Invalid draft format: expected PSD binary payload.', 400);
+    }
+
+    const loc = this.resolveScopeDir(workspaceDir);
+    if (loc.paintStudioDir) {
+      this._ensureWorkspaceGitignore(loc.paintStudioDir);
+    }
+    fs.mkdirSync(loc.draftsDir, { recursive: true });
+
+    const cleanMeta = {
+      scope: loc.scope,
+      documentName:
+        typeof meta.documentName === 'string' && meta.documentName.trim()
+          ? meta.documentName.trim().slice(0, 128)
+          : 'Untitled',
+      updatedAt: Date.now(),
+      ...(typeof meta.width === 'number' && Number.isFinite(meta.width) && meta.width > 0
+        ? { width: Math.round(meta.width) }
+        : {}),
+      ...(typeof meta.height === 'number' && Number.isFinite(meta.height) && meta.height > 0
+        ? { height: Math.round(meta.height) }
+        : {}),
+      ...(typeof meta.layerCount === 'number' &&
+      Number.isFinite(meta.layerCount) &&
+      meta.layerCount > 0
+        ? { layerCount: Math.round(meta.layerCount) }
+        : {}),
+      size: buffer.length,
+    };
+
+    writeAtomicSecureFile(loc.psdPath, buffer);
+    writeAtomicSecureFile(loc.metaPath, JSON.stringify(cleanMeta, null, 2), 'utf-8');
+    return cleanMeta;
+  }
+
+  read(workspaceDir = '') {
+    const loc = this.resolveScopeDir(workspaceDir);
+    if (!fs.existsSync(loc.psdPath)) {
+      throw createAppError('No unsaved draft found for this scope.', 404);
+    }
+    assertNoDanglingSymlinkInChain(loc.psdPath);
+    const realDraftsDir = fs.realpathSync(loc.draftsDir);
+    const realPsdPath = fs.realpathSync(loc.psdPath);
+    if (!realPsdPath.startsWith(realDraftsDir + path.sep)) {
+      throw createAppError('Access denied: draft path escapes drafts directory.', 403);
+    }
+    const buffer = fs.readFileSync(realPsdPath);
+    const meta = this.inspect(workspaceDir);
+    return {
+      buffer,
+      mimeType: MIME_TYPES['.psd'],
+      meta,
+    };
+  }
+
+  clear(workspaceDir = '') {
+    const loc = this.resolveScopeDir(workspaceDir);
+    let removed = false;
+    for (const target of [loc.psdPath, loc.metaPath]) {
+      try {
+        if (fs.existsSync(target)) {
+          fs.unlinkSync(target);
+          removed = true;
+        }
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
+    }
+    return { cleared: true, removed };
+  }
+}
+
+export function resolveHomeRoot(homeDir = os.homedir()) {
+  if (typeof homeDir !== 'string' || !homeDir.trim()) {
+    throw createAppError('Could not determine user home directory.', 500);
+  }
+  const resolved = path.resolve(homeDir.trim());
+  if (!fs.existsSync(resolved)) {
+    throw createAppError(`Home directory not found: "${resolved}"`, 404);
+  }
+  const realHome = fs.realpathSync(resolved);
+  if (isBlockedSystemPath(realHome, { rejectBareHome: false, homeDir: realHome })) {
+    throw createAppError(
+      `Access denied: home directory "${realHome}" is inside a protected system directory.`,
+      403
+    );
+  }
+  const stat = fs.statSync(realHome);
+  if (!stat.isDirectory()) {
+    throw createAppError(`Home path is not a directory: "${realHome}"`, 400);
+  }
+  return realHome;
+}
+
+export function listBrowseDirectory(dirPath, workspaceRoot, { allowHomeRoot = false } = {}) {
   if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) {
     throw createAppError('Workspace root is required to browse files.', 400);
   }
 
   const resolvedRoot = path.resolve(expandInputPath(workspaceRoot));
-  if (isBlockedSystemPath(resolvedRoot, { rejectBareHome: true })) {
+  if (isBlockedSystemPath(resolvedRoot, { rejectBareHome: !allowHomeRoot })) {
     throw createAppError(
       `Access denied: workspace root "${resolvedRoot}" is a protected system directory.`,
       403
@@ -1180,7 +1566,7 @@ export function listBrowseDirectory(dirPath, workspaceRoot) {
     throw createAppError(`Workspace directory not found: "${resolvedRoot}"`, 404);
   }
   const hardRootReal = fs.realpathSync(resolvedRoot);
-  if (isBlockedSystemPath(hardRootReal, { rejectBareHome: true })) {
+  if (isBlockedSystemPath(hardRootReal, { rejectBareHome: !allowHomeRoot })) {
     throw createAppError(
       `Access denied: workspace root "${hardRootReal}" is a protected system directory.`,
       403
@@ -1206,7 +1592,7 @@ export function listBrowseDirectory(dirPath, workspaceRoot) {
   const isWithinRealCeiling = (candidate) =>
     candidate === hardRootReal || candidate.startsWith(hardRootReal + path.sep);
 
-  if (!isWithinRealCeiling(realDir) || isBlockedSystemPath(realDir, { rejectBareHome: true })) {
+  if (!isWithinRealCeiling(realDir) || isBlockedSystemPath(realDir, { rejectBareHome: !allowHomeRoot })) {
     throw createAppError(
       `Access denied: resolved directory "${realDir}" is outside allowed filesystem roots.`,
       403

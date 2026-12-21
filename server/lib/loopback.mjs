@@ -25,6 +25,7 @@ import {
   createAppError,
   expandInputPath,
   isBlockedSystemPath,
+  resolveHomeRoot,
   resolveReadableFile,
   resolveWritableFile,
   validateSingleSegmentFilename,
@@ -55,10 +56,10 @@ function sendJson(res, statusCode, payload) {
 
 function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Paint-Studio-Token, X-Paint-Studio-Workspace, X-Filename, X-Directory, X-File-Path'
+    'Content-Type, Authorization, X-Paint-Studio-Token, X-Paint-Studio-Workspace, X-Filename, X-Directory, X-File-Path, X-Document-Name, X-Canvas-Width, X-Canvas-Height, X-Layer-Count'
   );
   res.setHeader('Access-Control-Max-Age', '600');
 }
@@ -151,6 +152,7 @@ function mapErrorStatus(err) {
 export async function startLoopbackServer({
   dataDir = null,
   stagedStore,
+  draftStore = null,
   logger,
   onStaged,
 }) {
@@ -249,16 +251,12 @@ export async function startLoopbackServer({
         return;
       }
 
-      // 2. GET /api/file?workspace=...&path=... — stream raw binary image/PSD strictly from [workspace, dataDir, stagedDir]
+      // 2. GET /api/file?[workspace=...]&path=... — stream raw binary image/PSD strictly from [workspace (or $HOME when unbound), dataDir, stagedDir]
       if (req.method === 'GET' && url.pathname === '/api/file') {
         const rawWorkspace = extractWorkspaceParam(req, url);
-        if (!rawWorkspace) {
-          throw createAppError(
-            'Missing required "workspace" parameter (query "?workspace=" or header "X-Paint-Studio-Workspace").',
-            400
-          );
-        }
-        const { workspaceDir } = validateWorkspacePath(rawWorkspace);
+        const workspaceDir = rawWorkspace
+          ? validateWorkspacePath(rawWorkspace).workspaceDir
+          : resolveHomeRoot();
 
         const rawPath = url.searchParams.get('path') || '';
         if (!rawPath.trim()) {
@@ -269,6 +267,7 @@ export async function startLoopbackServer({
         const readable = resolveReadableFile(rawPath, {
           workspaceDir,
           extraAllowedDirs,
+          allowHomeRoot: !rawWorkspace,
         });
 
         const headers = {
@@ -285,16 +284,12 @@ export async function startLoopbackServer({
         return;
       }
 
-      // 3. POST /api/save — write raw binary image/PSD strictly inside workspaceDir (never dataDir/stagedDir)
+      // 3. POST /api/save — write raw binary image/PSD strictly inside workspaceDir (or $HOME when unbound; never dataDir/stagedDir)
       if (req.method === 'POST' && url.pathname === '/api/save') {
         const rawWorkspace = extractWorkspaceParam(req, url);
-        if (!rawWorkspace) {
-          throw createAppError(
-            'Missing required "workspace" parameter (query "?workspace=" or header "X-Paint-Studio-Workspace").',
-            400
-          );
-        }
-        const { workspaceDir } = validateWorkspacePath(rawWorkspace);
+        const workspaceDir = rawWorkspace
+          ? validateWorkspacePath(rawWorkspace).workspaceDir
+          : resolveHomeRoot();
 
         const homeDir = os.homedir();
         const rawDirHeader =
@@ -330,7 +325,10 @@ export async function startLoopbackServer({
           );
         }
 
-        const writable = resolveWritableFile(rawTargetPath, { workspaceDir });
+        const writable = resolveWritableFile(rawTargetPath, {
+          workspaceDir,
+          allowHomeRoot: !rawWorkspace,
+        });
 
         const body = await readRawBody(req, MAX_STAGE_BYTES);
         if (body.length === 0) {
@@ -368,6 +366,51 @@ export async function startLoopbackServer({
           size: body.length,
         });
         return;
+      }
+
+      // 4. Scoped unsaved draft endpoints (/api/drafts/current): strictly isolated per workspace or unbound home
+      if (url.pathname === '/api/drafts/current' && draftStore) {
+        const rawWorkspace = extractWorkspaceParam(req, url);
+
+        if (req.method === 'GET') {
+          const draft = draftStore.read(rawWorkspace);
+          res.writeHead(200, {
+            'Content-Type': draft.mimeType,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(draft.buffer);
+          return;
+        }
+
+        if (req.method === 'POST') {
+          const body = await readRawBody(req, MAX_STAGE_BYTES);
+          const rawDocName =
+            typeof req.headers['x-document-name'] === 'string'
+              ? safeDecodeURIComponent(req.headers['x-document-name'], 'X-Document-Name')
+              : '';
+          const width = Number(req.headers['x-canvas-width']);
+          const height = Number(req.headers['x-canvas-height']);
+          const layerCount = Number(req.headers['x-layer-count']);
+          const savedMeta = draftStore.write(
+            body,
+            {
+              documentName: rawDocName || 'Untitled',
+              width: Number.isFinite(width) ? width : undefined,
+              height: Number.isFinite(height) ? height : undefined,
+              layerCount: Number.isFinite(layerCount) ? layerCount : undefined,
+            },
+            rawWorkspace
+          );
+          sendJson(res, 200, { success: true, draft: savedMeta });
+          return;
+        }
+
+        if (req.method === 'DELETE') {
+          const cleared = draftStore.clear(rawWorkspace);
+          sendJson(res, 200, cleared);
+          return;
+        }
       }
 
       sendJson(res, 404, { error: `Unknown endpoint: ${url.pathname}`, statusCode: 404 });

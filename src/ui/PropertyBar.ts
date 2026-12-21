@@ -27,7 +27,7 @@ import { installToolbarFocusgroupFallback, upgradeToolbarTooltips } from './a11y
 export class PropertyBar {
   private engine: CanvasEngine;
   private container: HTMLElement;
-  private onToggleAiRefine: (() => boolean) | null = null;
+  private onToggleAiRefine: (() => boolean | Promise<boolean>) | null = null;
   private onPasteTrigger: (() => void | Promise<void>) | null = null;
 
   private sizeLabel: HTMLElement | null = null;
@@ -35,6 +35,7 @@ export class PropertyBar {
   private sizeValueLabel: HTMLElement | null = null;
   private opacitySlider: HTMLInputElement | null = null;
   private opacityValueLabel: HTMLElement | null = null;
+  private strokeControlsGroup: HTMLElement | null = null;
   private shapeOptionsContainer: HTMLElement | null = null;
   private selectionOptionsContainer: HTMLElement | null = null;
   private dragOptionsContainer: HTMLElement | null = null;
@@ -44,7 +45,7 @@ export class PropertyBar {
     engine: CanvasEngine,
     container: HTMLElement,
     options: {
-      onToggleAiRefine?: () => boolean;
+      onToggleAiRefine?: () => boolean | Promise<boolean>;
       onPasteTrigger?: () => void | Promise<void>;
     } = {}
   ) {
@@ -67,33 +68,35 @@ export class PropertyBar {
   private render(): void {
     this.container.innerHTML = `
       <div class="property-bar-inner" role="toolbar" focusgroup="toolbar wrap" aria-label="Tool properties">
-        <div class="prop-group" title="Tool size">
-          <span class="prop-label" id="prop-size-label">Size</span>
-          <input type="range" id="prop-brush-size" min="1" max="100" class="range-slider range-sm" aria-label="Tool size" />
-          <span id="prop-brush-size-val" class="prop-value-pill"></span>
-        </div>
+        <div id="prop-stroke-controls" class="prop-stroke-controls">
+          <div class="prop-group" title="Tool size">
+            <span class="prop-label" id="prop-size-label">Size</span>
+            <input type="range" id="prop-brush-size" min="1" max="100" class="range-slider range-sm" aria-label="Tool size" />
+            <span id="prop-brush-size-val" class="prop-value-pill"></span>
+          </div>
 
-        <span class="h-sep" role="separator" aria-orientation="vertical"></span>
+          <span class="h-sep" role="separator" aria-orientation="vertical"></span>
 
-        <div class="prop-group" title="Tool opacity">
-          <span class="prop-label">Opacity</span>
-          <input type="range" id="prop-brush-opacity" min="1" max="100" class="range-slider range-xs" aria-label="Tool opacity" />
-          <span id="prop-brush-opacity-val" class="prop-value-pill"></span>
-        </div>
+          <div class="prop-group" title="Tool opacity">
+            <span class="prop-label">Opacity</span>
+            <input type="range" id="prop-brush-opacity" min="1" max="100" class="range-slider range-xs" aria-label="Tool opacity" />
+            <span id="prop-brush-opacity-val" class="prop-value-pill"></span>
+          </div>
 
-        <span class="h-sep" role="separator" aria-orientation="vertical"></span>
+          <span class="h-sep" role="separator" aria-orientation="vertical"></span>
 
-        <div class="prop-quick-palette" role="group" aria-label="Quick colors">
-          <button type="button" class="palette-dot" style="background:#09090b;" data-color="#09090b" title="Black" aria-label="Select Black"></button>
-          <button type="button" class="palette-dot" style="background:#ffffff;" data-color="#ffffff" title="White" aria-label="Select White"></button>
-          <button type="button" class="palette-dot" style="background:#ef4444;" data-color="#ef4444" title="Red" aria-label="Select Red"></button>
-          <button type="button" class="palette-dot" style="background:#f97316;" data-color="#f97316" title="Orange" aria-label="Select Orange"></button>
-          <button type="button" class="palette-dot" style="background:#22c55e;" data-color="#22c55e" title="Green" aria-label="Select Green"></button>
-          <button type="button" class="palette-dot" style="background:#3b82f6;" data-color="#3b82f6" title="Blue" aria-label="Select Blue"></button>
-          <button type="button" class="palette-dot palette-dot-extra" style="background:#eab308;" data-color="#eab308" title="Yellow" aria-label="Select Yellow"></button>
-          <button type="button" class="palette-dot palette-dot-extra" style="background:#06b6d4;" data-color="#06b6d4" title="Cyan" aria-label="Select Cyan"></button>
-          <button type="button" class="palette-dot palette-dot-extra" style="background:#8b5cf6;" data-color="#8b5cf6" title="Purple" aria-label="Select Purple"></button>
-          <button type="button" class="palette-dot palette-dot-extra" style="background:#ec4899;" data-color="#ec4899" title="Pink" aria-label="Select Pink"></button>
+          <div class="prop-quick-palette" role="group" aria-label="Quick colors">
+            <button type="button" class="palette-dot" style="background:#09090b;" data-color="#09090b" title="Black" aria-label="Select Black"></button>
+            <button type="button" class="palette-dot" style="background:#ffffff;" data-color="#ffffff" title="White" aria-label="Select White"></button>
+            <button type="button" class="palette-dot" style="background:#ef4444;" data-color="#ef4444" title="Red" aria-label="Select Red"></button>
+            <button type="button" class="palette-dot" style="background:#f97316;" data-color="#f97316" title="Orange" aria-label="Select Orange"></button>
+            <button type="button" class="palette-dot" style="background:#22c55e;" data-color="#22c55e" title="Green" aria-label="Select Green"></button>
+            <button type="button" class="palette-dot" style="background:#3b82f6;" data-color="#3b82f6" title="Blue" aria-label="Select Blue"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#eab308;" data-color="#eab308" title="Yellow" aria-label="Select Yellow"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#06b6d4;" data-color="#06b6d4" title="Cyan" aria-label="Select Cyan"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#8b5cf6;" data-color="#8b5cf6" title="Purple" aria-label="Select Purple"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#ec4899;" data-color="#ec4899" title="Pink" aria-label="Select Pink"></button>
+          </div>
         </div>
 
         <div id="prop-shape-options" class="prop-context-group" style="display: none;">
@@ -104,20 +107,18 @@ export class PropertyBar {
           </label>
         </div>
 
-        <div id="prop-selection-options" class="prop-context-group" style="display: none;">
-          <span class="h-sep" role="separator" aria-orientation="vertical"></span>
-          <button type="button" id="prop-sel-cut" class="btn btn-xs btn-outline" title="Cut selection (⌘X)" aria-label="Cut selection">Cut</button>
-          <button type="button" id="prop-sel-copy" class="btn btn-xs btn-outline" title="Copy selection (⌘C)" aria-label="Copy selection">Copy</button>
-          <button type="button" id="prop-sel-paste" class="btn btn-xs btn-outline" title="Paste (⌘V)" aria-label="Paste selection">Paste</button>
-          <button type="button" id="prop-sel-delete" class="btn btn-xs btn-outline" title="Clear pixels (⌫)" aria-label="Clear selection">Clear</button>
+        <div id="prop-selection-options" class="prop-context-group prop-selection-group" style="display: none;" role="group" aria-label="Selection actions">
+          <button type="button" id="prop-sel-cut" class="btn btn-xs btn-outline prop-action-btn" title="Cut selection (⌘X)" aria-label="Cut selection" data-tip="Cut selection" data-kbd="⌘X" data-axis="block-end">${ICONS.scissors}<span>Cut</span></button>
+          <button type="button" id="prop-sel-copy" class="btn btn-xs btn-outline prop-action-btn" title="Copy selection (⌘C)" aria-label="Copy selection" data-tip="Copy selection" data-kbd="⌘C" data-axis="block-end">${ICONS.copy}<span>Copy</span></button>
+          <button type="button" id="prop-sel-paste" class="btn btn-xs btn-outline prop-action-btn" title="Paste (⌘V)" aria-label="Paste selection" data-tip="Paste" data-kbd="⌘V" data-axis="block-end">${ICONS.clipboard}<span>Paste</span></button>
+          <button type="button" id="prop-sel-delete" class="btn btn-xs btn-outline prop-action-btn" title="Clear pixels (⌫)" aria-label="Clear selection" data-tip="Clear selection" data-kbd="⌫" data-axis="block-end">${ICONS.trash}<span>Clear</span></button>
           <button type="button" id="prop-sel-deselect" class="icon-btn" title="Deselect (Esc)" aria-label="Deselect" data-tip="Deselect" data-kbd="Esc" data-axis="block-end">${ICONS.close}</button>
         </div>
 
         <div id="prop-drag-options" class="prop-context-group" style="display: none;">
-          <span class="h-sep" role="separator" aria-orientation="vertical"></span>
-          <button type="button" id="prop-drag-recenter" class="btn btn-xs btn-outline" title="Fit canvas to viewport (⌘9)" aria-label="Fit view">
+          <button type="button" id="prop-drag-recenter" class="btn btn-xs btn-outline prop-action-btn" title="Fit canvas to viewport (⌘9)" aria-label="Fit view">
             ${ICONS.fitView}
-            <span>Fit</span>
+            <span>Fit View</span>
           </button>
         </div>
       </div>
@@ -129,9 +130,9 @@ export class PropertyBar {
           class="icon-btn"
           aria-pressed="false"
           aria-controls="ai-refine-bar"
-          aria-label="Local Gemini Refine (R)"
-          title="Local Gemini Refine (R)"
-          data-tip="Local Gemini Refine"
+          aria-label="Gemini Refine (R)"
+          title="Gemini Refine (R)"
+          data-tip="Gemini Refine"
           data-kbd="R"
           data-axis="block-end"
         >${ICONS.aiWand}</button>
@@ -143,6 +144,7 @@ export class PropertyBar {
     this.sizeValueLabel = this.container.querySelector('#prop-brush-size-val');
     this.opacitySlider = this.container.querySelector('#prop-brush-opacity');
     this.opacityValueLabel = this.container.querySelector('#prop-brush-opacity-val');
+    this.strokeControlsGroup = this.container.querySelector('#prop-stroke-controls');
     this.shapeOptionsContainer = this.container.querySelector('#prop-shape-options');
     this.selectionOptionsContainer = this.container.querySelector('#prop-selection-options');
     this.dragOptionsContainer = this.container.querySelector('#prop-drag-options');
@@ -231,8 +233,9 @@ export class PropertyBar {
 
     this.aiRefineToggleBtn?.addEventListener('click', () => {
       if (this.onToggleAiRefine) {
-        const expanded = this.onToggleAiRefine();
-        this.setAiRefineExpanded(expanded);
+        void Promise.resolve(this.onToggleAiRefine()).then((expanded) => {
+          this.setAiRefineExpanded(Boolean(expanded));
+        });
       }
     });
 
@@ -295,6 +298,10 @@ export class PropertyBar {
       const pct = Math.round(this.engine.brushOpacity * 100);
       this.opacitySlider.value = String(pct);
       this.opacityValueLabel.textContent = `${pct}%`;
+    }
+
+    if (this.strokeControlsGroup) {
+      this.strokeControlsGroup.style.display = isSelection || isDrag ? 'none' : 'inline-flex';
     }
 
     if (this.shapeOptionsContainer) {

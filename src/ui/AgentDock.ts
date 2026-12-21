@@ -24,20 +24,24 @@ import {
   getHostCapabilities,
   sendChatMessage,
   stageBinary,
+  type ChatAttachmentItem,
   type WorktreeInfo,
 } from '../utils/api.ts';
 import {
   canvasToBlob,
   formatAgentArtworkMessage,
+  formatAgentMultiLayerMessage,
   getSelectionCompositeCanvas,
+  makeLayerStagedFilename,
   makeStagedCanvasFilename,
+  type StagedLayerRef,
 } from '../utils/imageIO.ts';
 import { ICONS } from './icons.ts';
 import { isImeComposing } from './Modal.ts';
 import { NotificationManager } from './Notification.ts';
 import { announceStudioStatus, upgradeToolbarTooltips } from './a11y.ts';
 
-export type AgentDockTarget = 'canvas' | 'selection';
+export type AgentDockTarget = 'canvas' | 'selection' | 'layers';
 
 export interface AgentDockDeps {
   getCapabilities?: () => ReturnType<typeof getHostCapabilities>;
@@ -50,12 +54,13 @@ export interface AgentDockDeps {
 }
 
 /**
- * Zone 4: Unified Bottom Agent Dock (EXCLUSIVE to the Main Coding Agent).
+ * Zone 4: Unified Bottom Agent Dock (Host AI handoff).
  *
  * Strict handoff rules:
+ * - Supports full Canvas PNG, cropped Selection PNG, or multi-layer PNG batch via `[Layers]` pill.
  * - Attach (`updateModelContext`) queues passive context + shows Attached Banner.
  * - Clear calls `updateModelContext({ content: [] })` and hides the banner.
- * - Send (`sendMessage`) fires an immediate agent turn and NEVER calls
+ * - Send (`sendMessage`) fires an immediate Host AI turn and NEVER calls
  *   `updateModelContext`, preserving any previously attached pills.
  */
 export class AgentDock {
@@ -65,12 +70,15 @@ export class AgentDock {
 
   private activeTarget: AgentDockTarget = 'canvas';
   private activeSelection: SelectionRect | null = null;
+  private selectedLayerIds = new Set<string>();
+  private layersPopoverOpen = false;
   private attachedLabel: string | null = null;
   private isSubmitting = false;
 
   private attachedBannerEl: HTMLElement | null = null;
   private attachedLabelEl: HTMLElement | null = null;
   private trayEl: HTMLElement | null = null;
+  private layersPopoverEl: HTMLElement | null = null;
   private inputEl: HTMLTextAreaElement | null = null;
   private attachBtn: HTMLButtonElement | null = null;
   private sendBtn: HTMLButtonElement | null = null;
@@ -90,6 +98,8 @@ export class AgentDock {
 
   private render(): void {
     this.container.innerHTML = `
+      <div id="dock-layers-popover" class="dock-layers-popover" role="dialog" aria-label="Select layers to send" hidden></div>
+
       <div id="dock-attached-banner" class="attached-banner" hidden>
         <div class="attached-banner-info">
           <span class="attached-banner-icon">${ICONS.attach}</span>
@@ -101,7 +111,7 @@ export class AgentDock {
       <div id="dock-context-tray" class="dock-context-tray" role="toolbar" aria-label="Staged agent context"></div>
 
       <div class="dock-composer-row">
-        <label for="agent-dock-input" class="visually-hidden">Note for coding agent</label>
+        <label for="agent-dock-input" class="visually-hidden">Note for Host AI</label>
         <textarea
           id="agent-dock-input"
           class="dock-textarea"
@@ -125,9 +135,9 @@ export class AgentDock {
           type="button"
           id="dock-send-btn"
           class="btn-dock-send"
-          title="Send to coding agent (⌘↵)"
-          aria-label="Send to coding agent (⌘↵)"
-          data-tip="Send to coding agent"
+          title="Send to Host AI (⌘↵)"
+          aria-label="Send to Host AI (⌘↵)"
+          data-tip="Send to Host AI"
           data-kbd="⌘↵"
           data-axis="block-start"
         >
@@ -137,6 +147,7 @@ export class AgentDock {
       </div>
     `;
 
+    this.layersPopoverEl = this.container.querySelector('#dock-layers-popover');
     this.attachedBannerEl = this.container.querySelector('#dock-attached-banner');
     this.attachedLabelEl = this.container.querySelector('#dock-attached-label');
     this.trayEl = this.container.querySelector('#dock-context-tray');
@@ -174,19 +185,202 @@ export class AgentDock {
       }
     });
 
+    // Light-dismiss layers popover on outside click or Escape
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('pointerdown', (e) => {
+        if (!this.layersPopoverOpen) return;
+        const target = e.target as Node | null;
+        if (!target) return;
+        if (this.layersPopoverEl?.contains(target)) return;
+        const layersChip = this.trayEl?.querySelector('#dock-chip-layers');
+        if (layersChip?.contains(target)) return;
+        this.closeLayersPopover();
+      });
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Escape' && this.layersPopoverOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeLayersPopover();
+        }
+      });
+    }
+
     this.engine.addHistoryChangeListener(() => {
       this.refreshChips();
     });
     this.engine.addLayerChangeListener(() => {
+      this.pruneSelectedLayers();
       this.refreshChips();
+      if (this.layersPopoverOpen) {
+        this.renderLayersPopover();
+      }
     });
     this.engine.addSelectionChangeListener((rect) => {
       this.activeSelection = rect && rect.width >= 2 && rect.height >= 2 ? { ...rect } : null;
       if (!this.activeSelection && this.activeTarget === 'selection') {
-        this.activeTarget = 'canvas';
+        this.activeTarget = this.selectedLayerIds.size > 0 ? 'layers' : 'canvas';
       }
       this.refreshChips();
     });
+  }
+
+  private pruneSelectedLayers(): void {
+    const layers = Array.isArray(this.engine.layers) ? this.engine.layers : [];
+    const validIds = new Set(layers.map((l) => l.id));
+    for (const id of [...this.selectedLayerIds]) {
+      if (!validIds.has(id)) {
+        this.selectedLayerIds.delete(id);
+      }
+    }
+    if (this.selectedLayerIds.size === 0 && this.activeTarget === 'layers') {
+      this.activeTarget = 'canvas';
+    }
+  }
+
+  private closeLayersPopover(): void {
+    this.layersPopoverOpen = false;
+    if (this.layersPopoverEl) {
+      this.layersPopoverEl.hidden = true;
+    }
+    this.refreshChips();
+  }
+
+  private toggleLayersPopover(): void {
+    this.layersPopoverOpen = !this.layersPopoverOpen;
+    if (this.layersPopoverEl) {
+      this.layersPopoverEl.hidden = !this.layersPopoverOpen;
+    }
+    if (this.layersPopoverOpen) {
+      this.renderLayersPopover();
+    }
+    this.refreshChips();
+  }
+
+  private renderLayersPopover(): void {
+    if (!this.layersPopoverEl) return;
+    this.pruneSelectedLayers();
+    const layers = this.engine.layers;
+    this.layersPopoverEl.textContent = '';
+
+    const header = document.createElement('div');
+    header.className = 'dock-layers-header';
+
+    const title = document.createElement('span');
+    title.className = 'dock-layers-title';
+    title.textContent = `Send individual layers (${this.selectedLayerIds.size}/${layers.length})`;
+    header.appendChild(title);
+
+    const actions = document.createElement('div');
+    actions.className = 'dock-layers-actions';
+
+    const allBtn = document.createElement('button');
+    allBtn.type = 'button';
+    allBtn.className = 'btn btn-xs btn-ghost';
+    allBtn.textContent = 'All';
+    allBtn.addEventListener('click', () => {
+      for (const layer of this.engine.layers) {
+        this.selectedLayerIds.add(layer.id);
+      }
+      if (this.selectedLayerIds.size > 0) {
+        this.activeTarget = 'layers';
+      }
+      this.renderLayersPopover();
+      this.refreshChips();
+    });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'btn btn-xs btn-ghost';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', () => {
+      this.selectedLayerIds.clear();
+      if (this.activeTarget === 'layers') {
+        this.activeTarget = 'canvas';
+      }
+      this.renderLayersPopover();
+      this.refreshChips();
+    });
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'icon-btn';
+    closeBtn.setAttribute('aria-label', 'Close layers picker');
+    closeBtn.innerHTML = ICONS.close;
+    closeBtn.addEventListener('click', () => {
+      this.closeLayersPopover();
+    });
+
+    actions.appendChild(allBtn);
+    actions.appendChild(clearBtn);
+    actions.appendChild(closeBtn);
+    header.appendChild(actions);
+    this.layersPopoverEl.appendChild(header);
+
+    const list = document.createElement('div');
+    list.className = 'dock-layers-list';
+
+    // Top-to-bottom visual order (matching LayerPanel)
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const layer = layers[i];
+      const row = document.createElement('label');
+      row.className = 'dock-layer-row';
+
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'dock-layer-checkbox';
+      cb.checked = this.selectedLayerIds.has(layer.id);
+      cb.setAttribute('data-layer-id', layer.id);
+      cb.addEventListener('change', () => {
+        if (cb.checked) {
+          this.selectedLayerIds.add(layer.id);
+          this.activeTarget = 'layers';
+        } else {
+          this.selectedLayerIds.delete(layer.id);
+          if (this.selectedLayerIds.size === 0 && this.activeTarget === 'layers') {
+            this.activeTarget = 'canvas';
+          }
+        }
+        title.textContent = `Send individual layers (${this.selectedLayerIds.size}/${this.engine.layers.length})`;
+        this.refreshChips();
+      });
+
+      const thumb = document.createElement('canvas');
+      thumb.className = 'dock-layer-thumb';
+      thumb.width = 24;
+      thumb.height = 18;
+      const tCtx = thumb.getContext?.('2d');
+      if (tCtx && layer.canvas) {
+        try {
+          tCtx.clearRect(0, 0, thumb.width, thumb.height);
+          tCtx.drawImage(layer.canvas, 0, 0, thumb.width, thumb.height);
+        } catch {
+          // Skip in mock DOMs
+        }
+      }
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'dock-layer-name';
+      nameSpan.textContent = layer.name;
+      nameSpan.title = layer.name;
+
+      row.appendChild(cb);
+      row.appendChild(thumb);
+      row.appendChild(nameSpan);
+
+      if (!layer.visible) {
+        const hiddenBadge = document.createElement('span');
+        hiddenBadge.className = 'dock-layer-hidden-badge';
+        hiddenBadge.textContent = 'Hidden';
+        row.appendChild(hiddenBadge);
+      }
+
+      list.appendChild(row);
+    }
+
+    this.layersPopoverEl.appendChild(list);
   }
 
   public syncCapabilities(): void {
@@ -212,6 +406,7 @@ export class AgentDock {
 
   public refreshChips(): void {
     if (!this.trayEl) return;
+    this.pruneSelectedLayers();
     this.trayEl.textContent = '';
 
     // 1. Live Canvas chip with 20x14 live thumbnail
@@ -235,11 +430,33 @@ export class AgentDock {
     canvasChip.appendChild(canvasLabel);
     canvasChip.addEventListener('click', () => {
       this.activeTarget = 'canvas';
-      this.refreshChips();
+      this.closeLayersPopover();
     });
     this.trayEl.appendChild(canvasChip);
 
-    // 2. Optional Selection chip (only when an active marquee exists)
+    // 2. Compact [Layers] multi-layer picker chip
+    const layersChip = document.createElement('button');
+    layersChip.type = 'button';
+    layersChip.id = 'dock-chip-layers';
+    layersChip.className = 'm3-chip';
+    const selectedCount = this.selectedLayerIds.size;
+    layersChip.setAttribute(
+      'aria-pressed',
+      String(this.activeTarget === 'layers' && selectedCount > 0)
+    );
+    layersChip.setAttribute('aria-expanded', String(this.layersPopoverOpen));
+    layersChip.setAttribute('aria-controls', 'dock-layers-popover');
+    layersChip.title = 'Select individual layers to attach or send together';
+    layersChip.innerHTML = ICONS.layers;
+    const layersLabel = document.createElement('span');
+    layersLabel.textContent = selectedCount > 0 ? `Layers (${selectedCount})` : 'Layers';
+    layersChip.appendChild(layersLabel);
+    layersChip.addEventListener('click', () => {
+      this.toggleLayersPopover();
+    });
+    this.trayEl.appendChild(layersChip);
+
+    // 3. Optional Selection chip (only when an active marquee exists)
     const sel = this.activeSelection ?? this.engine.getActiveSelection();
     if (sel && sel.width >= 2 && sel.height >= 2) {
       const selChip = document.createElement('button');
@@ -254,7 +471,7 @@ export class AgentDock {
       selChip.appendChild(selLabel);
       selChip.addEventListener('click', () => {
         this.activeTarget = this.activeTarget === 'selection' ? 'canvas' : 'selection';
-        this.refreshChips();
+        this.closeLayersPopover();
       });
       this.trayEl.appendChild(selChip);
     }
@@ -304,12 +521,76 @@ export class AgentDock {
 
     this.isSubmitting = true;
     this.setButtonsDisabled(true);
+    this.closeLayersPopover();
 
     try {
       const note = this.inputEl?.value.trim() || undefined;
-      const activeSel = this.activeTarget === 'selection'
-        ? (this.activeSelection ?? this.engine.getActiveSelection())
-        : null;
+      const docName = this.deps.getDocumentName?.() ?? null;
+      const worktree = (this.deps.getWorktree ?? getActiveWorktree)();
+      const stageFn = this.deps.stagePng ?? stageBinary;
+
+      // Multi-layer batch mode when layers are explicitly selected
+      if (this.activeTarget === 'layers' && this.selectedLayerIds.size > 0) {
+        const chosenLayers = this.engine.layers.filter((l) => this.selectedLayerIds.has(l.id));
+        if (chosenLayers.length > 0) {
+          const stagedRefs: StagedLayerRef[] = [];
+          const attachmentItems: ChatAttachmentItem[] = [];
+
+          for (let i = 0; i < chosenLayers.length; i++) {
+            const layer = chosenLayers[i];
+            const filename = makeLayerStagedFilename(docName, layer.name, i);
+            const pngBlob = await canvasToBlob(layer.canvas, 'image/png');
+            const staged = await stageFn(pngBlob, filename, 'image/png');
+            stagedRefs.push({
+              layerName: layer.name,
+              filePath: staged.filePath,
+              resourceUri: staged.resourceUri,
+              width: layer.canvas.width,
+              height: layer.canvas.height,
+            });
+            attachmentItems.push({
+              imageBlob: pngBlob,
+              mimeType: staged.mimeType,
+              resourceLink: {
+                uri: staged.resourceUri,
+                name: staged.filename,
+                mimeType: staged.mimeType,
+                description: `Paint Studio Layer "${layer.name}" PNG (${layer.canvas.width}x${layer.canvas.height})`,
+              },
+            });
+          }
+
+          const envelope = formatAgentMultiLayerMessage({
+            layers: stagedRefs,
+            comment: note,
+            worktree,
+          });
+
+          const countLabel = `${chosenLayers.length} layer${chosenLayers.length === 1 ? '' : 's'}`;
+          if (action === 'attach') {
+            const attachFn = this.deps.attachContext ?? attachToModelContext;
+            await attachFn({
+              text: envelope,
+              items: attachmentItems,
+            });
+            this.attachedLabel = `${countLabel} PNG`;
+            this.renderAttachedBanner();
+            if (this.inputEl) this.inputEl.value = '';
+            NotificationManager.success(`Attached ${countLabel} to next message.`);
+          } else {
+            const sendFn = this.deps.sendMessage ?? sendChatMessage;
+            await sendFn(envelope, { items: attachmentItems });
+            if (this.inputEl) this.inputEl.value = '';
+            NotificationManager.success(`Sent ${countLabel} to chat.`);
+          }
+          return;
+        }
+      }
+
+      const activeSel =
+        this.activeTarget === 'selection'
+          ? (this.activeSelection ?? this.engine.getActiveSelection())
+          : null;
       const isSelection = Boolean(activeSel && activeSel.width >= 2 && activeSel.height >= 2);
 
       let exportCanvas: HTMLCanvasElement;
@@ -326,15 +607,12 @@ export class AgentDock {
         height = this.engine.height;
       }
 
-      const docName = this.deps.getDocumentName?.() ?? null;
       const pngFilename = makeStagedCanvasFilename(
         isSelection && docName ? `${docName}-selection` : docName
       );
       const pngBlob = await canvasToBlob(exportCanvas, 'image/png');
-      const stageFn = this.deps.stagePng ?? stageBinary;
       const staged = await stageFn(pngBlob, pngFilename, 'image/png');
 
-      const worktree = (this.deps.getWorktree ?? getActiveWorktree)();
       const envelope = formatAgentArtworkMessage({
         filePath: staged.filePath,
         resourceUri: staged.resourceUri,

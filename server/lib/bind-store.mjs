@@ -23,6 +23,9 @@ const MIN_WAIT_TIMEOUT_MS = 500;
 const MAX_WAIT_TIMEOUT_MS = 15_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 12_000;
 
+export const DEFAULT_BIND_REJECT_REASON =
+  'No active workspace is attached to this conversation. Open a project folder or continue in unbound mode.';
+
 export function isValidBindToken(token) {
   return typeof token === 'string' && BIND_TOKEN_RE.test(token);
 }
@@ -72,7 +75,7 @@ export class WorkspaceBindStore {
     if (pending) {
       this.waiters.delete(token);
       clearTimeout(pending.timer);
-      pending.resolve({ bound: true, payload });
+      pending.resolve({ bound: true, rejected: false, reason: null, payload });
       return { delivered: true };
     }
 
@@ -81,7 +84,51 @@ export class WorkspaceBindStore {
     }
 
     this.fulfilled.set(token, {
+      rejected: false,
+      reason: null,
       payload,
+      expiresAt: now + this.ttlMs,
+    });
+    return { delivered: false };
+  }
+
+  reject(token, reason = DEFAULT_BIND_REJECT_REASON) {
+    if (!isValidBindToken(token)) {
+      throw createAppError(
+        'Invalid bind_token: must be 24 to 64 URL-safe characters ([A-Za-z0-9_-]).',
+        400
+      );
+    }
+
+    const normalizedReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 500)
+        : DEFAULT_BIND_REJECT_REASON;
+
+    const now = Date.now();
+    this._evictExpired(now);
+
+    const pending = this.waiters.get(token);
+    if (pending) {
+      this.waiters.delete(token);
+      clearTimeout(pending.timer);
+      pending.resolve({
+        bound: false,
+        rejected: true,
+        reason: normalizedReason,
+        payload: null,
+      });
+      return { delivered: true };
+    }
+
+    if (!this.fulfilled.has(token) && this.fulfilled.size >= this.maxSlots) {
+      this._evictEarliestExpiring();
+    }
+
+    this.fulfilled.set(token, {
+      rejected: true,
+      reason: normalizedReason,
+      payload: null,
       expiresAt: now + this.ttlMs,
     });
     return { delivered: false };
@@ -111,7 +158,20 @@ export class WorkspaceBindStore {
     if (existing) {
       this.fulfilled.delete(token);
       if (existing.expiresAt > now) {
-        return Promise.resolve({ bound: true, payload: existing.payload });
+        if (existing.rejected) {
+          return Promise.resolve({
+            bound: false,
+            rejected: true,
+            reason: existing.reason,
+            payload: null,
+          });
+        }
+        return Promise.resolve({
+          bound: true,
+          rejected: false,
+          reason: null,
+          payload: existing.payload,
+        });
       }
     }
 
@@ -119,13 +179,13 @@ export class WorkspaceBindStore {
     if (priorWaiter) {
       this.waiters.delete(token);
       clearTimeout(priorWaiter.timer);
-      priorWaiter.resolve({ bound: false, payload: null });
+      priorWaiter.resolve({ bound: false, rejected: false, reason: null, payload: null });
     }
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.waiters.delete(token);
-        resolve({ bound: false, payload: null });
+        resolve({ bound: false, rejected: false, reason: null, payload: null });
       }, clampedTimeout);
       this.waiters.set(token, { resolve, timer });
     });
@@ -134,7 +194,7 @@ export class WorkspaceBindStore {
   clear() {
     for (const waiter of this.waiters.values()) {
       clearTimeout(waiter.timer);
-      waiter.resolve({ bound: false, payload: null });
+      waiter.resolve({ bound: false, rejected: false, reason: null, payload: null });
     }
     this.waiters.clear();
     this.fulfilled.clear();

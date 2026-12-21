@@ -124,11 +124,14 @@ export class CanvasEngine {
     this.activeTool = defaultBrush;
 
     this.setupDOM();
-    this.initDefaultDocument();
+    this.initDefaultDocument('white');
     this.bindEvents();
 
     requestAnimationFrame(() => {
       this.fitToViewport();
+      requestAnimationFrame(() => {
+        this.render();
+      });
     });
   }
 
@@ -254,10 +257,14 @@ export class CanvasEngine {
     this.notifyZoomChange();
   }
 
-  public initDefaultDocument(): void {
+  public initDefaultDocument(background: 'white' | 'transparent' = 'white'): void {
     this.layers = [];
     const baseLayer = new Layer(this.width, this.height, 'Layer 1');
-    baseLayer.fill('#FFFFFF');
+    if (background === 'white') {
+      baseLayer.fill('#FFFFFF');
+    } else {
+      baseLayer.clear();
+    }
     this.layers.push(baseLayer);
 
     this.activeLayerIndex = 0;
@@ -477,6 +484,9 @@ export class CanvasEngine {
     this.panY = Math.round((rect.height - this.height * this.zoom) / 2);
 
     this.applyTransform();
+    // Repaint display canvas after viewport fit so Electron/Chromium webviews
+    // flush the opaque white base layer onto the visible GPU backing store.
+    this.render();
   }
 
   public zoomAt(deltaZoom: number, clientX?: number, clientY?: number): void {
@@ -795,6 +805,12 @@ export class CanvasEngine {
       }
     });
 
+    document?.addEventListener?.('visibilitychange', () => {
+      if (!document.hidden) {
+        this.render();
+      }
+    });
+
     if (typeof ResizeObserver !== 'undefined') {
       let lastWidth = 0;
       let lastHeight = 0;
@@ -813,6 +829,7 @@ export class CanvasEngine {
               lastWidth = w;
               lastHeight = h;
               this.applyTransform();
+              this.render();
             }
           }
         }

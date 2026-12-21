@@ -20,11 +20,22 @@ export function isImeComposing(e: KeyboardEvent): boolean {
 
 export function isOverlayBlocking(): boolean {
   if (typeof document === 'undefined') return false;
-  return Boolean(
+  if (
     document.querySelector(
-      'dialog[open], .modal-overlay, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden])'
+      'dialog[open], .modal-overlay, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden]), .kit-auth-host:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"]'
     )
-  );
+  ) {
+    return true;
+  }
+  if (typeof document.querySelectorAll === 'function') {
+    const dialogHosts = document.querySelectorAll('.kit-settings-host, .kit-auth-dialog-host');
+    for (const host of dialogHosts) {
+      if (host.shadowRoot?.querySelector('dialog[open]')) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function shouldIgnoreCanvasShortcut(e: KeyboardEvent): boolean {

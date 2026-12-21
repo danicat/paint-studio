@@ -29,16 +29,22 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { DEFAULT_MODEL, GeminiService } from './services/gemini.mjs';
 import { runSetupAuthCli } from './cli/setup-auth.mjs';
-import { WorkspaceBindStore, isValidBindToken } from './lib/bind-store.mjs';
+import {
+  DEFAULT_BIND_REJECT_REASON,
+  WorkspaceBindStore,
+  isValidBindToken,
+} from './lib/bind-store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
 import {
+  DraftStore,
   PreferencesStore,
   StagedStore,
   createAppError,
   expandInputPath,
   listBrowseDirectory,
   resolveDataDir,
+  resolveHomeRoot,
   resolveReadableFile,
   validateRelativeTarget,
   validateWorkspacePath,
@@ -118,6 +124,7 @@ export async function createPaintStudioMcpServer(options = {}) {
   const logger = createLogger(dataDir);
   const prefsStore = new PreferencesStore(dataDir);
   const stagedStore = new StagedStore(dataDir);
+  const draftStore = new DraftStore(dataDir);
   const bindStore = new WorkspaceBindStore(options.bindStoreOptions);
   const geminiService =
     options.geminiService ||
@@ -180,6 +187,7 @@ export async function createPaintStudioMcpServer(options = {}) {
   const loopback = await startLoopbackServer({
     dataDir,
     stagedStore,
+    draftStore,
     logger,
     onStaged: () => {
       if (mcpServer.isConnected()) {
@@ -293,6 +301,12 @@ export async function createPaintStudioMcpServer(options = {}) {
           .string()
           .optional()
           .describe('Optional single-use bind token from a [Paint Studio · Connect Workspace] request.'),
+        bind_error: z
+          .string()
+          .optional()
+          .describe(
+            'Optional plain-English rejection reason when replying to a [Paint Studio · Connect Workspace] request with no active workspace available.'
+          ),
         width: z
           .number()
           .int()
@@ -333,6 +347,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         const rawWorkspace = typeof args.workspace === 'string' ? args.workspace.trim() : '';
         const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
         const rawBindToken = typeof args.bind_token === 'string' ? args.bind_token.trim() : '';
+        const rawBindError = typeof args.bind_error === 'string' ? args.bind_error.trim() : '';
 
         if (rawBindToken && !isValidBindToken(rawBindToken)) {
           throw createAppError(
@@ -348,11 +363,15 @@ export async function createPaintStudioMcpServer(options = {}) {
         const asLayer = Boolean(args.asLayer);
         const uiSupported = hasUiCapability();
 
-        // Unbound mode: no workspace and no target -> zero fallback to cwd or lastWorkspace
-        if (!rawWorkspace && !rawTarget) {
-          const unboundPayload = {
+        // Explicit agent-callable bind rejection (#5): unlock UI immediately with inline reason
+        if (rawBindError) {
+          if (rawBindToken) {
+            bindStore.reject(rawBindToken, rawBindError);
+          }
+          const rejectedPayload = {
             workspace: '',
             needsWorkspace: true,
+            bindError: rawBindError,
             worktree: null,
             target: null,
             initialFile: null,
@@ -367,7 +386,39 @@ export async function createPaintStudioMcpServer(options = {}) {
             content: [
               {
                 type: 'text',
-                text: 'Paint Studio opened in unbound Connect Workspace mode. Pass an explicit workspace directory to bind a project.',
+                text: `Workspace bind rejected: ${rawBindError}`,
+              },
+            ],
+            structuredContent: rejectedPayload,
+          };
+        }
+
+        // Unbound mode: no workspace and no target -> zero fallback to cwd or lastWorkspace
+        if (!rawWorkspace && !rawTarget) {
+          if (rawBindToken) {
+            bindStore.reject(rawBindToken, DEFAULT_BIND_REJECT_REASON);
+          }
+          const unboundPayload = {
+            workspace: '',
+            needsWorkspace: true,
+            bindError: rawBindToken ? DEFAULT_BIND_REJECT_REASON : null,
+            worktree: null,
+            target: null,
+            initialFile: null,
+            initialFileError: null,
+            asLayer,
+            width,
+            height,
+            hasExplicitCanvasDims,
+            uiSupported,
+          };
+          return {
+            content: [
+              {
+                type: 'text',
+                text: rawBindToken
+                  ? `Workspace bind rejected: ${DEFAULT_BIND_REJECT_REASON}`
+                  : 'Paint Studio opened in unbound Connect Workspace mode. Pass an explicit workspace directory to bind a project.',
               },
             ],
             structuredContent: unboundPayload,
@@ -522,17 +573,23 @@ export async function createPaintStudioMcpServer(options = {}) {
 
       try {
         const result = await bindStore.wait(args.bind_token, args.timeout_ms);
+        const status = result.bound ? 'bound' : result.rejected ? 'rejected' : 'pending';
         return {
           content: [
             {
               type: 'text',
               text: result.bound
                 ? `Workspace bound: ${result.payload?.workspace || ''}`
-                : 'Workspace bind timed out.',
+                : result.rejected
+                  ? `Workspace bind rejected: ${result.reason}`
+                  : 'Workspace bind timed out.',
             },
           ],
           structuredContent: {
+            status,
             bound: result.bound,
+            rejected: Boolean(result.rejected),
+            reason: result.reason ?? null,
             payload: result.payload,
           },
         };
@@ -581,15 +638,20 @@ export async function createPaintStudioMcpServer(options = {}) {
 
         const settings =
           typeof geminiService.getSettings === 'function' ? geminiService.getSettings() : null;
+        const twoTierPrefs = prefsStore.readTwoTier(workspace);
+        const unsavedDraft = draftStore.inspect(workspace);
 
         return {
           content: [{ type: 'text', text: 'Paint Studio state loaded.' }],
           structuredContent: {
             transfer: buildAppOnlyTransferPayload(),
             workspace,
+            homeDir: resolveHomeRoot(),
             worktree,
-            preferences: prefsStore.read(),
+            preferences: twoTierPrefs.effective,
+            preferencesState: twoTierPrefs,
             staged: stagedStore.list(),
+            unsavedDraft,
             settings,
           },
         };
@@ -616,16 +678,20 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Save Paint Studio Preferences',
       description: 'Persist UI and tool ergonomics preferences to plugin data storage.',
       inputSchema: z.object({
+        scope: z.enum(['global', 'workspace']).optional(),
+        workspace: z.string().optional(),
         lastSaveBasename: z.string().nullable().optional(),
         lastFormat: z.enum(['psd', 'png', 'jpg', 'webp']).nullable().optional(),
         brushSize: z.number().min(1).max(100).nullable().optional(),
         brushOpacity: z.number().min(0.01).max(1).nullable().optional(),
         primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
         secondaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
-        theme: z.enum(['host', 'light', 'dark']).optional(),
+        theme: z.enum(['host', 'light', 'dark']).nullable().optional(),
         canvasPreset: z
           .enum(['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'])
+          .nullable()
           .optional(),
+        toolbarLayout: z.enum(['wrap', 'scroll']).nullable().optional(),
         addRecentFile: z.string().optional(),
       }),
       _meta: {
@@ -637,10 +703,36 @@ export async function createPaintStudioMcpServer(options = {}) {
       if (uiErr) return uiErr;
 
       try {
-        const updated = prefsStore.update(args);
+        const scope = args.scope === 'workspace' ? 'workspace' : 'global';
+        const rawWorkspace = typeof args.workspace === 'string' ? args.workspace.trim() : '';
+        const patch = { ...args };
+        delete patch.scope;
+        delete patch.workspace;
+
+        let validatedWorkspace = '';
+        if (rawWorkspace) {
+          validatedWorkspace = validateWorkspacePath(rawWorkspace).workspaceDir;
+        }
+
+        if (scope === 'workspace') {
+          if (!validatedWorkspace) {
+            throw createAppError(
+              'A bound workspace directory is required to save workspace-scoped settings.',
+              400
+            );
+          }
+          prefsStore.updateWorkspace(validatedWorkspace, patch);
+        } else {
+          prefsStore.update(patch);
+        }
+
+        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace);
         return {
           content: [{ type: 'text', text: 'Preferences saved.' }],
-          structuredContent: { preferences: updated },
+          structuredContent: {
+            preferences: twoTierPrefs.effective,
+            preferencesState: twoTierPrefs,
+          },
         };
       } catch (err) {
         logger.error('paint_studio_save_preferences failed', err);
@@ -657,43 +749,49 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  // 7. App-only tool: paint_studio_list_files (strictly confined to explicit workspace)
+  // 7. App-only tool: paint_studio_list_files (strictly confined to explicit workspace, or $HOME when unbound)
   registerAppTool(
     mcpServer,
     'paint_studio_list_files',
     {
       title: 'List Workspace Files',
       description:
-        'List directories and image/PSD files strictly inside the explicit workspace directory.',
+        'List directories and image/PSD files strictly inside the explicit workspace directory, or the user home directory when unbound.',
       inputSchema: z.object({
-        workspace: z.string().min(1),
+        workspace: z.string().optional(),
         dir: z.string().optional(),
       }),
       _meta: {
         ui: { visibility: ['app'] },
       },
     },
-    async (args) => {
+    async (args = {}) => {
       const uiErr = requireUiCapability('paint_studio_list_files');
       if (uiErr) return uiErr;
 
       try {
-        const { workspaceDir } = validateWorkspacePath(args.workspace);
-        let targetDir = workspaceDir;
+        const hasExplicitWorkspace =
+          typeof args.workspace === 'string' && args.workspace.trim().length > 0;
+        const rootDir = hasExplicitWorkspace
+          ? validateWorkspacePath(args.workspace).workspaceDir
+          : resolveHomeRoot();
+        let targetDir = rootDir;
 
         if (typeof args.dir === 'string' && args.dir.trim()) {
           const rawDir = args.dir.trim();
           if (rawDir === '.') {
-            targetDir = workspaceDir;
+            targetDir = rootDir;
           } else if (isExplicitAbsoluteOrUri(rawDir)) {
             targetDir = path.resolve(expandInputPath(rawDir));
           } else {
             const safeRel = validateRelativeTarget(rawDir);
-            targetDir = path.resolve(workspaceDir, safeRel);
+            targetDir = path.resolve(rootDir, safeRel);
           }
         }
 
-        const listing = listBrowseDirectory(targetDir, workspaceDir);
+        const listing = listBrowseDirectory(targetDir, rootDir, {
+          allowHomeRoot: !hasExplicitWorkspace,
+        });
         return {
           content: [
             {
@@ -702,7 +800,8 @@ export async function createPaintStudioMcpServer(options = {}) {
             },
           ],
           structuredContent: {
-            workspace: workspaceDir,
+            workspace: rootDir,
+            isHomeScope: !hasExplicitWorkspace,
             currentDir: listing.currentDir,
             parentDir: listing.parentDir,
             entries: listing.entries,
@@ -983,6 +1082,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     dataDir,
     prefsStore,
     stagedStore,
+    draftStore,
     bindStore,
     geminiService,
     logger,

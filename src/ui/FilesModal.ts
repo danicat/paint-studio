@@ -187,7 +187,7 @@ export class FilesModal {
     stagedTab?.classList.toggle('active', !showingFiles);
     stagedTab?.setAttribute('aria-pressed', String(!showingFiles));
     if (navBar) {
-      navBar.hidden = !showingFiles || !getActiveWorkspace();
+      navBar.hidden = !showingFiles;
     }
   }
 
@@ -198,25 +198,6 @@ export class FilesModal {
     if (!listEl) return;
 
     this.cleanupConnectView();
-
-    if (!getActiveWorkspace()) {
-      this.staged = getAppState()?.staged ?? this.staged;
-      this.syncTabs();
-      listEl.textContent = '';
-      if (this.mountConnectWorkspace) {
-        const host = document.createElement('div');
-        host.className = 'drawer-connect-host';
-        listEl.appendChild(host);
-        this.unmountConnect = this.mountConnectWorkspace(host);
-      } else {
-        const msg = document.createElement('div');
-        msg.className = 'files-status';
-        msg.textContent = 'Connect a workspace from chat to browse project files, or use Staged / Local.';
-        listEl.appendChild(msg);
-      }
-      return;
-    }
-
     this.syncTabs();
     listEl.innerHTML = '<div class="files-status">Loading files...</div>';
 
@@ -227,7 +208,11 @@ export class FilesModal {
       this.staged = res.staged;
 
       if (pathEl) {
-        pathEl.textContent = formatWorkspaceRelativePath(this.currentDir, res.workspace);
+        pathEl.textContent = formatWorkspaceRelativePath(
+          this.currentDir,
+          res.workspace,
+          Boolean(res.isHomeScope)
+        );
         pathEl.title = this.currentDir;
       }
       if (upBtn) {

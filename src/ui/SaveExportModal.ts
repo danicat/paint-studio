@@ -17,8 +17,9 @@
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import {
   callSavePreferences,
-  downloadViaHostOrBrowser,
+  getActiveHomeDir,
   getActiveWorkspace,
+  getEffectiveBrowseRoot,
   saveFileBinary,
 } from '../utils/api.ts';
 import { encodeArtworkBytes } from '../utils/imageIO.ts';
@@ -34,30 +35,12 @@ export interface SaveExportState {
   lastFormat?: SaveFormat | null;
 }
 
-export function triggerBlobBrowserDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => {
-    URL.revokeObjectURL(url);
-  }, 1000);
-}
-
 let activeEscHandler: ((e: KeyboardEvent) => void) | null = null;
-let activeConnectUnmount: (() => void) | null = null;
 
 export function closeSaveExportDrawer(onVisibilityChange?: (open: boolean) => void): void {
   if (activeEscHandler) {
     window.removeEventListener('keydown', activeEscHandler);
     activeEscHandler = null;
-  }
-  if (activeConnectUnmount) {
-    activeConnectUnmount();
-    activeConnectUnmount = null;
   }
   const drawer = document.getElementById('save-drawer');
   if (drawer && !drawer.hidden) {
@@ -72,7 +55,8 @@ export function isSaveExportDrawerOpen(): boolean {
 }
 
 /**
- * Inline Zone 3 Save drawer with workspace-confined folder picker.
+ * Inline Zone 3 Save drawer backed strictly by the local MCP server (never webview `<a download>`).
+ * Confined to the bound workspace when connected, or `$HOME` when unbound.
  */
 export function openSaveExportModal(options: {
   engine: CanvasEngine;
@@ -80,28 +64,25 @@ export function openSaveExportModal(options: {
   state: SaveExportState;
   onSaved?: (filename: string, filePath: string, mtimeMs: number) => void;
   onVisibilityChange?: (open: boolean) => void;
-  mountConnectWorkspace?: (container: HTMLElement) => () => void;
 }): void {
   const drawer = document.getElementById('save-drawer');
   if (!drawer) return;
 
-  if (activeConnectUnmount) {
-    activeConnectUnmount();
-    activeConnectUnmount = null;
-  }
-
-  const { engine, initialFormat, state, onSaved, onVisibilityChange, mountConnectWorkspace } = options;
+  const { engine, initialFormat, state, onSaved, onVisibilityChange } = options;
   let currentFormat: SaveFormat = initialFormat;
   const workspace = getActiveWorkspace();
+  const homeDir = getActiveHomeDir();
+  const browseRoot = getEffectiveBrowseRoot();
+  const isHomeScope = !workspace;
   const baseName = state.lastSaveBasename || `artwork-${Date.now()}`;
   const initialDir =
     state.currentDirectory &&
-    workspace &&
-    (state.currentDirectory === workspace ||
-      state.currentDirectory.startsWith(`${workspace}/`) ||
-      state.currentDirectory.startsWith(`${workspace}\\`))
+    browseRoot &&
+    (state.currentDirectory === browseRoot ||
+      state.currentDirectory.startsWith(`${browseRoot}/`) ||
+      state.currentDirectory.startsWith(`${browseRoot}\\`))
       ? state.currentDirectory
-      : workspace;
+      : browseRoot;
 
   const close = () => closeSaveExportDrawer(onVisibilityChange);
 
@@ -130,6 +111,11 @@ export function openSaveExportModal(options: {
         <div style="display:flex;flex-direction:column;gap:5px;">
           <span style="font-size:11px;font-weight:600;color:var(--ui-text-secondary);">Folder</span>
           <div id="save-folder-picker"></div>
+          ${
+            isHomeScope
+              ? '<div class="files-scope-hint">Saving to your Home folder (~). Bind a workspace in the top bar to save into a project.</div>'
+              : ''
+          }
         </div>
 
         <div style="display:flex;flex-direction:column;gap:5px;">
@@ -139,12 +125,8 @@ export function openSaveExportModal(options: {
 
         <div id="save-fullpath-preview" class="save-fullpath-preview"></div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:2px;">
-          <button type="button" id="save-browser-download-btn" class="btn btn-sm btn-outline" title="Download copy">
-            ${ICONS.download}
-            <span>Download</span>
-          </button>
-          <button type="submit" id="save-confirm-btn" class="btn btn-sm btn-primary">Save</button>
+        <div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-top:2px;">
+          <button type="submit" id="save-confirm-btn" class="btn btn-sm btn-primary" style="width:100%;">Save to Disk</button>
         </div>
       </form>
     </div>
@@ -171,7 +153,6 @@ export function openSaveExportModal(options: {
   const filenameInput = drawer.querySelector('#save-filename-input') as HTMLInputElement;
   const previewEl = drawer.querySelector('#save-fullpath-preview') as HTMLElement;
   const confirmBtn = drawer.querySelector('#save-confirm-btn') as HTMLButtonElement;
-  const browserDownloadBtn = drawer.querySelector('#save-browser-download-btn') as HTMLButtonElement;
   const formatBtns = drawer.querySelectorAll<HTMLButtonElement>('.save-format-btn');
 
   filenameInput.value = `${baseName}.${currentFormat}`;
@@ -187,39 +168,22 @@ export function openSaveExportModal(options: {
 
   const updatePreview = () => {
     const fn = ensureExtension(filenameInput.value, currentFormat);
-    if (!workspace) {
-      previewEl.textContent = `Connect a workspace to save "${fn}" to disk, or click Download.`;
+    const dir = (folderPicker?.getValue() || initialDir || homeDir).trim().replace(/[\\/]+$/, '');
+    if (!dir) {
+      previewEl.textContent = `~/${fn}`;
       return;
     }
-    const dir = (folderPicker?.getValue() || initialDir).trim().replace(/\/+$/, '') || '.';
     previewEl.textContent = `${dir}/${fn}`;
   };
 
-  if (workspace) {
-    folderPicker = mountFolderPicker({
-      container: folderPickerHost,
-      initialDir,
-      onChange: () => {
-        updatePreview();
-      },
-    });
-    confirmBtn.disabled = false;
-  } else {
-    confirmBtn.disabled = true;
-    confirmBtn.title = 'Connect a workspace to save directly to disk';
-    folderPickerHost.textContent = '';
-    if (mountConnectWorkspace) {
-      const host = document.createElement('div');
-      host.className = 'drawer-connect-host';
-      folderPickerHost.appendChild(host);
-      activeConnectUnmount = mountConnectWorkspace(host);
-    } else {
-      const msg = document.createElement('div');
-      msg.className = 'files-status';
-      msg.textContent = 'Connect a workspace from chat to save directly to disk.';
-      folderPickerHost.appendChild(msg);
-    }
-  }
+  folderPicker = mountFolderPicker({
+    container: folderPickerHost,
+    initialDir: initialDir || homeDir || '~',
+    onChange: () => {
+      updatePreview();
+    },
+  });
+  confirmBtn.disabled = false;
 
   updatePreview();
 
@@ -239,7 +203,7 @@ export function openSaveExportModal(options: {
 
   const handleFilesystemSave = async () => {
     if (confirmBtn.disabled) return;
-    const directory = folderPicker?.getValue().trim() || '';
+    const directory = (folderPicker?.getValue() || initialDir || homeDir || '~').trim();
     const finalFilename = ensureExtension(filenameInput.value, currentFormat);
     if (!directory) {
       NotificationManager.error('Missing Folder', 'Choose a destination folder first.');
@@ -287,36 +251,6 @@ export function openSaveExportModal(options: {
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     void handleFilesystemSave();
-  });
-
-  browserDownloadBtn.addEventListener('click', async () => {
-    if (browserDownloadBtn.disabled) return;
-    const finalFilename = ensureExtension(filenameInput.value, currentFormat);
-    browserDownloadBtn.disabled = true;
-    try {
-      const { blob, mimeType } = await encodeArtworkBytes(engine, currentFormat);
-      const via = await downloadViaHostOrBrowser({
-        blob,
-        filename: finalFilename,
-        mimeType,
-        triggerBrowserFallback: () => {
-          triggerBlobBrowserDownload(blob, finalFilename);
-        },
-      });
-      if (via === 'cancelled') {
-        NotificationManager.info('Download cancelled');
-        return;
-      }
-      NotificationManager.success(`Downloaded "${finalFilename}"`);
-      close();
-    } catch (err: unknown) {
-      NotificationManager.error(
-        'Download Failed',
-        err instanceof Error ? err.message : String(err)
-      );
-    } finally {
-      browserDownloadBtn.disabled = false;
-    }
   });
 
   filenameInput.focus();

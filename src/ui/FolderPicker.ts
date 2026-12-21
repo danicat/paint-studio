@@ -18,6 +18,7 @@ import {
   callListFiles,
   formatWorkspaceRelativePath,
   getActiveWorkspace,
+  getEffectiveBrowseRoot,
   type BrowseEntry,
 } from '../utils/api.ts';
 import { ICONS } from './icons.ts';
@@ -40,16 +41,17 @@ export interface FolderPickerController {
  */
 export function mountFolderPicker(options: FolderPickerOptions): FolderPickerController {
   const { container, onChange } = options;
-  const workspace = getActiveWorkspace();
-  let selectedDir = (options.initialDir || workspace || '').trim();
+  const browseRoot = getEffectiveBrowseRoot();
+  let selectedDir = (options.initialDir || browseRoot || '').trim();
   if (
-    workspace &&
+    browseRoot &&
     selectedDir &&
-    selectedDir !== workspace &&
-    !selectedDir.startsWith(`${workspace}/`) &&
-    !selectedDir.startsWith(`${workspace}\\`)
+    selectedDir !== '~' &&
+    selectedDir !== browseRoot &&
+    !selectedDir.startsWith(`${browseRoot}/`) &&
+    !selectedDir.startsWith(`${browseRoot}\\`)
   ) {
-    selectedDir = workspace;
+    selectedDir = browseRoot;
   }
   let browsingDir = selectedDir;
   let parentDir: string | null = null;
@@ -80,10 +82,11 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
   const listEl = container.querySelector('.folder-picker-list') as HTMLElement;
 
   const syncSelectedDisplay = () => {
-    const activeWs = getActiveWorkspace();
-    pathEl.textContent = formatWorkspaceRelativePath(selectedDir, activeWs);
-    pathEl.title = selectedDir || 'Connect a workspace first';
-    browseBtn.disabled = !activeWs;
+    const activeRoot = getEffectiveBrowseRoot();
+    const isHomeScope = !getActiveWorkspace();
+    pathEl.textContent = formatWorkspaceRelativePath(selectedDir, activeRoot, isHomeScope);
+    pathEl.title = selectedDir || 'Home (~/)';
+    browseBtn.disabled = false;
   };
 
   const applySelection = (nextDir: string, notify = true) => {
@@ -106,7 +109,11 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
       const res = await callListFiles(targetDir || undefined);
       browsingDir = res.currentDir;
       parentDir = res.parentDir;
-      browsingPathEl.textContent = formatWorkspaceRelativePath(browsingDir, res.workspace);
+      browsingPathEl.textContent = formatWorkspaceRelativePath(
+        browsingDir,
+        res.workspace,
+        Boolean(res.isHomeScope)
+      );
       browsingPathEl.title = browsingDir;
       upBtn.disabled = parentDir === null;
 
@@ -157,13 +164,13 @@ export function mountFolderPicker(options: FolderPickerOptions): FolderPickerCon
   };
 
   browseBtn.addEventListener('click', () => {
-    if (!getActiveWorkspace()) return;
     browserOpen = !browserOpen;
     browserEl.hidden = !browserOpen;
     browseBtn.setAttribute('aria-pressed', String(browserOpen));
     browseBtn.textContent = browserOpen ? 'Hide' : 'Browse';
     if (browserOpen) {
-      void loadFolderContents(selectedDir || browsingDir || undefined);
+      const target = selectedDir && selectedDir !== '~' ? selectedDir : undefined;
+      void loadFolderContents(target || (browsingDir !== '~' ? browsingDir : undefined));
     }
   });
 

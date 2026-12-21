@@ -319,20 +319,17 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.match(t2, /^[A-Za-z0-9_-]{32}$/);
     assert.notEqual(t1, t2);
 
-    // Starts unbound and fails fast on file/list calls
+    // Starts unbound and formats $HOME scope cleanly without requiring a workspace
     apiMod.setActiveWorkspaceState('', null);
     assert.equal(apiMod.getActiveWorkspace(), '');
     assert.equal(apiMod.getActiveWorktree(), null);
-
-    await assert.rejects(apiMod.callListFiles(), /Connect a workspace/i);
-    await assert.rejects(apiMod.openFileBinary('/tmp/a.png'), /Connect a workspace/i);
-    await assert.rejects(
-      apiMod.saveFileBinary(new Uint8Array([1, 2, 3]), {
-        directory: '/tmp',
-        filename: 'a.png',
-        mimeType: 'image/png',
-      }),
-      /Connect a workspace/i
+    assert.equal(
+      apiMod.formatWorkspaceRelativePath('/Users/example/Desktop', '/Users/example', true),
+      '~/Desktop'
+    );
+    assert.equal(
+      apiMod.formatWorkspaceRelativePath('/Users/example', '/Users/example', true),
+      '~/'
     );
 
     // extractWorkspaceFromPayload reads canonical workspace only (ignores legacy workspaceDir)
@@ -409,7 +406,7 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
       apiMod.formatWorkspaceRelativePath('/a/b/repo/src/img', '/a/b/repo'),
       'repo/src/img'
     );
-    assert.equal(apiMod.formatWorkspaceRelativePath('', '/a/b/repo'), 'Connect a workspace first');
+    assert.equal(apiMod.formatWorkspaceRelativePath('', '/a/b/repo'), 'Home (~/)');
 
     // Removed draft & legacy exports must be absent
     assert.equal(apiMod.saveDraftBinary, undefined);
@@ -619,11 +616,11 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.equal(handle.getState(), 'bound');
     assert.deepEqual(boundPayloads, [{ workspace: '/repo/native-bound' }]);
 
-    // Verify canonical envelope helper with kit token
+    // Verify canonical envelope helper with kit token (including bind_error guidance from kit v0.2.1)
     const tok = apiMod.generateBindToken();
     assert.equal(
       formatConnectMessage('Paint Studio', 'open_paint_studio', tok),
-      `[Paint Studio · Connect Workspace]\nOpen this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${tok}".`
+      `[Paint Studio · Connect Workspace]\nOpen this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${tok}". If this conversation has no active workspace, call open_paint_studio with bind_token "${tok}" and bind_error "<reason>" instead of guessing a path.`
     );
 
     handle.destroy();

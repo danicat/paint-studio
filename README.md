@@ -40,7 +40,7 @@ Paint Studio ships with zero bundled skills and no `/paint-studio` slash launche
 Paint Studio uses a four-zone layout built to fit narrow side panes (`380px` to `500px`) without horizontal clipping:
 
 1. **Top bar**: Pastel app logo, active filename, and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Layers, Save (`⌘S`), Fullscreen (when supported by the host), and Settings (`⌘,`).
-2. **Tool strip**: Active tool size, opacity, quick color swatches, and a toggle (`R`) for the collapsible **Local Gemini Refine** strip.
+2. **Tool strip**: Responsive tool size, opacity, quick color swatches (wrapping or horizontally scrollable via Settings), contextual selection actions, and a toggle (`R`) for the collapsible **Gemini Refine** (App AI) strip.
 3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save** inside the bound workspace.
 4. **Agent Dock**: Bottom bar dedicated to the coding agent. It shows a live `Canvas` PNG thumbnail chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send a plain-text envelope (`File:`, `Resource:`, `Target:`) right away without clearing attached items.
 
@@ -58,7 +58,7 @@ Paint Studio keeps credentials outside the browser iframe and binds each tab to 
 
 ### Connect Workspace handshake
 
-Paint Studio opens directly onto a ready-to-draw `800×600` blank canvas so drawing, Local Gemini Refine, and **Attach** / **Send** work immediately without connecting a workspace. It never falls back to a global folder or last-used repository: when you click **Open File** or **Save** while unbound, that drawer shows an on-demand **Connect Workspace** card that sends a bind request to your coding agent (`open_paint_studio` with `workspace` and `bind_token`) to bind the tab in place.
+Paint Studio opens directly onto a ready-to-draw `800×600` white canvas so drawing, `$HOME` open/save via the local MCP server, Gemini Refine (App AI), and **Attach** / **Send** (Host AI) work immediately without binding a project workspace. When you want to save or open directly inside a repository, click the **Bind to Workspace** link button in the top bar to send a bind request to Host AI (`open_paint_studio` with `workspace` and `bind_token`).
 
 ### Gemini image refinement auth
 
@@ -102,7 +102,7 @@ To use a Gemini API key, edit `${PLUGIN_DATA}/.env` directly using the path and 
 | `U` / `O` / `L` / `A` | Rectangle / Ellipse / Line / Arrow |
 | `T` / `G` / `I` | Text / Paint bucket / Eyedropper |
 | `H` / `Space` | Pan canvas (scroll to zoom) |
-| `R` | Toggle Local Gemini Refine strip |
+| `R` | Toggle Gemini Refine strip |
 | `X` | Swap foreground and background colors |
 | `[` / `]` | Decrease / increase active tool size |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo (`Ctrl+Z` / `Ctrl+Y` also work) |
@@ -115,7 +115,7 @@ To use a Gemini API key, edit `${PLUGIN_DATA}/.env` directly using the path and 
 | `⌘0` / `⌘9` | Zoom 100% / Fit canvas to viewport |
 | `⌫` | Clear active selection or layer |
 
-### Local Gemini refine presets
+### Gemini Refine presets (App AI)
 
 Open the refine strip in Zone 2 (`R`), pick a preset or type a custom instruction, and click **Refine** (`Enter`). The refined image arrives as a new layer so your original drawing stays intact.
 

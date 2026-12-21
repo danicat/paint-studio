@@ -230,3 +230,56 @@ export function formatAgentArtworkMessage(
 
   return `${headerLines.join('\n')}\n\n${refLines.join('\n')}`;
 }
+
+export function makeLayerStagedFilename(
+  activeDocumentName: string | null | undefined,
+  layerName: string,
+  index: number
+): string {
+  const rawDoc = activeDocumentName
+    ? activeDocumentName.replace(/\.(psd|png|jpe?g|webp|svg|gif)$/i, '').trim()
+    : 'sketch';
+  const safeDoc = rawDoc.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'sketch';
+  const safeLayer =
+    layerName
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24) || `layer-${index + 1}`;
+  return `${safeDoc}-${safeLayer}.png`;
+}
+
+export interface StagedLayerRef {
+  layerName: string;
+  filePath: string;
+  resourceUri?: string;
+  width: number;
+  height: number;
+}
+
+export function formatAgentMultiLayerMessage(options: {
+  layers: StagedLayerRef[];
+  comment?: string;
+  worktree?: { kind: 'primary' | 'linked'; repo: string; branch: string } | null;
+}): string {
+  const count = options.layers.length;
+  const headerLines = [`[Paint Studio · Layers PNG (${count})]`];
+  const trimmedNote = options.comment?.trim();
+  if (trimmedNote) {
+    headerLines.push(trimmedNote);
+  }
+
+  const refLines: string[] = [];
+  for (const item of options.layers) {
+    refLines.push(`Layer: ${item.layerName} (${Math.round(item.width)}x${Math.round(item.height)} PNG)`);
+    refLines.push(`File: ${item.filePath}`);
+    if (item.resourceUri?.trim()) {
+      refLines.push(`Resource: ${item.resourceUri.trim()}`);
+    }
+  }
+  if (options.worktree?.kind === 'linked' && options.worktree.branch.trim()) {
+    refLines.push(`Worktree: ${options.worktree.branch.trim()} (linked)`);
+  }
+
+  return `${headerLines.join('\n')}\n\n${refLines.join('\n')}`;
+}

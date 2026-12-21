@@ -56,6 +56,7 @@ export class Toolbar {
   private secondarySwatch: HTMLElement | null = null;
   private onToolSizeAdjusted: (() => void) | null = null;
   private onToggleAiRefine: (() => void) | null = null;
+  private onToggleResize: (() => void) | null = null;
 
   constructor(
     engine: CanvasEngine,
@@ -63,12 +64,14 @@ export class Toolbar {
     options: {
       onToolSizeAdjusted?: () => void;
       onToggleAiRefine?: () => void;
+      onToggleResize?: () => void;
     } = {}
   ) {
     this.engine = engine;
     this.container = container;
     this.onToolSizeAdjusted = options.onToolSizeAdjusted ?? null;
     this.onToggleAiRefine = options.onToggleAiRefine ?? null;
+    this.onToggleResize = options.onToggleResize ?? null;
 
     this.render();
     this.bindEvents();
@@ -106,6 +109,17 @@ export class Toolbar {
         aria-label="Drawing tools"
       >
         ${toolButtonsHtml}
+        <span class="v-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          id="tool-resize-canvas"
+          class="tool-btn"
+          aria-pressed="false"
+          aria-label="Resize Canvas"
+          title="Resize Canvas"
+          data-tip="Resize Canvas"
+          data-axis="inline-end"
+        >${ICONS.canvasSize}</button>
       </div>
 
       <div class="toolbar-color-dock" role="group" aria-label="Foreground and background colors">
@@ -137,6 +151,11 @@ export class Toolbar {
     this.updateColorSwatches();
   }
 
+  public setResizeActive(active: boolean): void {
+    const resizeBtn = this.container.querySelector('#tool-resize-canvas');
+    resizeBtn?.setAttribute('aria-pressed', String(active));
+  }
+
   public updateColorSwatches(): void {
     if (this.primarySwatch) this.primarySwatch.style.backgroundColor = this.engine.primaryColor;
     if (this.secondarySwatch) this.secondarySwatch.style.backgroundColor = this.engine.secondaryColor;
@@ -160,7 +179,7 @@ export class Toolbar {
       activeBtnKey = (tool as ShapeTool).shapeType;
     }
 
-    this.container.querySelectorAll<HTMLButtonElement>('.tool-btn').forEach((btn) => {
+    this.container.querySelectorAll<HTMLButtonElement>('.tool-btn[data-tool]').forEach((btn) => {
       const isMatch = btn.getAttribute('data-tool') === activeBtnKey;
       btn.setAttribute('aria-pressed', String(isMatch));
     });
@@ -190,13 +209,17 @@ export class Toolbar {
   }
 
   private bindEvents(): void {
-    this.container.querySelectorAll('.tool-btn').forEach((btn) => {
+    this.container.querySelectorAll('.tool-btn[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const toolId = btn.getAttribute('data-tool');
         if (toolId) {
           this.activateTool(toolId);
         }
       });
+    });
+
+    this.container.querySelector('#tool-resize-canvas')?.addEventListener('click', () => {
+      this.onToggleResize?.();
     });
 
     this.primaryColorInput?.addEventListener('input', () => {

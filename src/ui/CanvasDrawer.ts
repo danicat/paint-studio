@@ -26,20 +26,25 @@ const PRESETS: Array<{ label: string; w: number; h: number }> = [
   { label: '1920×1080', w: 1920, h: 1080 },
 ];
 
+export type CanvasDrawerMode = 'new' | 'resize';
+export type CanvasBackgroundFill = 'white' | 'transparent';
+
 export interface CanvasDrawerOptions {
   engine: CanvasEngine;
-  onNewCanvas: (width: number, height: number) => void;
+  onNewCanvas: (width: number, height: number, background: CanvasBackgroundFill) => void;
   onResizeCanvas: (width: number, height: number) => void;
-  onVisibilityChange?: (open: boolean) => void;
+  onVisibilityChange?: (open: boolean, mode: CanvasDrawerMode) => void;
 }
 
 /**
- * First-class inline Zone 3 drawer for New Canvas, Resize Canvas, and quick
- * document operations (directly reachable from Zone 1 and Cmd+N).
+ * First-class inline Zone 3 drawer supporting two focused modes:
+ * - 'new' (header New button / Cmd+N): size presets, dimensions, White or Transparent background.
+ * - 'resize' (left tool sidebar Resize Canvas button): size presets, dimensions, Flatten & Clear actions.
  */
 export class CanvasDrawer {
   private options: CanvasDrawerOptions;
   private drawerEl: HTMLElement | null = null;
+  private currentMode: CanvasDrawerMode = 'new';
   private onEscKey: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(options: CanvasDrawerOptions) {
@@ -51,21 +56,28 @@ export class CanvasDrawer {
     return Boolean(this.drawerEl && !this.drawerEl.hidden);
   }
 
-  public open(): void {
+  public getMode(): CanvasDrawerMode {
+    return this.currentMode;
+  }
+
+  public open(mode: CanvasDrawerMode = 'new'): void {
     const drawer = this.drawerEl ?? document.getElementById('canvas-drawer');
     if (!drawer) return;
     this.drawerEl = drawer;
+    this.currentMode = mode;
 
     const { engine } = this.options;
+    const isNew = mode === 'new';
+    let selectedBg: CanvasBackgroundFill = 'white';
 
     drawer.innerHTML = `
       <div class="drawer-header">
         <div class="drawer-title-wrap">
-          ${ICONS.canvasSize}
-          <span>Canvas</span>
+          ${isNew ? ICONS.filePlus : ICONS.canvasSize}
+          <span>${isNew ? 'New Canvas' : 'Resize Canvas'}</span>
           <span id="canvas-drawer-current-dims" class="layer-count-badge"></span>
         </div>
-        <button type="button" id="canvas-drawer-close" class="icon-btn" title="Close (Esc)" aria-label="Close canvas drawer">
+        <button type="button" id="canvas-drawer-close" class="icon-btn" title="Close (Esc)" aria-label="Close ${isNew ? 'new canvas' : 'resize canvas'} drawer">
           ${ICONS.close}
         </button>
       </div>
@@ -91,10 +103,21 @@ export class CanvasDrawer {
           </label>
         </div>
 
+        ${
+          isNew
+            ? `
         <div style="display:flex;flex-direction:column;gap:6px;">
-          <button type="button" id="canvas-resize-btn" class="btn btn-sm btn-primary" style="width:100%;">Resize Canvas</button>
-          <button type="button" id="canvas-new-btn" class="btn btn-sm btn-outline" style="width:100%;">New Blank Canvas</button>
+          <span style="font-size:11px;font-weight:600;color:var(--ui-text-secondary);">Background</span>
+          <div class="seg-control" role="group" aria-label="New canvas background" style="width:100%;">
+            <button type="button" id="canvas-bg-white" class="seg-btn" data-canvas-bg="white" aria-pressed="true" style="flex:1;">White</button>
+            <button type="button" id="canvas-bg-transparent" class="seg-btn" data-canvas-bg="transparent" aria-pressed="false" style="flex:1;">Transparent</button>
+          </div>
         </div>
+
+        <button type="button" id="canvas-new-btn" class="btn btn-sm btn-primary" style="width:100%;">Create New Canvas</button>
+        `
+            : `
+        <button type="button" id="canvas-resize-btn" class="btn btn-sm btn-primary" style="width:100%;">Resize Canvas</button>
 
         <div style="height:1px;background:var(--ui-outline-subtle);"></div>
 
@@ -105,11 +128,13 @@ export class CanvasDrawer {
             <button type="button" id="canvas-clear-layer-btn" class="btn btn-xs btn-outline" style="flex:1;">Clear Layer</button>
           </div>
         </div>
+        `
+        }
       </div>
     `;
 
     drawer.hidden = false;
-    this.options.onVisibilityChange?.(true);
+    this.options.onVisibilityChange?.(true, mode);
 
     const dimsBadge = drawer.querySelector('#canvas-drawer-current-dims') as HTMLElement;
     const widthInput = drawer.querySelector('#canvas-width-input') as HTMLInputElement;
@@ -143,6 +168,16 @@ export class CanvasDrawer {
       });
     });
 
+    const bgBtns = drawer.querySelectorAll<HTMLButtonElement>('[data-canvas-bg]');
+    bgBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = btn.dataset.canvasBg as CanvasBackgroundFill | undefined;
+        if (val !== 'white' && val !== 'transparent') return;
+        selectedBg = val;
+        bgBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      });
+    });
+
     drawer.querySelector('#canvas-resize-btn')?.addEventListener('click', () => {
       const dims = parseDims();
       if (!dims) return;
@@ -154,7 +189,7 @@ export class CanvasDrawer {
     drawer.querySelector('#canvas-new-btn')?.addEventListener('click', () => {
       const dims = parseDims();
       if (!dims) return;
-      this.options.onNewCanvas(dims.w, dims.h);
+      this.options.onNewCanvas(dims.w, dims.h, selectedBg);
       this.close();
     });
 
@@ -197,7 +232,7 @@ export class CanvasDrawer {
     }
     if (this.drawerEl && !this.drawerEl.hidden) {
       this.drawerEl.hidden = true;
-      this.options.onVisibilityChange?.(false);
+      this.options.onVisibilityChange?.(false, this.currentMode);
     }
   }
 }
