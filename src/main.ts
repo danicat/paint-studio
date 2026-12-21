@@ -32,6 +32,12 @@ import {
   type ConnectWorkspaceViewHandle,
   type WorkspaceBindControlHandle,
 } from '@danicat/mcp-app-kit-ui/bind';
+import {
+  filterDraftsForScope,
+  showDraftRecoveryBanner as showKitDraftRecoveryBanner,
+  type DraftSummary,
+} from '@danicat/mcp-app-kit-ui/drafts';
+import { createInlineNoticeBanner } from '@danicat/mcp-app-kit-ui/notice-banner';
 import { CanvasEngine } from './engine/CanvasEngine.ts';
 import { AgentDock } from './ui/AgentDock.ts';
 import { mountAiRefineBar } from './ui/AiRefineBar.ts';
@@ -196,10 +202,11 @@ async function initStudio(): Promise<void> {
     let draftSaveDirty = false;
     let restoringDraft = false;
 
+    const draftNoticeBanner = createInlineNoticeBanner();
+    draftRecoveryBanner?.replaceChildren(draftNoticeBanner.element);
+
     const hideDraftRecoveryBanner = () => {
-      if (!draftRecoveryBanner) return;
-      draftRecoveryBanner.hidden = true;
-      draftRecoveryBanner.replaceChildren();
+      draftNoticeBanner.hide();
     };
 
     const clearScopedDraftOnDisk = () => {
@@ -572,104 +579,61 @@ async function initStudio(): Promise<void> {
     };
 
     const showDraftRecoveryBanner = (draft?: UnsavedDraftInfo | null): void => {
-      if (!draftRecoveryBanner) return;
       if (!draft || userHasEdited) {
         hideDraftRecoveryBanner();
         return;
       }
 
-      const name =
-        draft.documentName && draft.documentName !== 'Untitled'
-          ? `Unsaved draft: "${draft.documentName}"`
-          : 'Unsaved draft available';
-      const detailParts: string[] = [];
-      if (draft.width && draft.height) {
-        detailParts.push(`${draft.width}×${draft.height}`);
+      const activeWorkspace = getActiveWorkspace();
+      const summary: DraftSummary = {
+        name: draft.documentName || 'Untitled',
+        scope: draft.scope,
+        ...(draft.scope === 'workspace' && activeWorkspace ? { workspace: activeWorkspace } : {}),
+        size: draft.size,
+        updatedAt: new Date(draft.updatedAt).toISOString(),
+      };
+      const scoped = filterDraftsForScope([summary], activeWorkspace);
+      if (scoped.length === 0) {
+        hideDraftRecoveryBanner();
+        return;
       }
-      if (draft.layerCount) {
-        detailParts.push(`${draft.layerCount} ${draft.layerCount === 1 ? 'layer' : 'layers'}`);
-      }
-      detailParts.push(draft.scope === 'workspace' ? 'Saved in this workspace' : 'Saved locally');
 
-      const textWrap = document.createElement('div');
-      textWrap.className = 'draft-recovery-text';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'draft-recovery-title';
-      titleEl.textContent = name;
-      const metaEl = document.createElement('span');
-      metaEl.className = 'draft-recovery-meta';
-      metaEl.textContent = detailParts.join(' · ');
-      textWrap.append(titleEl, metaEl);
-
-      const actions = document.createElement('div');
-      actions.className = 'draft-recovery-actions';
-
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.id = 'draft-open-btn';
-      openBtn.className = 'btn btn-xs btn-primary';
-      openBtn.textContent = 'Open draft';
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.type = 'button';
-      dismissBtn.id = 'draft-dismiss-btn';
-      dismissBtn.className = 'btn btn-xs btn-ghost';
-      dismissBtn.textContent = 'Dismiss';
-
-      openBtn.addEventListener('click', () => {
-        if (openBtn.disabled) return;
-        openBtn.disabled = true;
-        dismissBtn.disabled = true;
-        openBtn.textContent = 'Opening...';
-        restoringDraft = true;
-        void fetchUnsavedDraft()
-          .then((buffer) => {
-            parsePsd(buffer, engine);
-            engine.fitToViewport();
-            if (draft.documentName && draft.documentName !== 'Untitled') {
-              header.setCurrentDocumentName(draft.documentName);
-            }
-            setTrackedFile(null, null);
-            userHasEdited = true;
-            hideDraftRecoveryBanner();
-            agentDock?.refreshChips();
-            NotificationManager.success('Restored unsaved draft.');
-          })
-          .catch((err) => {
-            openBtn.disabled = false;
-            dismissBtn.disabled = false;
-            openBtn.textContent = 'Open draft';
-            NotificationManager.error(
-              'Failed to Open Draft',
-              formatErrorMessage(err, 'Could not restore the unsaved draft.')
-            );
-          })
-          .finally(() => {
-            restoringDraft = false;
-          });
-      });
-
-      dismissBtn.addEventListener('click', () => {
-        if (dismissBtn.disabled) return;
-        openBtn.disabled = true;
-        dismissBtn.disabled = true;
-        void discardUnsavedDraft()
-          .then(() => {
-            hideDraftRecoveryBanner();
-          })
-          .catch((err) => {
-            openBtn.disabled = false;
-            dismissBtn.disabled = false;
+      showKitDraftRecoveryBanner(draftNoticeBanner, scoped[0], {
+        onOpen: () => {
+          restoringDraft = true;
+          void fetchUnsavedDraft()
+            .then((buffer) => {
+              parsePsd(buffer, engine);
+              engine.fitToViewport();
+              if (draft.documentName && draft.documentName !== 'Untitled') {
+                header.setCurrentDocumentName(draft.documentName);
+              }
+              setTrackedFile(null, null);
+              userHasEdited = true;
+              hideDraftRecoveryBanner();
+              agentDock?.refreshChips();
+              NotificationManager.success('Restored unsaved draft.');
+            })
+            .catch((err) => {
+              NotificationManager.error(
+                'Failed to Open Draft',
+                formatErrorMessage(err, 'Could not restore the unsaved draft.')
+              );
+              showDraftRecoveryBanner(draft);
+            })
+            .finally(() => {
+              restoringDraft = false;
+            });
+        },
+        onDismiss: () => {
+          void discardUnsavedDraft().catch((err) => {
             NotificationManager.error(
               'Failed to Dismiss Draft',
               formatErrorMessage(err, 'Could not delete the unsaved draft.')
             );
           });
+        },
       });
-
-      actions.append(openBtn, dismissBtn);
-      draftRecoveryBanner.replaceChildren(textWrap, actions);
-      draftRecoveryBanner.hidden = false;
     };
 
     const flushPendingSaves = async (): Promise<void> => {

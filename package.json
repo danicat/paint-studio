@@ -1,6 +1,6 @@
 {
   "name": "paint-studio",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Interactive multi-layer drawing, PSD editing, and Gemini AI image refinement MCP App for Antigravity.",
   "type": "module",
   "main": "server/index.mjs",
@@ -28,7 +28,7 @@
   "author": "Google LLC",
   "license": "Apache-2.0",
   "dependencies": {
-    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.2.1/mcp-app-kit-ui-0.2.1.tgz",
+    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.2.2/mcp-app-kit-ui-0.2.2.tgz",
     "@google/genai": "^2.27.0",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@modelcontextprotocol/sdk": "^1.32.2",

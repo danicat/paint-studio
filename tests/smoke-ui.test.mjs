@@ -692,11 +692,11 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       );
       assert.equal(authOpenOnBoot, false);
 
-      // UX-2: Non-intrusive unsaved draft recovery banner renders with Open draft + Dismiss (canvas stays blank white)
-      await frame.locator('#draft-recovery-banner').waitFor({ state: 'visible' });
-      assert.match(await frame.locator('#draft-recovery-banner').textContent(), /cat-sketch/);
-      assert.equal(await frame.locator('#draft-open-btn').isVisible(), true);
-      assert.equal(await frame.locator('#draft-dismiss-btn').isVisible(), true);
+      // UX-2: Non-intrusive kit inline notice banner renders with Open draft + Dismiss (canvas stays blank white)
+      await frame.locator('#draft-recovery-banner .kit-notice-banner').waitFor({ state: 'visible' });
+      assert.match(await frame.locator('#draft-recovery-banner .kit-notice-banner').textContent(), /cat-sketch/);
+      assert.equal(await frame.locator('#draft-recovery-banner button:has-text("Open draft")').isVisible(), true);
+      assert.equal(await frame.locator('#draft-recovery-banner button:has-text("Dismiss")').isVisible(), true);
 
       // Clicking Gemini Refine lazily opens Shadow-DOM Configure AI support modal with dismiss allowed
       await frame.locator('#ai-refine-toggle-btn').click();
