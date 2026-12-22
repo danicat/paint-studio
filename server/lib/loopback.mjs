@@ -59,7 +59,11 @@ function setCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Paint-Studio-Token, X-Paint-Studio-Workspace, X-Filename, X-Directory, X-File-Path, X-Document-Name, X-Canvas-Width, X-Canvas-Height, X-Layer-Count'
+    'Content-Type, Authorization, X-Paint-Studio-Token, X-Paint-Studio-Workspace, X-Filename, X-Directory, X-File-Path, X-Document-Name, X-Canvas-Width, X-Canvas-Height, X-Layer-Count, X-Doc-Dirty, X-Doc-Layer-Ids, X-Doc-Active-Layer, X-Doc-Active-File'
+  );
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Doc-Revision, X-Doc-Id, X-Doc-Name, X-Doc-Dirty, X-Doc-Active-File, X-Doc-Active-Layer, X-Doc-Layer-Ids, X-Doc-Source'
   );
   res.setHeader('Access-Control-Max-Age', '600');
 }
@@ -153,6 +157,7 @@ export async function startLoopbackServer({
   dataDir = null,
   stagedStore,
   draftStore = null,
+  documentStore = null,
   logger,
   onStaged,
 }) {
@@ -411,6 +416,83 @@ export async function startLoopbackServer({
           sendJson(res, 200, cleared);
           return;
         }
+      }
+
+      // 5. Canonical Document Live Bidirectional Sync endpoints (/api/doc/*)
+      if (documentStore && url.pathname === '/api/doc/wait' && req.method === 'GET') {
+        const since = Number(url.searchParams.get('since') ?? -1);
+        const timeout = Number(url.searchParams.get('timeout') ?? 15000);
+        const abortController = new AbortController();
+        req.once('close', () => abortController.abort());
+        const result = await documentStore.waitForRevision(
+          Number.isFinite(since) ? since : -1,
+          Number.isFinite(timeout) ? timeout : 15000,
+          abortController.signal
+        );
+        if (!res.writableEnded) {
+          sendJson(res, 200, result);
+        }
+        return;
+      }
+
+      if (documentStore && url.pathname === '/api/doc/snapshot' && req.method === 'GET') {
+        const meta = documentStore.getMetadata();
+        const psdBuffer = documentStore.serializeToPsd();
+        res.writeHead(200, {
+          'Content-Type': 'image/vnd.adobe.photoshop',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Doc-Revision': String(meta.revision),
+          'X-Doc-Id': meta.documentId,
+          'X-Doc-Name': encodeURIComponent(meta.name || 'Untitled'),
+          'X-Doc-Dirty': meta.dirty ? '1' : '0',
+          'X-Doc-Active-File': meta.activeFilePath ? encodeURIComponent(meta.activeFilePath) : '',
+          'X-Doc-Active-Layer': meta.activeLayerId || '',
+          'X-Doc-Source': meta.source || 'mcp',
+          'X-Doc-Layer-Ids': encodeURIComponent(JSON.stringify(meta.layers.map((l) => l.id))),
+        });
+        res.end(psdBuffer);
+        return;
+      }
+
+      if (documentStore && url.pathname === '/api/doc/sync' && req.method === 'POST') {
+        const body = await readRawBody(req, MAX_STAGE_BYTES);
+        const rawName =
+          typeof req.headers['x-document-name'] === 'string'
+            ? safeDecodeURIComponent(req.headers['x-document-name'], 'X-Document-Name')
+            : undefined;
+        const rawActiveFile =
+          typeof req.headers['x-doc-active-file'] === 'string'
+            ? safeDecodeURIComponent(req.headers['x-doc-active-file'], 'X-Doc-Active-File')
+            : undefined;
+        const rawLayerIds =
+          typeof req.headers['x-doc-layer-ids'] === 'string'
+            ? safeDecodeURIComponent(req.headers['x-doc-layer-ids'], 'X-Doc-Layer-Ids')
+            : '';
+        let layerIds = null;
+        if (rawLayerIds) {
+          try {
+            const parsed = JSON.parse(rawLayerIds);
+            if (Array.isArray(parsed)) layerIds = parsed;
+          } catch {
+            layerIds = null;
+          }
+        }
+        const activeLayerId =
+          typeof req.headers['x-doc-active-layer'] === 'string'
+            ? req.headers['x-doc-active-layer'].trim()
+            : '';
+        const dirtyHeader = req.headers['x-doc-dirty'];
+        const dirty = dirtyHeader === '0' || dirtyHeader === 'false' ? false : true;
+        const updated = documentStore.syncFromUiPsd(body, {
+          name: rawName,
+          activeFilePath: rawActiveFile === '' ? null : rawActiveFile,
+          dirty,
+          layerIds,
+          activeLayerId,
+        });
+        sendJson(res, 200, { success: true, document: updated });
+        return;
       }
 
       sendJson(res, 404, { error: `Unknown endpoint: ${url.pathname}`, statusCode: 404 });

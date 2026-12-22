@@ -31,9 +31,12 @@ import {
   isBlockedSystemPath,
 } from '../server/lib/storage.mjs';
 import {
-  MANAGED_AUTH_ENV_VARS,
   resolveEnvPath,
 } from '../server/lib/dotenv.mjs';
+import {
+  buildHermeticChildEnv,
+  installHermeticProcessEnv,
+} from './helpers/hermetic-env.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,7 +44,7 @@ const projectRoot = path.resolve(__dirname, '..');
 
 // Minimal valid 1x1 PNG binary
 const MINIMAL_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4AWP4DwQACfsD/c8LaHIAAAAASUVORK5CYII=',
   'base64'
 );
 
@@ -86,47 +89,36 @@ function rawHttpRequest({ port, method = 'GET', path: reqPath = '/api/health', h
 }
 
 async function connectInProcessPair(serverOptions = {}, clientCapabilities = UI_CLIENT_CAPABILITIES) {
-  const serverCtx = await createPaintStudioMcpServer(serverOptions);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const client = new Client(
-    { name: 'paint-studio-inproc-client', version: '1.0.0' },
-    { capabilities: clientCapabilities }
-  );
-  await Promise.all([
-    serverCtx.mcpServer.connect(serverTransport),
-    client.connect(clientTransport),
-  ]);
-  return {
-    serverCtx,
-    client,
-    async close() {
-      await client.close().catch(() => {});
-      await serverCtx.close().catch(() => {});
-    },
-  };
-}
-
-function snapshotManagedEnv() {
-  const prev = {};
-  for (const key of MANAGED_AUTH_ENV_VARS) {
-    prev[key] = process.env[key];
-  }
-  return prev;
-}
-
-function restoreManagedEnv(prev) {
-  for (const key of MANAGED_AUTH_ENV_VARS) {
-    if (prev[key] === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = prev[key];
-    }
+  const restoreEnv = installHermeticProcessEnv();
+  try {
+    const serverCtx = await createPaintStudioMcpServer(serverOptions);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client(
+      { name: 'paint-studio-inproc-client', version: '1.0.0' },
+      { capabilities: clientCapabilities }
+    );
+    await Promise.all([
+      serverCtx.mcpServer.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+    return {
+      serverCtx,
+      client,
+      async close() {
+        await client.close().catch(() => {});
+        await serverCtx.close().catch(() => {});
+        restoreEnv();
+      },
+    };
+  } catch (err) {
+    restoreEnv();
+    throw err;
   }
 }
 
 describe('Cross-Platform System & Credential Path Blocking + Worktree Detection', () => {
   test('isBlockedSystemPath blocks POSIX, Windows, bare home, credential paths, and OS keychains while allowing workspace keychains/', () => {
-    const home = os.homedir();
+    const home = path.join(os.tmpdir(), 'paint-studio-synthetic-home');
     const blockedCases = [
       '/',
       '/etc',
@@ -163,21 +155,24 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
     ];
 
     for (const blocked of blockedCases) {
-      assert.equal(isBlockedSystemPath(blocked), true, `must block ${blocked}`);
+      assert.equal(isBlockedSystemPath(blocked, { homeDir: home }), true, `must block ${blocked}`);
     }
 
-    assert.equal(isBlockedSystemPath(home, { rejectBareHome: true }), true);
-    assert.equal(isBlockedSystemPath(home, { rejectBareHome: false }), false);
-    assert.equal(isBlockedSystemPath(path.join(home, 'projects', 'demo'), { rejectBareHome: true }), false);
+    assert.equal(isBlockedSystemPath(home, { rejectBareHome: true, homeDir: home }), true);
+    assert.equal(isBlockedSystemPath(home, { rejectBareHome: false, homeDir: home }), false);
     assert.equal(
-      isBlockedSystemPath(path.join(home, 'projects', 'demo', 'keychains', 'icon.png')),
+      isBlockedSystemPath(path.join(home, 'projects', 'demo'), { rejectBareHome: true, homeDir: home }),
+      false
+    );
+    assert.equal(
+      isBlockedSystemPath(path.join(home, 'projects', 'demo', 'keychains', 'icon.png'), { homeDir: home }),
       false,
       'must allow legitimate workspace keychains/ directory'
     );
     assert.equal(
       isBlockedSystemPath(
         path.join(home, '.gemini', 'antigravity', 'worktrees', 'demo', 'feat-branch'),
-        { rejectBareHome: true }
+        { rejectBareHome: true, homeDir: home }
       ),
       false
     );
@@ -212,12 +207,9 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
         console.log('OK');
       `;
       const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
-        env: {
-          ...process.env,
-          HOME: tempHome,
-          USERPROFILE: tempHome,
+        env: buildHermeticChildEnv(tempHome, {
           PAINT_STUDIO_ALLOWED_ROOTS: allowedOther,
-        },
+        }),
         encoding: 'utf-8',
       });
       assert.equal(out.trim(), 'OK');
@@ -267,7 +259,7 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
 });
 
 describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gating & Auth Tools', () => {
-  test('open_paint_studio({}) returns unbound state with zero fallback, hideFloatingComposer: true, and no paint_studio_set_workspace', async () => {
+  test('open_paint_studio({}) returns unbound state with zero fallback and hideFloatingComposer: true', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-unbound-'));
     const pair = await connectInProcessPair({ dataDir: tempDir }, UI_CLIENT_CAPABILITIES);
 
@@ -285,18 +277,13 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.ok(refineTool, 'paint_studio_refine_image must be registered');
       assert.deepEqual(
         Object.keys(refineTool.inputSchema?.properties || {}).sort(),
-        ['preset', 'prompt', 'stagedId', 'workspace'],
-        'paint_studio_refine_image must expose ONLY canonical preset property (no stylePreset)'
+        ['model', 'preset', 'prompt', 'stagedId', 'workspace'],
+        'paint_studio_refine_image must expose ONLY canonical properties (no stylePreset)'
       );
       const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
       assert.deepEqual(entrypoints, [
         { type: 'aux_pane', title: 'Paint Studio', hideFloatingComposer: true },
       ]);
-      assert.equal(
-        tools.find((t) => t.name === 'paint_studio_set_workspace'),
-        undefined,
-        'paint_studio_set_workspace must be removed'
-      );
 
       // Call with {} -> must stay unbound (no cwd/lastWorkspace fallback)
       const res = await pair.client.callTool({ name: 'open_paint_studio', arguments: {} });
@@ -322,9 +309,6 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.equal(sc.target, null);
       assert.equal(sc.initialFile, null);
       assert.equal(sc.initialFileError, null);
-      assert.equal('hasSavedDraft' in sc, false, 'must not include hasSavedDraft');
-      assert.equal('draft' in sc, false, 'must not include draft');
-      assert.equal('workspaceDir' in sc, false, 'must not include workspaceDir');
       assert.equal(sc.uiSupported, true);
       assert.equal(sc.transfer, undefined, 'must never leak loopback token in open_paint_studio');
       assert.ok(
@@ -479,7 +463,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     }
   });
 
-  test('server-side io.modelcontextprotocol/ui capability gating rejects non-UI clients on ALL 8 app-only tools and allows UI clients', async () => {
+  test('server-side io.modelcontextprotocol/ui capability gating rejects non-UI clients on ALL 9 app-only tools and allows UI clients', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-uigates-'));
     const dataDir = path.join(tempRoot, 'data');
     const workspaceDir = path.join(tempRoot, 'ws');
@@ -487,7 +471,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     fs.mkdirSync(workspaceDir, { recursive: true });
 
     const mockGemini = {
-      model: 'gemini-3.1-flash-lite-image',
+      model: 'gemini-nano-banana-3',
       getSettings: () => ({
         env_path: resolveEnvPath(dataDir),
         env_exists: false,
@@ -499,7 +483,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
           location: '',
           detail: 'AI support is not configured yet.',
         },
-        model: 'gemini-3.1-flash-lite-image',
+        model: 'gemini-nano-banana-3',
       }),
       configureEnterpriseAuth: () => ({
         env_path: resolveEnvPath(dataDir),
@@ -512,7 +496,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
           location: 'global',
           detail: 'Connected via Google Cloud ADC (p, global).',
         },
-        model: 'gemini-3.1-flash-lite-image',
+        model: 'gemini-nano-banana-3',
       }),
       refreshAuth: async () => ({
         env_path: resolveEnvPath(dataDir),
@@ -525,8 +509,14 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
           location: 'global',
           detail: 'Connected via Google Cloud ADC (p, global).',
         },
-        model: 'gemini-3.1-flash-lite-image',
+        model: 'gemini-nano-banana-3',
         probed: true,
+      }),
+      testModel: async (modelId) => ({
+        ok: true,
+        model: modelId,
+        latencyMs: 12,
+        message: `Model "${modelId}" is reachable (12 ms).`,
       }),
       refineImage: async () => ({
         image: MINIMAL_PNG.toString('base64'),
@@ -561,6 +551,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         { name: 'app_get_settings', arguments: {} },
         { name: 'app_configure_enterprise_auth', arguments: { project: 'my-proj' } },
         { name: 'app_refresh_auth', arguments: {} },
+        { name: 'app_test_model', arguments: { model: 'gemini-nano-banana-3' } },
         {
           name: 'paint_studio_wait_workspace_bind',
           arguments: { bind_token: 'valid_bind_token_0123456789', timeout_ms: 500 },
@@ -600,7 +591,6 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
   });
 
   test('app_get_settings, app_configure_enterprise_auth (save-only 0600), and app_refresh_auth (probe + safe error summary)', async () => {
-    const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-auth-tools-'));
     const envPath = resolveEnvPath(tempDir);
 
@@ -695,21 +685,35 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.match(failed.content[0].text, /HTTP 403/i);
       assert.ok(!failed.content[0].text.includes(secretKey), 'must never echo raw secret on error');
     } finally {
-      restoreManagedEnv(prevEnv);
       await pair.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
-  test('paint_studio_refine_image emits notifications/progress and returns { staged, preset, model }', async () => {
+  test('paint_studio_refine_image emits notifications/progress, respects two-tier aiModel preferences, and app_test_model probes exact model IDs', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-progress-test-'));
+    const wsDir = path.join(tempDir, 'ws');
+    fs.mkdirSync(wsDir, { recursive: true });
+    const capturedModels = [];
     const mockGemini = {
-      model: 'gemini-3.1-flash-lite-image',
-      async refineImage({ image, preset, prompt, signal }) {
+      model: 'gemini-nano-banana-3',
+      async testModel(modelId) {
+        if (modelId === 'missing-model') {
+          throw new Error('Model "missing-model" was not found (HTTP 404).');
+        }
+        return {
+          ok: true,
+          model: modelId,
+          latencyMs: 18,
+          message: `Model "${modelId}" is reachable (18 ms).`,
+        };
+      },
+      async refineImage({ image, preset, prompt, model, signal }) {
         assert.ok(image && image.length > 0);
         assert.equal(preset, 'watercolor');
         assert.equal(prompt, 'brighten sky');
         assert.ok(signal instanceof AbortSignal);
+        capturedModels.push(model);
         return {
           image: MINIMAL_PNG.toString('base64'),
           mimeType: 'image/png',
@@ -723,6 +727,42 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     );
 
     try {
+      // Live zero-fallback model probe tool
+      const probeOk = await pair.client.callTool({
+        name: 'app_test_model',
+        arguments: { model: 'gemini-nano-banana-2.1' },
+      });
+      assert.ok(!probeOk.isError);
+      assert.equal(probeOk.structuredContent.ok, true);
+      assert.equal(probeOk.structuredContent.model, 'gemini-nano-banana-2.1');
+
+      const probeFail = await pair.client.callTool({
+        name: 'app_test_model',
+        arguments: { model: 'missing-model' },
+      });
+      assert.equal(probeFail.isError, true);
+      assert.match(probeFail.content[0].text, /missing-model/);
+
+      // Save General + This Workspace aiModel overrides
+      const saveGlobal = await pair.client.callTool({
+        name: 'paint_studio_save_preferences',
+        arguments: { scope: 'global', aiModel: 'gemini-nano-banana-2.1' },
+      });
+      assert.ok(!saveGlobal.isError);
+      assert.equal(saveGlobal.structuredContent.preferences.aiModel, 'gemini-nano-banana-2.1');
+
+      const saveWs = await pair.client.callTool({
+        name: 'paint_studio_save_preferences',
+        arguments: {
+          scope: 'workspace',
+          workspace: wsDir,
+          aiModel: 'gemini-3.1-flash-lite-image',
+        },
+      });
+      assert.ok(!saveWs.isError);
+      assert.equal(saveWs.structuredContent.preferences.aiModel, 'gemini-3.1-flash-lite-image');
+      assert.deepEqual(saveWs.structuredContent.preferencesState.overrides, ['aiModel']);
+
       const staged = pair.serverCtx.stagedStore.stageBuffer(MINIMAL_PNG, 'input.png', 'image/png');
       const progressEvents = [];
       const refineRes = await pair.client.callTool(
@@ -732,6 +772,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
             stagedId: staged.stagedId,
             preset: 'watercolor',
             prompt: 'brighten sky',
+            workspace: wsDir,
           },
         },
         undefined,
@@ -750,6 +791,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const out = refineRes.structuredContent;
       assert.equal(out.preset, 'watercolor');
       assert.equal(out.model, 'gemini-3.1-flash-lite-image');
+      assert.deepEqual(capturedModels, ['gemini-3.1-flash-lite-image']);
       assert.ok(out.staged.stagedId && out.staged.stagedId !== staged.stagedId);
       assert.ok(out.staged.resourceUri.startsWith('paint-studio://staged/'));
       assert.ok(fs.existsSync(out.staged.filePath));
@@ -763,6 +805,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
 
 describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tests', () => {
   let tempRoot;
+  let fakeHome;
   let dataDir;
   let workspaceA;
   let workspaceB;
@@ -774,10 +817,12 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
 
   before(async () => {
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-mcp-test-'));
+    fakeHome = path.join(tempRoot, 'fake-home');
     dataDir = path.join(tempRoot, 'plugin-data');
     workspaceA = path.join(tempRoot, 'workspace-a');
     workspaceB = path.join(tempRoot, 'workspace-b');
     outsideDir = path.join(tempRoot, 'outside-temp');
+    fs.mkdirSync(fakeHome, { recursive: true });
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(path.join(workspaceA, 'sprites'), { recursive: true });
     fs.mkdirSync(path.join(workspaceA, 'keychains'), { recursive: true });
@@ -821,11 +866,10 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       command: process.execPath,
       args: [serverEntry, `--data-dir=${dataDir}`, `--app-html=${htmlFixture}`],
       cwd: projectRoot,
-      env: {
-        ...process.env,
+      env: buildHermeticChildEnv(fakeHome, {
         NODE_ENV: 'production',
         PAINT_STUDIO_ALLOWED_ROOTS: `${workspaceA}${path.delimiter}${workspaceB}`,
-      },
+      }),
       stderr: 'pipe',
     });
 
@@ -846,7 +890,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     }
   });
 
-  test('tools/list exposes open_paint_studio with hideFloatingComposer: true and all 8 app-only tools', async () => {
+  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 17 model-visible tools', async () => {
     const { tools } = await client.listTools();
     const openTool = tools.find((t) => t.name === 'open_paint_studio');
     assert.ok(openTool, 'open_paint_studio must be registered');
@@ -873,6 +917,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       'app_get_settings',
       'app_configure_enterprise_auth',
       'app_refresh_auth',
+      'app_test_model',
     ]) {
       const tool = tools.find((t) => t.name === appOnlyName);
       assert.ok(tool, `${appOnlyName} must be registered`);
@@ -922,8 +967,6 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.ok(!missingRes.isError);
     assert.equal(missingRes.structuredContent.initialFile, null);
     assert.equal(missingRes.structuredContent.initialFileError.statusCode, 404);
-    assert.equal('hasSavedDraft' in missingRes.structuredContent, false);
-    assert.equal('draft' in missingRes.structuredContent, false);
 
     // 3. Relative target with .. traversal rejected
     const travRes = await client.callTool({
@@ -995,7 +1038,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.equal(listEscape.isError, true, 'list_files must reject directory outside explicit workspace');
   });
 
-  test('loopback hardening: Host check, IDE sandbox CORS, token auth, /api/staged without workspace, strict save confinement, and removed legacy endpoints', async () => {
+  test('loopback hardening: Host check, IDE sandbox CORS, token auth, /api/staged without workspace, and strict save confinement', async () => {
     const stateRes = await client.callTool({
       name: 'paint_studio_get_state',
       arguments: { workspace: workspaceA },
@@ -1280,36 +1323,6 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
     );
     assert.equal(crossWsRead.status, 403, 'must isolate GET /api/file strictly to requested workspace');
-
-    // 11. Removed /api/draft and /api/ai/refine endpoints must return 404
-    const draftGet = await fetch(
-      `${transferConfig.origin}/api/draft?workspace=${encodeURIComponent(workspaceA)}`,
-      { headers: { 'X-Paint-Studio-Token': transferConfig.token } }
-    );
-    assert.equal(draftGet.status, 404, 'GET /api/draft must be removed (404)');
-
-    const draftPost = await fetch(
-      `${transferConfig.origin}/api/draft?workspace=${encodeURIComponent(workspaceA)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'image/vnd.adobe.photoshop',
-          'X-Paint-Studio-Token': transferConfig.token,
-        },
-        body: psdStub,
-      }
-    );
-    assert.equal(draftPost.status, 404, 'POST /api/draft must be removed (404)');
-
-    const refinePost = await fetch(`${transferConfig.origin}/api/ai/refine`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Paint-Studio-Token': transferConfig.token,
-      },
-      body: JSON.stringify({ prompt: 'test' }),
-    });
-    assert.equal(refinePost.status, 404, 'POST /api/ai/refine must be removed (404)');
   });
 
   test('preferences persist UI ergonomics only (0600) with zero lastWorkspace/lastSaveDirectory/autosaveDraft leakage', async () => {
@@ -1399,6 +1412,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     });
     assert.ok(!listRes.isError, `Expected unbound list_files in $HOME to succeed: ${JSON.stringify(listRes)}`);
     assert.equal(listRes.structuredContent.isHomeScope, true);
+    assert.equal(listRes.structuredContent.workspace, fs.realpathSync(fakeHome));
     assert.equal(listRes.structuredContent.parentDir, null);
 
     // Attempt to browse outside $HOME must fail closed (403)

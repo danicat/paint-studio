@@ -23,6 +23,12 @@ import { transpileTsToDataUrl } from './helpers/ts-loader.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+async function flushAsync() {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
 function createMockDom() {
   const elementsById = new Map();
 
@@ -428,7 +434,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     // 1. Send MUST call sendMessage and NEVER call attachContext (updateModelContext)
     dockEls.input.value = 'Adjust sidebar padding';
     dockEls.sendBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushAsync();
 
     assert.equal(calls.send.length, 1);
     assert.equal(calls.attach.length, 0, 'Send must NEVER call updateModelContext');
@@ -446,7 +452,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     // 2. Attach MUST call attachContext, show Attached Banner, and NOT call sendMessage
     dockEls.input.value = 'Keep this for my next prompt';
     dockEls.attachBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushAsync();
 
     assert.equal(calls.attach.length, 1);
     assert.equal(calls.send.length, 1, 'Attach must NOT fire sendMessage');
@@ -458,7 +464,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
 
     // 3. Clear button calls clearContext and hides Attached Banner
     dockEls.clearBtn.click();
-    await new Promise((r) => setTimeout(r, 15));
+    await flushAsync();
     assert.equal(calls.clear, 1);
     assert.equal(dockEls.banner.hidden, true);
 
@@ -477,7 +483,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
         preventDefault() {},
       });
     }
-    await new Promise((r) => setTimeout(r, 10));
+    await flushAsync();
     assert.equal(calls.send.length, 1, 'IME composing must not submit');
 
     dockEls.input.dispatchEvent({
@@ -489,7 +495,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
       keyCode: 13,
       preventDefault() {},
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await flushAsync();
     assert.equal(calls.attach.length, 2, 'Shift+Cmd+Enter must attach');
 
     // 5. Selection chip appears when marquee is active

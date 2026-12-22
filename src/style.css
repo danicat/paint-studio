@@ -584,23 +584,18 @@ pre,
 }
 
 .property-bar-inner {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
   gap: 6px 8px;
   min-width: 0;
   flex: 1 1 auto;
 }
 
-/* Horizontal scroll mode preference (Settings -> Appearance -> Tool options bar: Scroll) */
+/* Horizontal scroll mode preference (Settings -> Appearance -> Tool bar layout: Scroll) */
 #app-root[data-toolbar-layout="scroll"] .zone-strip {
   overflow: hidden;
 }
 
-#app-root[data-toolbar-layout="scroll"] .property-bar-inner {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  overflow-y: hidden;
+#app-root[data-toolbar-layout="scroll"] .property-bar-inner,
+.kit-toolbar[data-layout="scroll"].property-bar-inner {
   scrollbar-width: thin;
   padding-bottom: 1px;
 }
@@ -1196,269 +1191,6 @@ pre,
   gap: 6px;
 }
 
-/* Files & Save Inline Drawers */
-.files-quick-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.files-quick-pills {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.files-quick-pills .btn.active,
-.save-format-btn[aria-pressed="true"] {
-  background: var(--ui-tonal-bg);
-  color: var(--ui-accent);
-  border-color: var(--ui-tonal-border);
-  font-weight: 600;
-}
-
-.files-path-bar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.files-path-bar .input-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  padding: 4px 6px;
-}
-
-.files-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.files-status {
-  padding: 16px 8px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--ui-text-muted);
-}
-
-.files-error {
-  padding: 8px 10px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in oklab, var(--ui-danger) 45%, var(--ui-outline-subtle));
-  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-bg));
-  color: var(--ui-danger);
-  font-size: 12px;
-}
-
-.file-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  background: var(--ui-surface-container);
-  border: 1px solid var(--ui-outline-subtle);
-  border-radius: 7px;
-}
-
-.file-item-thumb {
-  width: 34px;
-  height: 28px;
-  border-radius: 5px;
-  border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-bg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.dir-badge,
-.img-badge {
-  font-family: var(--ui-font-mono);
-  font-weight: 700;
-  font-size: 10px;
-  color: var(--ui-text-secondary);
-}
-
-.psd-badge {
-  font-family: var(--ui-font-mono);
-  font-weight: 700;
-  font-size: 10px;
-  color: var(--ui-accent);
-}
-
-.file-item-info {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.file-item-name {
-  font-weight: 500;
-  font-size: 12px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--ui-text-primary);
-}
-
-.file-item-meta {
-  font-size: 11px;
-  color: var(--ui-text-muted);
-}
-
-.file-item-actions {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.save-fullpath-preview {
-  font-size: 11px;
-  color: var(--ui-text-muted);
-  font-family: var(--ui-font-mono);
-  background: var(--ui-surface-container);
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--ui-outline-subtle);
-  word-break: break-all;
-}
-
-/* Safe Server-Backed Folder Picker */
-.folder-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.folder-picker-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.folder-picker-current {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.folder-picker-path {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface-container);
-  color: var(--ui-text-secondary);
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.folder-picker-browser {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px;
-  border-radius: 8px;
-  border: 1px solid var(--ui-outline-subtle);
-  background: var(--ui-surface-container);
-}
-
-
-.folder-picker-nav {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.folder-picker-browsing-path {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  color: var(--ui-text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.folder-picker-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  max-height: 140px;
-  overflow-y: auto;
-}
-
-.folder-picker-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 5px 6px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ui-text-primary);
-  font-family: inherit;
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-
-@media (hover: hover) {
-  .folder-picker-row:hover {
-    background: color-mix(in oklab, var(--ui-text-primary) 7%, transparent);
-  }
-}
-
-.folder-picker-row-icon,
-.folder-picker-row-arrow {
-  display: inline-flex;
-  align-items: center;
-  color: var(--ui-text-muted);
-  flex-shrink: 0;
-}
-
-.folder-picker-row-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.folder-picker-empty {
-  padding: 8px 6px;
-  font-size: 11px;
-  color: var(--ui-text-muted);
-  text-align: center;
-}
-
-.files-scope-hint {
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--ui-text-secondary);
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--ui-surface-subtle);
-  border: 1px solid var(--ui-outline-subtle);
-}
-
 /* ==========================================================================
    Zone 4: Unified Bottom Agent Dock (Host AI handoff)
    ========================================================================== */
@@ -1973,195 +1705,6 @@ pre,
 }
 
 /* ==========================================================================
-   Native Popover Hint Tooltips (Perpendicular Axis via CSS Anchor Positioning)
-   ========================================================================== */
-.studio-hint-popover[popover="hint"] {
-  border: 1px solid var(--ui-tooltip-border);
-  border-radius: 7px;
-  background: var(--ui-tooltip-bg);
-  color: var(--ui-tooltip-fg);
-  padding: 4px 8px;
-  font-size: 12px;
-  line-height: 1.25;
-  box-shadow: var(--ui-shadow-md);
-  max-width: min(260px, calc(100% - 24px));
-  white-space: nowrap;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-.studio-hint-popover:popover-open {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.studio-hint-label,
-.studio-hint-popover > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.studio-hint-kbd {
-  flex-shrink: 0;
-  font-family: var(--ui-font-mono);
-  font-size: 11px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--ui-tooltip-kbd-bg);
-  color: var(--ui-tooltip-kbd-fg);
-  border: 1px solid var(--ui-tooltip-kbd-border);
-}
-
-[interestfor] {
-  interest-delay: 0.2s 0.1s;
-}
-
-@supports (position-area: block-end) {
-  .studio-hint-popover[popover="hint"] {
-    inset: auto;
-    margin: 6px;
-    position-area: block-end;
-    position-try-fallbacks: flip-block;
-  }
-
-  .studio-hint-popover[popover="hint"][data-axis="inline-end"] {
-    position-area: inline-end;
-    position-try-fallbacks: flip-inline;
-  }
-
-  .studio-hint-popover[popover="hint"][data-axis="block-start"] {
-    position-area: block-start;
-    position-try-fallbacks: flip-block;
-  }
-}
-
-/* ==========================================================================
-   Top-Right Toast Stack (top: 48px; right: 12px — never overlaps Zone 4)
-   ========================================================================== */
-.notification-container {
-  position: fixed;
-  top: 48px;
-  right: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  z-index: 200;
-  max-width: min(340px, calc(100% - 24px));
-  pointer-events: none;
-}
-
-.notification-toast {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  box-shadow: var(--ui-shadow-md);
-  pointer-events: auto;
-  font-size: 12px;
-  background: var(--ui-bg);
-  color: var(--ui-text-primary);
-  border: 1px solid var(--ui-outline);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .notification-toast {
-    transition: opacity 0.25s ease, transform 0.25s ease;
-    animation: toastSlideIn 0.18s ease-out;
-  }
-}
-
-@keyframes toastSlideIn {
-  from {
-    transform: translateY(-6px);
-    opacity: 0;
-  }
-  to {
-    transform: translateY(0);
-    opacity: 1;
-  }
-}
-
-.toast-fade-out {
-  opacity: 0;
-  transform: translateY(-6px);
-}
-
-.toast-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-
-.toast-info {
-  border-color: var(--ui-outline);
-}
-
-.toast-info .toast-icon {
-  color: var(--ui-info);
-}
-
-.toast-success {
-  background: color-mix(in oklab, var(--ui-success) 12%, var(--ui-bg));
-  border-color: color-mix(in oklab, var(--ui-success) 42%, var(--ui-outline-subtle));
-}
-
-.toast-success .toast-icon {
-  color: var(--ui-success);
-}
-
-.toast-error {
-  background: color-mix(in oklab, var(--ui-danger) 12%, var(--ui-bg));
-  border-color: color-mix(in oklab, var(--ui-danger) 48%, var(--ui-outline-subtle));
-}
-
-.toast-error .toast-icon {
-  color: var(--ui-danger);
-}
-
-.toast-message {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.toast-title {
-  font-weight: 600;
-}
-
-.toast-detail {
-  margin: 4px 0 0;
-  font-size: 11px;
-  font-family: var(--ui-font-mono);
-  color: var(--ui-text-secondary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 120px;
-  overflow: auto;
-  user-select: text;
-}
-
-.toast-error .toast-detail {
-  color: var(--ui-danger);
-}
-
-.toast-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: none;
-  border: none;
-  color: var(--ui-text-secondary);
-  cursor: pointer;
-  padding: 2px;
-  border-radius: 4px;
-  flex-shrink: 0;
-}
-
-/* ==========================================================================
    Fail-Fast Critical Overlays (404 File Missing & Fatal Uncaught Error)
    ========================================================================== */
 .modal-overlay {
@@ -2303,47 +1846,18 @@ pre,
 }
 
 /* ==========================================================================
-   Zone 3 Unbound Overlay & Centered Auth Overlay (Cards from @danicat/mcp-app-kit-ui)
+   Built-In Zone 1 Notice Slot & Settings Overrides (@danicat/mcp-app-kit-ui)
    ========================================================================== */
-.drawer-connect-host {
-  display: flex;
-  flex-direction: column;
-}
-
-.drawer-connect-host .kit-connect-card {
-  margin: 0;
-  padding: 12px;
-  max-width: 100%;
-  box-shadow: none;
-}
-
-.bind-error-slot {
+.kit-notice-banner-slot {
   display: block;
   flex-shrink: 0;
 }
 
-.bind-error-slot:empty {
+.kit-notice-banner-slot:empty {
   display: none;
 }
 
-.bind-error-slot .kit-bind-error-banner {
-  margin: 0;
-  border-radius: 0;
-  border-left: none;
-  border-right: none;
-  border-top: none;
-}
-
-.draft-recovery-slot {
-  display: block;
-  flex-shrink: 0;
-}
-
-.draft-recovery-slot:empty {
-  display: none;
-}
-
-.draft-recovery-slot .kit-notice-banner {
+.kit-notice-banner-slot .kit-notice-banner {
   margin: 0;
   border-radius: 0;
   border-left: none;
@@ -2429,7 +1943,6 @@ pre,
   .kit-auth-card,
   .kit-auth-tab,
   .kit-connect-card,
-  .studio-hint-popover[popover="hint"],
   dialog.kit-settings-dialog {
     border: 1px solid ButtonBorder;
   }

@@ -311,7 +311,7 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     );
   });
 
-  test('iframe-memory canonical store, bind tokens, helpers, and zero draft/legacy exports', async () => {
+  test('iframe-memory canonical store, bind tokens, auth snapshot mapping, and path helpers', async () => {
     // generateBindToken produces 32 URL-safe chars
     const t1 = apiMod.generateBindToken();
     const t2 = apiMod.generateBindToken();
@@ -408,13 +408,17 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     );
     assert.equal(apiMod.formatWorkspaceRelativePath('', '/a/b/repo'), 'Home (~/)');
 
-    // Removed draft & legacy exports must be absent
-    assert.equal(apiMod.saveDraftBinary, undefined);
-    assert.equal(apiMod.loadDraftBinary, undefined);
-    assert.equal(apiMod.clearDraftBinary, undefined);
-    assert.equal(apiMod.ensureAppState, undefined);
-    assert.equal(apiMod.callSetWorkspace, undefined);
-    assert.equal(apiMod.getStudioMode, undefined);
+    // toAuthStatusSnapshot maps snake_case server payload to kit camelCase snapshot
+    assert.deepEqual(apiMod.toAuthStatusSnapshot(initialAuth), {
+      configured: false,
+      backend: 'none',
+      envPath: '/tmp/.env',
+      envExists: true,
+      source: 'none',
+      project: '',
+      location: 'global',
+      detail: 'Not configured',
+    });
   });
 
   test('callWaitWorkspaceBind aborts immediately via AbortSignal (pre-aborted and in-flight)', async () => {
@@ -483,236 +487,6 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     });
     assert.equal(boundRes.bound, true);
     assert.equal(boundRes.payload?.workspace, '/repo/bound');
-  });
-
-  test('Kit bind view preserves connecting/error state across capability updates and cancels wait on notifyExternalBound', async () => {
-    const { createConnectWorkspaceView, formatConnectMessage } = await import(
-      '@danicat/mcp-app-kit-ui/bind'
-    );
-
-    function createMiniEl(tag) {
-      const attrs = new Map();
-      const listeners = new Map();
-      const children = [];
-      let parentNode = null;
-      const el = {
-        tagName: tag.toUpperCase(),
-        className: '',
-        type: '',
-        hidden: false,
-        disabled: false,
-        textContent: '',
-        children,
-        get parentNode() {
-          return parentNode;
-        },
-        set parentNode(p) {
-          parentNode = p;
-        },
-        setAttribute(k, v) {
-          attrs.set(k, String(v));
-        },
-        getAttribute(k) {
-          return attrs.get(k) ?? null;
-        },
-        appendChild(child) {
-          child.parentNode = el;
-          children.push(child);
-          return child;
-        },
-        remove() {
-          if (parentNode) {
-            const idx = parentNode.children.indexOf(el);
-            if (idx !== -1) parentNode.children.splice(idx, 1);
-            parentNode = null;
-          }
-        },
-        addEventListener(type, fn) {
-          if (!listeners.has(type)) listeners.set(type, []);
-          listeners.get(type).push(fn);
-        },
-        click() {
-          if (el.disabled) return;
-          for (const fn of listeners.get('click') || []) {
-            fn({ type: 'click', target: el });
-          }
-        },
-      };
-      return el;
-    }
-
-    const mockDoc = {
-      createElement: (tag) => createMiniEl(tag),
-      createElementNS: (_ns, tag) => createMiniEl(tag),
-    };
-
-    const findByClass = (root, cls) => {
-      if (root.className.split(/\s+/).includes(cls)) return root;
-      for (const child of root.children) {
-        const hit = findByClass(child, cls);
-        if (hit) return hit;
-      }
-      return null;
-    };
-
-    const sentEnvelopes = [];
-    const boundPayloads = [];
-    let observedWaitSignal = null;
-
-    const handle = createConnectWorkspaceView({
-      appName: 'Paint Studio',
-      entrypointTool: 'open_paint_studio',
-      canSendMessage: true,
-      document: mockDoc,
-      sendMessage: async (text) => {
-        sentEnvelopes.push(text);
-      },
-      callWaitTool: async (_params, signal) => {
-        observedWaitSignal = signal;
-        return new Promise((_resolve, reject) => {
-          signal.addEventListener(
-            'abort',
-            () => {
-              const err = new Error('aborted');
-              err.name = 'AbortError';
-              reject(err);
-            },
-            { once: true }
-          );
-        });
-      },
-      onBound: (payload) => {
-        boundPayloads.push(payload);
-      },
-    });
-
-    const btn = findByClass(handle.element, 'kit-btn-primary');
-    assert.ok(btn);
-    assert.equal(handle.getState(), 'idle');
-    assert.equal(btn.textContent, 'Connect Workspace');
-
-    // Click triggers message envelope + sequential wait burst
-    btn.click();
-    await new Promise((r) => setTimeout(r, 10));
-
-    assert.equal(handle.getState(), 'connecting');
-    assert.equal(btn.disabled, true);
-    assert.equal(btn.textContent, 'Connecting...');
-    assert.equal(sentEnvelopes.length, 1);
-    assert.match(sentEnvelopes[0], /^\[Paint Studio · Connect Workspace\]/);
-    assert.match(sentEnvelopes[0], /open_paint_studio/);
-    assert.ok(observedWaitSignal);
-    assert.equal(observedWaitSignal.aborted, false);
-
-    // hostcontextchanged capability refresh preserves connecting state
-    handle.setCanSendMessage(true);
-    assert.equal(handle.getState(), 'connecting');
-    assert.equal(btn.disabled, true);
-
-    // Native ontoolresult arriving first aborts active wait and delivers bound once
-    handle.notifyExternalBound({ workspace: '/repo/native-bound' });
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(observedWaitSignal.aborted, true);
-    assert.equal(handle.getState(), 'bound');
-    assert.deepEqual(boundPayloads, [{ workspace: '/repo/native-bound' }]);
-
-    // Verify canonical envelope helper with kit token (including bind_error guidance from kit v0.2.1)
-    const tok = apiMod.generateBindToken();
-    assert.equal(
-      formatConnectMessage('Paint Studio', 'open_paint_studio', tok),
-      `[Paint Studio · Connect Workspace]\nOpen this conversation's active workspace in Paint Studio by calling open_paint_studio with the active workspace path and bind_token "${tok}". If this conversation has no active workspace, call open_paint_studio with bind_token "${tok}" and bind_error "<reason>" instead of guessing a path.`
-    );
-
-    handle.destroy();
-  });
-
-  test('Kit AuthSetupController with toAuthStatusSnapshot enforces anti-auto-close guard and Continue gating', async () => {
-    const { AuthSetupController } = await import('@danicat/mcp-app-kit-ui/auth-setup');
-
-    const initialSettings = {
-      env_path: '/plugin-data/.env',
-      env_exists: false,
-      auth: {
-        configured: false,
-        backend: 'none',
-        source: 'none',
-        project: '',
-        location: 'global',
-        detail: 'Not configured',
-      },
-    };
-    const snapshot = apiMod.toAuthStatusSnapshot(initialSettings);
-    assert.deepEqual(snapshot, {
-      configured: false,
-      backend: 'none',
-      envPath: '/plugin-data/.env',
-      envExists: false,
-      source: 'none',
-      project: '',
-      location: 'global',
-      detail: 'Not configured',
-    });
-
-    let continued = 0;
-    const controller = new AuthSetupController({
-      status: snapshot,
-      open: true,
-      allowDismiss: false,
-      bridge: {
-        configureEnterpriseAuth: async ({ project, location }) => ({
-          status: {
-            ...snapshot,
-            configured: false,
-            backend: 'gemini_enterprise',
-            project,
-            location,
-            detail: 'Saved',
-          },
-        }),
-        refreshAuth: async ({ expected_backend }) => ({
-          ok: true,
-          status: {
-            ...snapshot,
-            configured: true,
-            backend: expected_backend,
-            project: 'demo-proj',
-            location: 'global',
-            detail: 'Verified',
-          },
-        }),
-      },
-      onContinue: () => {
-        continued++;
-      },
-    });
-
-    // Save alone never enables Continue or closes the screen
-    controller.setEnterpriseFields({ project: 'demo-proj', location: 'global' });
-    await controller.saveEnterprise();
-    assert.equal(controller.getSnapshot().authSetupOpen, true);
-    assert.equal(controller.canContinue(), false);
-    assert.equal(controller.continueSetup(), false);
-
-    // Background status update turning configured=true must NEVER auto-close
-    controller.receiveStatusUpdate({
-      ...snapshot,
-      configured: true,
-      backend: 'gemini_enterprise',
-      project: 'demo-proj',
-      location: 'us-central1',
-    });
-    assert.equal(controller.getSnapshot().authSetupOpen, true);
-
-    // Test passes -> enables Continue, still waits for explicit click
-    await controller.testEnterprise();
-    assert.equal(controller.getSnapshot().authSetupOpen, true);
-    assert.equal(controller.canContinue(), true);
-    assert.equal(continued, 0);
-
-    // Explicit Continue closes screen and triggers callback
-    assert.equal(controller.continueSetup(), true);
-    assert.equal(controller.getSnapshot().authSetupOpen, false);
-    assert.equal(continued, 1);
   });
 
   test('setUserThemePreference and applyHostContext layer user overrides cleanly over @danicat/mcp-app-kit-ui/theme', () => {

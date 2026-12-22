@@ -140,6 +140,9 @@ function createMockDom() {
   const documentMock = {
     body,
     createElement,
+    createElementNS(_ns, tag) {
+      return createElement(tag);
+    },
     getElementById(id) {
       return elementsById.get(id) ?? null;
     },
@@ -210,21 +213,8 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     assert.equal(apiMod.parseApiErrorMessage('   ', 404, 'Not Found'), 'HTTP 404: Not Found');
   });
 
-  test('getTransferConfig throws plain-English startup error with zero implementation leaks', () => {
-    assert.equal(apiMod.getStudioMode, undefined);
-    assert.equal(apiMod.callSetWorkspace, undefined);
-    assert.equal(apiMod.saveDraftBinary, undefined);
-    assert.equal(apiMod.loadDraftBinary, undefined);
-    assert.equal(apiMod.clearDraftBinary, undefined);
-    assert.equal(apiMod.ensureAppState, undefined);
-    assert.throws(
-      () => apiMod.getTransferConfig(),
-      (err) => {
-        assert.match(err.message, /still starting up/i);
-        assert.equal(/loopback transfer channel|app state bootstrap/i.test(err.message), false);
-        return true;
-      }
-    );
+  test('getTransferConfig fails fast before app state bootstrap', () => {
+    assert.throws(() => apiMod.getTransferConfig(), /still starting up/i);
   });
 
   test('isOverlayBlocking and shouldIgnoreCanvasShortcut block behind auth, connect, dialog[open], and .modal-overlay gates', async () => {
@@ -295,70 +285,17 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     }
   });
 
-  test('fetchLoopback (from @danicat/mcp-app-kit-ui/loopback) produces actionable LoopbackFetchError diagnostics', async () => {
-    await assert.rejects(
-      () =>
-        apiMod.fetchLoopback('http://127.0.0.1:62565/api/stage', {
-          method: 'POST',
-          action: 'Upload "cat-sketch.png"',
-          fetchImpl: async () => {
-            throw new TypeError('Failed to fetch');
-          },
-        }),
-      (err) => {
-        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
-        assert.notEqual(err.message.trim(), 'Failed to fetch');
-        assert.match(err.message, /Upload "cat-sketch\.png" failed/i);
-        assert.match(err.message, /re-open|reconnect|local loopback server/i);
-        return true;
-      }
+  test('isScratchWorkspacePath mechanical guard prevents scratch directories from binding as workspaces', () => {
+    assert.equal(apiMod.isScratchWorkspacePath('/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1'), true);
+    assert.equal(apiMod.isScratchWorkspacePath('/Users/test/projects/paint-studio'), false);
+    assert.equal(
+      apiMod.extractWorkspaceFromPayload({
+        workspace: '/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1',
+      }),
+      ''
     );
-
-    await assert.rejects(
-      () =>
-        apiMod.fetchLoopback('http://127.0.0.1:62565/api/stage', {
-          method: 'POST',
-          token: 'test-token',
-          action: 'Upload "cat-sketch.png"',
-          fetchImpl: async (_url, init) => {
-            const headers = new Headers(init?.headers);
-            assert.equal(headers.get('Authorization'), 'Bearer test-token');
-            return new Response(
-              JSON.stringify({ error: 'Unauthorized: missing or invalid authentication token.' }),
-              { status: 401, statusText: 'Unauthorized' }
-            );
-          },
-        }),
-      (err) => {
-        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
-        assert.equal(err.status, 401);
-        assert.equal(err.causeKind, 'auth');
-        assert.match(err.message, /Upload "cat-sketch\.png" failed/i);
-        assert.match(err.message, /token/i);
-        return true;
-      }
-    );
-
-    await assert.rejects(
-      () =>
-        apiMod.fetchLoopback('http://127.0.0.1:62565/api/save', {
-          method: 'POST',
-          action: 'Save "cat-sketch.png"',
-          fetchImpl: async () =>
-            new Response(JSON.stringify({ error: 'Access denied' }), {
-              status: 403,
-              statusText: 'Forbidden',
-            }),
-        }),
-      (err) => {
-        assert.equal(err instanceof apiMod.LoopbackFetchError, true);
-        assert.equal(err.status, 403);
-        assert.equal(err.causeKind, 'auth');
-        assert.match(err.message, /Save "cat-sketch\.png" failed/i);
-        assert.match(err.message, /workspace|session token/i);
-        return true;
-      }
-    );
+    apiMod.setActiveWorkspaceState('/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1');
+    assert.equal(apiMod.getActiveWorkspace(), '');
   });
 
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {

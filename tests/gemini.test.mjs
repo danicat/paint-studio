@@ -19,7 +19,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import * as geminiModule from '../server/services/gemini.mjs';
 import {
   DEFAULT_MODEL,
   STYLE_PRESETS,
@@ -27,11 +26,11 @@ import {
   GeminiService,
 } from '../server/services/gemini.mjs';
 import {
-  MANAGED_AUTH_ENV_VARS,
   loadDotEnv,
   resolveAuthFromValues,
   resolveEnvPath,
 } from '../server/lib/dotenv.mjs';
+import { installHermeticProcessEnv } from './helpers/hermetic-env.mjs';
 
 const VALID_PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
@@ -39,44 +38,68 @@ const VALID_PNG = Buffer.concat([
 ]);
 const VALID_PNG_DATA_URL = `data:image/png;base64,${VALID_PNG.toString('base64')}`;
 
-function snapshotManagedEnv() {
-  const prev = {};
-  for (const key of MANAGED_AUTH_ENV_VARS) {
-    prev[key] = process.env[key];
-  }
-  return prev;
-}
+describe('Gemini Service: Model Probe', () => {
+  test('testModel runs a real zero-fallback probe against the exact requested model ID and fails fast on 404 or invalid IDs', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-model-probe-'));
+    const restoreEnv = installHermeticProcessEnv({ fakeHome: tempDir });
+    const envPath = resolveEnvPath(tempDir);
+    fs.writeFileSync(
+      envPath,
+      'GOOGLE_GENAI_USE_ENTERPRISE=true\nGOOGLE_CLOUD_PROJECT=probe-proj\nGOOGLE_CLOUD_LOCATION=global\n',
+      'utf-8'
+    );
 
-function restoreManagedEnv(prev) {
-  for (const key of MANAGED_AUTH_ENV_VARS) {
-    if (prev[key] === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = prev[key];
-    }
-  }
-}
+    const probedModels = [];
+    const mockClient = {
+      models: {
+        get: async ({ model, config }) => {
+          probedModels.push(model);
+          assert.ok(config?.abortSignal instanceof AbortSignal);
+          if (model === 'nonexistent-model-xyz') {
+            const err = new Error('model not found');
+            err.status = 404;
+            throw err;
+          }
+          return { name: model };
+        },
+      },
+    };
 
-describe('Gemini Service: STYLE_PRESETS', () => {
-  const EXPECTED_PRESETS = ['polish', 'watercolor', '2d-anime'];
+    try {
+      const service = new GeminiService({ dataDir: tempDir, client: mockClient });
 
-  test('defaults to Nano Banana 2 Lite (gemini-3.1-flash-lite-image) and removes GeminiRefineService alias', () => {
-    assert.equal(DEFAULT_MODEL, 'gemini-3.1-flash-lite-image');
-    assert.equal(typeof GeminiService, 'function');
-    assert.equal('GeminiRefineService' in geminiModule, false);
-  });
+      const okRes = await service.testModel('gemini-nano-banana-3');
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.model, 'gemini-nano-banana-3');
+      assert.equal(typeof okRes.latencyMs, 'number');
 
-  test('exposes the exact 3 UI presets with non-empty prompts, no-external-elements rules, and no em dashes', () => {
-    assert.deepEqual(Object.keys(STYLE_PRESETS), EXPECTED_PRESETS);
-    for (const [key, prompt] of Object.entries(STYLE_PRESETS)) {
-      assert.equal(typeof prompt, 'string', `Preset "${key}" must be a string`);
-      assert.ok(prompt.trim().length > 20, `Preset "${key}" prompt must be meaningful`);
-      assert.ok(!prompt.includes('\u2014'), `Preset "${key}" must not contain em dashes`);
-      assert.match(
-        prompt,
-        /do not (?:introduce|add|invent).*background/is,
-        `Preset "${key}" must explicitly prohibit adding backgrounds or external elements`
+      const slashRes = await service.testModel('publishers/google/models/gemini-nano-banana-2.1');
+      assert.equal(slashRes.ok, true);
+      assert.equal(slashRes.model, 'publishers/google/models/gemini-nano-banana-2.1');
+
+      await assert.rejects(
+        () => service.testModel('nonexistent-model-xyz'),
+        (err) => {
+          assert.match(err.message, /nonexistent-model-xyz/);
+          assert.match(err.message, /404/);
+          return true;
+        }
       );
+
+      // Zero fallback: only the exact requested model IDs were probed
+      assert.deepEqual(probedModels, [
+        'gemini-nano-banana-3',
+        'publishers/google/models/gemini-nano-banana-2.1',
+        'nonexistent-model-xyz',
+      ]);
+
+      await assert.rejects(() => service.testModel(''), /Invalid model identifier/);
+      await assert.rejects(() => service.testModel('bad model id'), /Invalid model identifier/);
+      await assert.rejects(() => service.testModel('bad?query'), /Invalid model identifier/);
+      await assert.rejects(() => service.testModel('../escape'), /Invalid model identifier/);
+    } finally {
+      restoreEnv();
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });
@@ -101,8 +124,8 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
   });
 
   test('isolated ${PLUGIN_DATA}/.env + loadDotEnv ignores ambient process.env and NEVER mutates process.env', async () => {
-    const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-gemini-env-'));
+    const restoreEnv = installHermeticProcessEnv({ fakeHome: tempDir });
     const envPath = resolveEnvPath(tempDir);
 
     try {
@@ -190,25 +213,23 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       assert.equal(process.env.GOOGLE_GENAI_USE_ENTERPRISE, 'true');
       assert.equal(service.getSettings().auth.configured, false);
     } finally {
-      restoreManagedEnv(prevEnv);
+      restoreEnv();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
   test('loadDotEnv returns ONLY managed keys and never touches process.env', () => {
-    const prevEnv = snapshotManagedEnv();
-    const prevNodeOptions = process.env.NODE_OPTIONS;
-    const prevAllowedRoots = process.env.PAINT_STUDIO_ALLOWED_ROOTS;
-    const prevCustom = process.env.CUSTOM_UNMANAGED;
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-unmanaged-env-'));
+    const restoreEnv = installHermeticProcessEnv({
+      fakeHome: tempDir,
+      overrides: {
+        NODE_OPTIONS: undefined,
+        CUSTOM_UNMANAGED: undefined,
+      },
+    });
     const envPath = resolveEnvPath(tempDir);
 
     try {
-      delete process.env.GEMINI_API_KEY;
-      delete process.env.MODEL;
-      delete process.env.NODE_OPTIONS;
-      delete process.env.PAINT_STUDIO_ALLOWED_ROOTS;
-      delete process.env.CUSTOM_UNMANAGED;
 
       fs.writeFileSync(
         envPath,
@@ -253,20 +274,14 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
       assert.equal(resolved.configured, true);
       assert.equal(resolved.backend, 'gemini_api');
     } finally {
-      restoreManagedEnv(prevEnv);
-      if (prevNodeOptions === undefined) delete process.env.NODE_OPTIONS;
-      else process.env.NODE_OPTIONS = prevNodeOptions;
-      if (prevAllowedRoots === undefined) delete process.env.PAINT_STUDIO_ALLOWED_ROOTS;
-      else process.env.PAINT_STUDIO_ALLOWED_ROOTS = prevAllowedRoots;
-      if (prevCustom === undefined) delete process.env.CUSTOM_UNMANAGED;
-      else process.env.CUSTOM_UNMANAGED = prevCustom;
+      restoreEnv();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
   test('refreshAuth enforces missing .env, backend mismatch, deterministic probe, and safe error summaries', async () => {
-    const prevEnv = snapshotManagedEnv();
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-gemini-probe-'));
+    const restoreEnv = installHermeticProcessEnv({ fakeHome: tempDir });
 
     try {
       let probeCalls = 0;
@@ -325,7 +340,7 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
         }
       );
     } finally {
-      restoreManagedEnv(prevEnv);
+      restoreEnv();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

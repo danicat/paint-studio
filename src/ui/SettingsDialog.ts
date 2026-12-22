@@ -15,6 +15,12 @@
  */
 
 import {
+  createModelSelector,
+  type ModelSelectorHandle,
+  type ModelSelectorSnapshot,
+  type ModelTestResult,
+} from '@danicat/mcp-app-kit-ui/model-picker';
+import {
   applySettingsPatch,
   getScopedSettingValue,
   isWorkspaceOverridden,
@@ -28,11 +34,20 @@ import {
   renderWorkspaceOverrideIndicator,
   type SettingsDialogHandle,
 } from '@danicat/mcp-app-kit-ui/settings-dialog';
+import {
+  createToolbarLayoutSetting,
+  type ToolbarLayout,
+  type ToolbarLayoutSettingHandle,
+  type ToolbarLayoutSnapshot,
+} from '@danicat/mcp-app-kit-ui/toolbar';
 import logoSvg from '../../assets/logo.svg?raw';
 import {
+  AI_MODEL_PRESETS,
+  DEFAULT_AI_MODEL,
   DEFAULT_PAINT_STUDIO_PREFERENCES,
   callAppGetSettings,
   callSavePreferences,
+  callTestModel,
   getActiveWorkspace,
   getActiveWorktree,
   getAuthSettings,
@@ -46,9 +61,9 @@ import {
   type CanvasPreset,
   type PaintStudioPreferences,
   type ThemePreference,
-  type ToolbarLayoutMode,
 } from '../utils/api.ts';
 import { ICONS } from './icons.ts';
+import { getDefaultModalStack } from './Modal.ts';
 import { NotificationManager } from './Notification.ts';
 
 export interface SettingsDialogOptions {
@@ -63,7 +78,8 @@ const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
   { value: '1920x1080', label: '1920 × 1080' },
 ];
 
-type TieredSettingKey = 'canvasPreset' | 'theme' | 'toolbarLayout';
+type TieredSettingKey = 'canvasPreset' | 'theme' | 'toolbarLayout' | 'aiModel';
+type ManualOverrideKey = 'canvasPreset' | 'theme';
 
 function workspaceDisplayLabel(workspacePath: string): string {
   const repo = getActiveWorktree()?.repo?.trim();
@@ -82,10 +98,11 @@ function workspaceDisplayLabel(workspacePath: string): string {
 export class SettingsDialog {
   private readonly handle: SettingsDialogHandle;
   private readonly options: SettingsDialogOptions;
+  private readonly modelSelector: ModelSelectorHandle;
+  private readonly toolbarLayoutSetting: ToolbarLayoutSettingHandle;
   private readonly presetSelect: HTMLSelectElement;
   private readonly themeButtons: HTMLButtonElement[];
-  private readonly toolbarLayoutButtons: HTMLButtonElement[];
-  private readonly overrideSlots: Record<TieredSettingKey, HTMLElement>;
+  private readonly overrideSlots: Record<ManualOverrideKey, HTMLElement>;
   private readonly statusText: HTMLElement;
   private readonly shortcutHandler: (e: KeyboardEvent) => void;
   private snapshot: TwoTierSettingsSnapshot<PaintStudioPreferences>;
@@ -99,11 +116,14 @@ export class SettingsDialog {
       title: 'Paint Studio Settings',
       titleId: 'settings-dialog-title',
       bindShortcut: false,
+      modalStack: getDefaultModalStack(),
       scopes: {
         workspaceBound: Boolean(initialWorkspace),
         workspaceLabel: workspaceDisplayLabel(initialWorkspace),
         initialScope: 'global',
-        onScopeChange: () => {
+        onScopeChange: (scope) => {
+          this.modelSelector.setScope(scope);
+          this.toolbarLayoutSetting.setScope(scope);
           this.renderForActiveScope();
         },
       },
@@ -173,12 +193,12 @@ export class SettingsDialog {
 
     this.shortcutHandler = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key !== ',') return;
-      // Never raise Settings over active App AI Auth, Bind lock, or error overlays
-      const authHostOpen = Array.from(document.querySelectorAll('.kit-auth-dialog-host')).some(
-        (host) => Boolean(host.shadowRoot?.querySelector('dialog[open]'))
-      );
+      // Never raise Settings over active App AI Auth, File Picker, Bind lock, or error overlays
+      const otherDialogOpen = Array.from(
+        document.querySelectorAll('.kit-auth-dialog-host, .kit-file-picker-host, .kit-modal-host')
+      ).some((host) => Boolean(host.shadowRoot?.querySelector('dialog[open]')));
       if (
-        authHostOpen ||
+        otherDialogOpen ||
         document.querySelector(
           '.kit-auth-host:not([hidden]), .kit-auth-setup:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"], .modal-overlay'
         )
@@ -216,6 +236,26 @@ export class SettingsDialog {
       void this.options.onOpenConfigureAi();
     });
 
+    // Shared App AI Model Picker (@danicat/mcp-app-kit-ui/model-picker)
+    this.modelSelector = createModelSelector({
+      title: 'App AI Model',
+      description: 'Used by Gemini Refine. Pick a preset or enter any custom Gemini model ID.',
+      defaultModel: DEFAULT_AI_MODEL,
+      presets: AI_MODEL_PRESETS,
+      scope: this.handle.getScope(),
+      snapshot: this.buildModelSnapshot(),
+      onSave: async (modelId, scope) => {
+        await this.updateTieredSetting('aiModel', modelId, scope);
+      },
+      onTest: async (modelId): Promise<ModelTestResult> => {
+        return await this.runLiveModelTest(modelId);
+      },
+      onResetWorkspaceOverride: async () => {
+        await this.resetWorkspaceKey('aiModel');
+      },
+    });
+    this.handle.body.appendChild(this.modelSelector.element);
+
     // Canvas defaults card
     const canvasCard = document.createElement('section');
     canvasCard.className = 'kit-settings-card';
@@ -236,7 +276,7 @@ export class SettingsDialog {
     `;
     this.handle.body.appendChild(canvasCard);
 
-    // Appearance card
+    // Appearance card (Theme + shared kit Tool bar layout setting)
     const appearanceCard = document.createElement('section');
     appearanceCard.className = 'kit-settings-card';
     appearanceCard.setAttribute('aria-label', 'Appearance settings');
@@ -255,17 +295,22 @@ export class SettingsDialog {
         </div>
         <div id="settings-override-theme" class="settings-override-slot"></div>
       </div>
-      <div class="settings-row-group">
-        <div class="settings-row">
-          <span>Tool options bar</span>
-          <div class="seg-control" role="group" aria-label="Tool options bar layout">
-            <button type="button" class="seg-btn" data-toolbar-layout="wrap" aria-pressed="true">Wrap</button>
-            <button type="button" class="seg-btn" data-toolbar-layout="scroll" aria-pressed="false">Scroll</button>
-          </div>
-        </div>
-        <div id="settings-override-toolbarLayout" class="settings-override-slot"></div>
-      </div>
     `;
+
+    this.toolbarLayoutSetting = createToolbarLayoutSetting({
+      label: 'Tool bar layout',
+      bare: true,
+      defaultLayout: 'wrap',
+      scope: this.handle.getScope(),
+      snapshot: this.buildToolbarLayoutSnapshot(),
+      onChange: async (layout: ToolbarLayout, scope: SettingsScope) => {
+        await this.updateTieredSetting('toolbarLayout', layout, scope);
+      },
+      onResetWorkspaceOverride: async () => {
+        await this.resetWorkspaceKey('toolbarLayout');
+      },
+    });
+    appearanceCard.appendChild(this.toolbarLayoutSetting.element);
     this.handle.body.appendChild(appearanceCard);
 
     // Compact footer with save confirmation & Done button
@@ -284,13 +329,9 @@ export class SettingsDialog {
     this.themeButtons = Array.from(
       appearanceCard.querySelectorAll<HTMLButtonElement>('[data-theme-pref]')
     );
-    this.toolbarLayoutButtons = Array.from(
-      appearanceCard.querySelectorAll<HTMLButtonElement>('[data-toolbar-layout]')
-    );
     this.overrideSlots = {
       canvasPreset: canvasCard.querySelector('#settings-override-canvasPreset') as HTMLElement,
       theme: appearanceCard.querySelector('#settings-override-theme') as HTMLElement,
-      toolbarLayout: appearanceCard.querySelector('#settings-override-toolbarLayout') as HTMLElement,
     };
     this.statusText = footer.querySelector('#settings-save-status-text') as HTMLElement;
 
@@ -306,16 +347,49 @@ export class SettingsDialog {
       });
     }
 
-    for (const btn of this.toolbarLayoutButtons) {
-      btn.addEventListener('click', () => {
-        const layout = btn.dataset.toolbarLayout as ToolbarLayoutMode;
-        void this.updateTieredSetting('toolbarLayout', layout);
-      });
-    }
-
     footer.querySelector('#settings-done-btn')?.addEventListener('click', () => {
       this.close();
     });
+  }
+
+  private buildModelSnapshot(): ModelSelectorSnapshot {
+    const defaultModel = getAuthSettings()?.model?.trim() || DEFAULT_AI_MODEL;
+    return {
+      globalModel:
+        typeof this.snapshot.global.aiModel === 'string' && this.snapshot.global.aiModel.trim()
+          ? this.snapshot.global.aiModel.trim()
+          : undefined,
+      workspaceModel:
+        typeof this.snapshot.workspace.aiModel === 'string' &&
+        this.snapshot.workspace.aiModel.trim()
+          ? this.snapshot.workspace.aiModel.trim()
+          : undefined,
+      workspaceOverridden:
+        this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, 'aiModel'),
+      workspaceBound: this.snapshot.workspaceBound,
+      defaultModel,
+    };
+  }
+
+  private buildToolbarLayoutSnapshot(): ToolbarLayoutSnapshot {
+    return {
+      globalLayout: this.snapshot.global.toolbarLayout,
+      workspaceLayout: this.snapshot.workspace.toolbarLayout,
+      workspaceOverridden:
+        this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, 'toolbarLayout'),
+      workspaceBound: this.snapshot.workspaceBound,
+      defaultLayout: 'wrap',
+    };
+  }
+
+  private async runLiveModelTest(modelId: string): Promise<ModelTestResult> {
+    if (typeof window === 'undefined' || window.parent === window) {
+      return {
+        ok: false,
+        message: 'Live model probing requires an active MCP host connection.',
+      };
+    }
+    return await callTestModel(modelId);
   }
 
   private applyEffectiveUiPreferences(effective: PaintStudioPreferences): void {
@@ -327,9 +401,10 @@ export class SettingsDialog {
 
   private async updateTieredSetting<K extends TieredSettingKey>(
     key: K,
-    value: PaintStudioPreferences[K]
+    value: PaintStudioPreferences[K],
+    explicitScope?: SettingsScope
   ): Promise<void> {
-    const scope: SettingsScope = this.handle.getScope();
+    const scope: SettingsScope = explicitScope ?? this.handle.getScope();
     this.snapshot = applySettingsPatch(this.snapshot, scope, { [key]: value });
     setPreferencesSnapshot(this.snapshot);
     this.applyEffectiveUiPreferences(this.snapshot.effective);
@@ -358,6 +433,7 @@ export class SettingsDialog {
         'Failed to Save Setting',
         err instanceof Error ? err.message : String(err)
       );
+      throw err;
     }
   }
 
@@ -390,18 +466,13 @@ export class SettingsDialog {
         'Failed to Reset Setting',
         err instanceof Error ? err.message : String(err)
       );
+      throw err;
     }
   }
 
   private syncThemeButtons(activeTheme: ThemePreference): void {
     for (const btn of this.themeButtons) {
       btn.setAttribute('aria-pressed', String(btn.dataset.themePref === activeTheme));
-    }
-  }
-
-  private syncToolbarLayoutButtons(activeLayout: ToolbarLayoutMode): void {
-    for (const btn of this.toolbarLayoutButtons) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.toolbarLayout === activeLayout));
     }
   }
 
@@ -413,16 +484,20 @@ export class SettingsDialog {
     const activeTheme =
       (getScopedSettingValue(this.snapshot, scope, 'theme') as ThemePreference | undefined) ??
       getUserThemePreference();
-    const activeLayout =
-      (getScopedSettingValue(this.snapshot, scope, 'toolbarLayout') as
-        | ToolbarLayoutMode
-        | undefined) ?? getToolbarLayoutMode();
 
     this.presetSelect.value = activePreset;
     this.syncThemeButtons(activeTheme);
-    this.syncToolbarLayoutButtons(activeLayout);
 
-    for (const key of ['canvasPreset', 'theme', 'toolbarLayout'] as TieredSettingKey[]) {
+    this.modelSelector.setScope(scope);
+    this.modelSelector.setSnapshot(this.buildModelSnapshot());
+
+    this.toolbarLayoutSetting.setScope(scope);
+    this.toolbarLayoutSetting.setSnapshot(this.buildToolbarLayoutSnapshot());
+    if (!this.snapshot.global.toolbarLayout && !this.snapshot.workspace.toolbarLayout) {
+      this.toolbarLayoutSetting.setLayout(getToolbarLayoutMode());
+    }
+
+    for (const key of ['canvasPreset', 'theme'] as ManualOverrideKey[]) {
       const slot = this.overrideSlots[key];
       const overridden = this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, key);
       const indicator = renderWorkspaceOverrideIndicator(overridden, () => {
@@ -501,6 +576,8 @@ export class SettingsDialog {
 
   public destroy(): void {
     window.removeEventListener('keydown', this.shortcutHandler);
+    this.modelSelector.destroy();
+    this.toolbarLayoutSetting.destroy();
     this.handle.destroy();
   }
 }

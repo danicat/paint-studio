@@ -14,6 +14,11 @@
  * limitations under the License.
  */
 
+import {
+  createResponsiveToolbar,
+  type ResponsiveToolbarHandle,
+  type ToolbarLayout,
+} from '@danicat/mcp-app-kit-ui/toolbar';
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import { ShapeTool } from '../engine/tools/ShapeTool.ts';
 import { SelectionTool } from '../engine/tools/SelectionTool.ts';
@@ -21,12 +26,15 @@ import { DragTool } from '../engine/tools/DragTool.ts';
 import { BucketTool } from '../engine/tools/BucketTool.ts';
 import { TextTool } from '../engine/tools/TextTool.ts';
 import { EraserTool } from '../engine/tools/EraserTool.ts';
+import { getToolbarLayoutMode, onToolbarLayoutChange } from '../utils/api.ts';
 import { ICONS } from './icons.ts';
-import { installToolbarFocusgroupFallback, upgradeToolbarTooltips } from './a11y.ts';
+import { installToolbarFocusgroupFallback } from './a11y.ts';
 
 export class PropertyBar {
   private engine: CanvasEngine;
   private container: HTMLElement;
+  private responsiveToolbar: ResponsiveToolbarHandle | null = null;
+  private unsubscribeLayout: (() => void) | null = null;
   private onToggleAiRefine: (() => boolean | Promise<boolean>) | null = null;
   private onPasteTrigger: (() => void | Promise<void>) | null = null;
 
@@ -57,8 +65,14 @@ export class PropertyBar {
     this.render();
     this.bindEvents();
     this.syncActiveTool(this.engine.activeTool);
+    this.unsubscribeLayout = onToolbarLayoutChange((mode) => {
+      this.setToolbarLayout(mode);
+    });
     installToolbarFocusgroupFallback(this.container);
-    upgradeToolbarTooltips(this.container);
+  }
+
+  public setToolbarLayout(layout: ToolbarLayout): void {
+    this.responsiveToolbar?.setLayout(layout);
   }
 
   public setAiRefineExpanded(expanded: boolean): void {
@@ -66,10 +80,17 @@ export class PropertyBar {
   }
 
   private render(): void {
-    this.container.innerHTML = `
-      <div class="property-bar-inner" role="toolbar" focusgroup="toolbar wrap" aria-label="Tool properties">
+    this.container.textContent = '';
+
+    this.responsiveToolbar = createResponsiveToolbar({
+      layout: getToolbarLayoutMode(),
+      ariaLabel: 'Tool properties',
+      className: 'property-bar-inner',
+    });
+    this.responsiveToolbar.element.setAttribute('focusgroup', 'toolbar wrap');
+    this.responsiveToolbar.element.innerHTML = `
         <div id="prop-stroke-controls" class="prop-stroke-controls">
-          <div class="prop-group" title="Tool size">
+          <div class="prop-group" data-kit-tooltip="Tool size" data-kit-tooltip-placement="bottom">
             <span class="prop-label" id="prop-size-label">Size</span>
             <input type="range" id="prop-brush-size" min="1" max="100" class="range-slider range-sm" aria-label="Tool size" />
             <span id="prop-brush-size-val" class="prop-value-pill"></span>
@@ -77,7 +98,7 @@ export class PropertyBar {
 
           <span class="h-sep" role="separator" aria-orientation="vertical"></span>
 
-          <div class="prop-group" title="Tool opacity">
+          <div class="prop-group" data-kit-tooltip="Tool opacity" data-kit-tooltip-placement="bottom">
             <span class="prop-label">Opacity</span>
             <input type="range" id="prop-brush-opacity" min="1" max="100" class="range-slider range-xs" aria-label="Tool opacity" />
             <span id="prop-brush-opacity-val" class="prop-value-pill"></span>
@@ -86,58 +107,61 @@ export class PropertyBar {
           <span class="h-sep" role="separator" aria-orientation="vertical"></span>
 
           <div class="prop-quick-palette" role="group" aria-label="Quick colors">
-            <button type="button" class="palette-dot" style="background:#09090b;" data-color="#09090b" title="Black" aria-label="Select Black"></button>
-            <button type="button" class="palette-dot" style="background:#ffffff;" data-color="#ffffff" title="White" aria-label="Select White"></button>
-            <button type="button" class="palette-dot" style="background:#ef4444;" data-color="#ef4444" title="Red" aria-label="Select Red"></button>
-            <button type="button" class="palette-dot" style="background:#f97316;" data-color="#f97316" title="Orange" aria-label="Select Orange"></button>
-            <button type="button" class="palette-dot" style="background:#22c55e;" data-color="#22c55e" title="Green" aria-label="Select Green"></button>
-            <button type="button" class="palette-dot" style="background:#3b82f6;" data-color="#3b82f6" title="Blue" aria-label="Select Blue"></button>
-            <button type="button" class="palette-dot palette-dot-extra" style="background:#eab308;" data-color="#eab308" title="Yellow" aria-label="Select Yellow"></button>
-            <button type="button" class="palette-dot palette-dot-extra" style="background:#06b6d4;" data-color="#06b6d4" title="Cyan" aria-label="Select Cyan"></button>
-            <button type="button" class="palette-dot palette-dot-extra" style="background:#8b5cf6;" data-color="#8b5cf6" title="Purple" aria-label="Select Purple"></button>
-            <button type="button" class="palette-dot palette-dot-extra" style="background:#ec4899;" data-color="#ec4899" title="Pink" aria-label="Select Pink"></button>
+            <button type="button" class="palette-dot" style="background:#09090b;" data-color="#09090b" data-kit-tooltip="Black" aria-label="Select Black"></button>
+            <button type="button" class="palette-dot" style="background:#ffffff;" data-color="#ffffff" data-kit-tooltip="White" aria-label="Select White"></button>
+            <button type="button" class="palette-dot" style="background:#ef4444;" data-color="#ef4444" data-kit-tooltip="Red" aria-label="Select Red"></button>
+            <button type="button" class="palette-dot" style="background:#f97316;" data-color="#f97316" data-kit-tooltip="Orange" aria-label="Select Orange"></button>
+            <button type="button" class="palette-dot" style="background:#22c55e;" data-color="#22c55e" data-kit-tooltip="Green" aria-label="Select Green"></button>
+            <button type="button" class="palette-dot" style="background:#3b82f6;" data-color="#3b82f6" data-kit-tooltip="Blue" aria-label="Select Blue"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#eab308;" data-color="#eab308" data-kit-tooltip="Yellow" aria-label="Select Yellow"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#06b6d4;" data-color="#06b6d4" data-kit-tooltip="Cyan" aria-label="Select Cyan"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#8b5cf6;" data-color="#8b5cf6" data-kit-tooltip="Purple" aria-label="Select Purple"></button>
+            <button type="button" class="palette-dot palette-dot-extra" style="background:#ec4899;" data-color="#ec4899" data-kit-tooltip="Pink" aria-label="Select Pink"></button>
           </div>
         </div>
 
         <div id="prop-shape-options" class="prop-context-group" style="display: none;">
           <span class="h-sep" role="separator" aria-orientation="vertical"></span>
-          <label class="checkbox-label" title="Fill closed shape with foreground color">
+          <label class="checkbox-label" data-kit-tooltip="Fill closed shape with foreground color">
             <input type="checkbox" id="prop-shape-fill" aria-label="Fill shape" />
             <span>Fill</span>
           </label>
         </div>
 
         <div id="prop-selection-options" class="prop-context-group prop-selection-group" style="display: none;" role="group" aria-label="Selection actions">
-          <button type="button" id="prop-sel-cut" class="btn btn-xs btn-outline prop-action-btn" title="Cut selection (⌘X)" aria-label="Cut selection" data-tip="Cut selection" data-kbd="⌘X" data-axis="block-end">${ICONS.scissors}<span>Cut</span></button>
-          <button type="button" id="prop-sel-copy" class="btn btn-xs btn-outline prop-action-btn" title="Copy selection (⌘C)" aria-label="Copy selection" data-tip="Copy selection" data-kbd="⌘C" data-axis="block-end">${ICONS.copy}<span>Copy</span></button>
-          <button type="button" id="prop-sel-paste" class="btn btn-xs btn-outline prop-action-btn" title="Paste (⌘V)" aria-label="Paste selection" data-tip="Paste" data-kbd="⌘V" data-axis="block-end">${ICONS.clipboard}<span>Paste</span></button>
-          <button type="button" id="prop-sel-delete" class="btn btn-xs btn-outline prop-action-btn" title="Clear pixels (⌫)" aria-label="Clear selection" data-tip="Clear selection" data-kbd="⌫" data-axis="block-end">${ICONS.trash}<span>Clear</span></button>
-          <button type="button" id="prop-sel-deselect" class="icon-btn" title="Deselect (Esc)" aria-label="Deselect" data-tip="Deselect" data-kbd="Esc" data-axis="block-end">${ICONS.close}</button>
+          <button type="button" id="prop-sel-cut" class="btn btn-xs btn-outline prop-action-btn" aria-label="Cut selection" data-kit-tooltip="Cut selection" data-kit-tooltip-kbd="⌘X" data-kit-tooltip-placement="bottom">${ICONS.scissors}<span>Cut</span></button>
+          <button type="button" id="prop-sel-copy" class="btn btn-xs btn-outline prop-action-btn" aria-label="Copy selection" data-kit-tooltip="Copy selection" data-kit-tooltip-kbd="⌘C" data-kit-tooltip-placement="bottom">${ICONS.copy}<span>Copy</span></button>
+          <button type="button" id="prop-sel-paste" class="btn btn-xs btn-outline prop-action-btn" aria-label="Paste selection" data-kit-tooltip="Paste" data-kit-tooltip-kbd="⌘V" data-kit-tooltip-placement="bottom">${ICONS.clipboard}<span>Paste</span></button>
+          <button type="button" id="prop-sel-delete" class="btn btn-xs btn-outline prop-action-btn" aria-label="Clear selection" data-kit-tooltip="Clear selection" data-kit-tooltip-kbd="⌫" data-kit-tooltip-placement="bottom">${ICONS.trash}<span>Clear</span></button>
+          <button type="button" id="prop-sel-deselect" class="icon-btn" aria-label="Deselect" data-kit-tooltip="Deselect" data-kit-tooltip-kbd="Esc" data-kit-tooltip-placement="bottom">${ICONS.close}</button>
         </div>
 
         <div id="prop-drag-options" class="prop-context-group" style="display: none;">
-          <button type="button" id="prop-drag-recenter" class="btn btn-xs btn-outline prop-action-btn" title="Fit canvas to viewport (⌘9)" aria-label="Fit view">
+          <button type="button" id="prop-drag-recenter" class="btn btn-xs btn-outline prop-action-btn" aria-label="Fit view" data-kit-tooltip="Fit canvas to viewport" data-kit-tooltip-kbd="⌘9" data-kit-tooltip-placement="bottom">
             ${ICONS.fitView}
             <span>Fit View</span>
           </button>
         </div>
-      </div>
-
-      <div class="zone-strip-right">
-        <button
-          type="button"
-          id="ai-refine-toggle-btn"
-          class="icon-btn"
-          aria-pressed="false"
-          aria-controls="ai-refine-bar"
-          aria-label="Gemini Refine (R)"
-          title="Gemini Refine (R)"
-          data-tip="Gemini Refine"
-          data-kbd="R"
-          data-axis="block-end"
-        >${ICONS.aiWand}</button>
-      </div>
     `;
+
+    const rightWrap = document.createElement('div');
+    rightWrap.className = 'zone-strip-right';
+    rightWrap.innerHTML = `
+      <button
+        type="button"
+        id="ai-refine-toggle-btn"
+        class="icon-btn"
+        aria-pressed="false"
+        aria-controls="ai-refine-bar"
+        aria-label="Gemini Refine (R)"
+        data-kit-tooltip="Gemini Refine"
+        data-kit-tooltip-kbd="R"
+        data-kit-tooltip-placement="bottom"
+      >${ICONS.aiWand}</button>
+    `;
+
+    this.container.appendChild(this.responsiveToolbar.element);
+    this.container.appendChild(rightWrap);
 
     this.sizeLabel = this.container.querySelector('#prop-size-label');
     this.sizeSlider = this.container.querySelector('#prop-brush-size');
@@ -319,5 +343,12 @@ export class PropertyBar {
     if (this.dragOptionsContainer) {
       this.dragOptionsContainer.style.display = isDrag ? 'inline-flex' : 'none';
     }
+  }
+
+  public destroy(): void {
+    this.unsubscribeLayout?.();
+    this.unsubscribeLayout = null;
+    this.responsiveToolbar?.destroy();
+    this.responsiveToolbar = null;
   }
 }

@@ -27,17 +27,15 @@ import {
 } from '@danicat/mcp-app-kit-ui/auth-setup';
 import {
   DEFAULT_BIND_REJECT_REASON,
-  createConnectWorkspaceView,
   createWorkspaceBindControl,
-  type ConnectWorkspaceViewHandle,
+  isScratchWorkspacePath,
   type WorkspaceBindControlHandle,
 } from '@danicat/mcp-app-kit-ui/bind';
 import {
   filterDraftsForScope,
-  showDraftRecoveryBanner as showKitDraftRecoveryBanner,
   type DraftSummary,
 } from '@danicat/mcp-app-kit-ui/drafts';
-import { createInlineNoticeBanner } from '@danicat/mcp-app-kit-ui/notice-banner';
+import { initKitTooltips } from '@danicat/mcp-app-kit-ui/feedback';
 import { CanvasEngine } from './engine/CanvasEngine.ts';
 import { AgentDock } from './ui/AgentDock.ts';
 import { mountAiRefineBar } from './ui/AiRefineBar.ts';
@@ -60,6 +58,7 @@ import {
   callWaitWorkspaceBind,
   discardUnsavedDraft,
   extractWorkspaceFromPayload,
+  fetchCanonicalDocumentSnapshot,
   fetchUnsavedDraft,
   formatErrorMessage,
   getActiveWorkspace,
@@ -75,7 +74,9 @@ import {
   setActiveWorkspaceState,
   setToolbarLayoutMode,
   setUserThemePreference,
+  syncCanvasToCanonicalDocument,
   toAuthStatusSnapshot,
+  waitForCanonicalDocumentChange,
   type AuthSettingsState,
   type CanvasPreset,
   type InitialFileSpec,
@@ -158,13 +159,13 @@ async function initStudio(): Promise<void> {
     const viewportContainer = document.getElementById('canvas-viewport-container');
     const workspaceBody = document.getElementById('workspace-body');
     const headerBar = document.getElementById('header-bar');
-    const bindErrorSlot = document.getElementById('bind-error-slot');
-    const draftRecoveryBanner = document.getElementById('draft-recovery-banner');
     const propertyBarContainer = document.getElementById('property-bar');
     const aiRefineBarContainer = document.getElementById('ai-refine-bar');
     const toolbarContainer = document.getElementById('toolbar-container');
     const layersContainer = document.getElementById('layers-container');
     const agentDockContainer = document.getElementById('agent-dock');
+
+    initKitTooltips({ root: document });
 
     if (
       !viewportContainer ||
@@ -199,14 +200,19 @@ async function initStudio(): Promise<void> {
 
     let prefTimer: ReturnType<typeof setTimeout> | null = null;
     let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    let docSyncTimer: ReturnType<typeof setTimeout> | null = null;
     let draftSaveDirty = false;
+    let docSyncDirty = false;
     let restoringDraft = false;
+    let applyingRemoteDoc = false;
+    let syncedRevision = -1;
+    let liveSyncAbort: AbortController | null = null;
+    let liveSyncAvailable = false;
 
-    const draftNoticeBanner = createInlineNoticeBanner();
-    draftRecoveryBanner?.replaceChildren(draftNoticeBanner.element);
+    let workspaceBindControlRef: WorkspaceBindControlHandle<PaintStudioOpenPayload> | null = null;
 
     const hideDraftRecoveryBanner = () => {
-      draftNoticeBanner.hide();
+      workspaceBindControlRef?.hideNotice();
     };
 
     const clearScopedDraftOnDisk = () => {
@@ -256,7 +262,6 @@ async function initStudio(): Promise<void> {
       userHasEdited = false;
     };
 
-    const activeConnectViews = new Set<ConnectWorkspaceViewHandle<PaintStudioOpenPayload>>();
     let applyPayloadRef: ((payload: PaintStudioOpenPayload) => Promise<void>) | null = null;
     const appRootEl = document.getElementById('app-root');
 
@@ -268,7 +273,7 @@ async function initStudio(): Promise<void> {
         unboundMode: 'scratch-resource',
         lockTarget: appRootEl,
         overlayParent: document.body,
-        errorContainer: bindErrorSlot,
+        autoMountNoticeSlot: true,
         sendMessage: async (text) => {
           await sendChatMessage(text);
         },
@@ -290,45 +295,11 @@ async function initStudio(): Promise<void> {
           void applyPayloadRef?.(payload);
         },
       });
-
-    const mountConnectWorkspace = (container: HTMLElement): (() => void) => {
-      const handle = createConnectWorkspaceView<PaintStudioOpenPayload>({
-        appName: 'Paint Studio',
-        entrypointTool: 'open_paint_studio',
-        canSendMessage: Boolean(getHostCapabilities()?.message),
-        sendMessage: async (text) => {
-          await sendChatMessage(text);
-        },
-        callWaitTool: async ({ bind_token, timeout_ms }, signal) => {
-          const res = await callWaitWorkspaceBind(bind_token, timeout_ms, signal);
-          if (res.bound && res.payload) {
-            return { status: 'bound', payload: res.payload };
-          }
-          if (res.rejected || res.status === 'rejected') {
-            return {
-              status: 'rejected',
-              reason: res.reason || DEFAULT_BIND_REJECT_REASON,
-            };
-          }
-          return { status: 'pending' };
-        },
-        onBound: (payload) => {
-          if (handlingExternalBind) return;
-          void applyPayloadRef?.(payload);
-        },
-      });
-      activeConnectViews.add(handle);
-      container.replaceChildren(handle.element);
-      return () => {
-        activeConnectViews.delete(handle);
-        handle.destroy();
-      };
-    };
+    workspaceBindControlRef = workspaceBindControl;
 
     const header = new Header(engine, headerBar, {
       onDocumentReset: resetDocumentEditState,
       onOpenSettings: () => settingsDialog?.open(),
-      mountConnectWorkspace,
       workspaceBindElement: workspaceBindControl.element,
       onResizeDrawerVisibilityChange: (open) => {
         toolbar?.setResizeActive(open);
@@ -598,7 +569,7 @@ async function initStudio(): Promise<void> {
         return;
       }
 
-      showKitDraftRecoveryBanner(draftNoticeBanner, scoped[0], {
+      workspaceBindControl.showDraftRecovery(scoped[0], {
         onOpen: () => {
           restoringDraft = true;
           void fetchUnsavedDraft()
@@ -636,10 +607,112 @@ async function initStudio(): Promise<void> {
       });
     };
 
+    const applyRemoteDocumentSnapshot = async (
+      preserveViewport: boolean,
+      onlyIfNonZero = false
+    ): Promise<boolean> => {
+      if (!connected || !getAppState()?.transfer?.token) return false;
+      const snap = await fetchCanonicalDocumentSnapshot();
+      liveSyncAvailable = true;
+      if (onlyIfNonZero && snap.revision === 0) {
+        syncedRevision = 0;
+        return false;
+      }
+      if (snap.revision <= syncedRevision) {
+        return false;
+      }
+      applyingRemoteDoc = true;
+      try {
+        parsePsd(snap.buffer, engine, {
+          preserveViewport,
+          layerIds: snap.layerIds,
+          activeLayerId: snap.activeLayerId,
+        });
+        syncedRevision = snap.revision;
+        setTrackedFile(snap.activeFilePath, null);
+        header.setCurrentDocumentName(snap.name && snap.name !== 'Untitled' ? snap.name : null);
+        userHasEdited = snap.dirty;
+        if (snap.dirty) {
+          hideDraftRecoveryBanner();
+        }
+        agentDock?.refreshChips();
+        return true;
+      } finally {
+        applyingRemoteDoc = false;
+      }
+    };
+
+    const syncLocalCanvasNow = async (): Promise<void> => {
+      if (
+        !connected ||
+        !liveSyncAvailable ||
+        applyingRemoteDoc ||
+        restoringDraft ||
+        !getAppState()?.transfer?.token
+      ) {
+        return;
+      }
+      docSyncDirty = false;
+      const psdBuffer = serializePsd(engine);
+      const activeLayer = engine.getActiveLayer();
+      const res = await syncCanvasToCanonicalDocument(psdBuffer, {
+        name: header.getCurrentDocumentName() || 'Untitled',
+        activeFilePath: currentFilePath,
+        dirty: userHasEdited,
+        layerIds: engine.layers.map((l) => l.id),
+        activeLayerId: activeLayer?.id || '',
+      });
+      if (res.revision > syncedRevision) {
+        syncedRevision = res.revision;
+      }
+    };
+
+    const scheduleDocSyncToServer = () => {
+      if (!connected || !liveSyncAvailable || applyingRemoteDoc || restoringDraft) return;
+      docSyncDirty = true;
+      if (docSyncTimer) clearTimeout(docSyncTimer);
+      docSyncTimer = setTimeout(() => {
+        docSyncTimer = null;
+        void syncLocalCanvasNow().catch(() => {});
+      }, 200);
+    };
+
+    const startLiveDocSyncLoop = () => {
+      if (!connected || !liveSyncAvailable || liveSyncAbort) return;
+      liveSyncAbort = new AbortController();
+      const signal = liveSyncAbort.signal;
+      void (async () => {
+        while (!signal.aborted && connected && liveSyncAvailable) {
+          try {
+            const res = await waitForCanonicalDocumentChange(syncedRevision, 15_000, signal);
+            if (signal.aborted) break;
+            if (res.changed && res.document && res.document.revision > syncedRevision) {
+              if (res.document.source === 'ui') {
+                syncedRevision = res.document.revision;
+              } else {
+                await applyRemoteDocumentSnapshot(true, false);
+              }
+            }
+          } catch {
+            // Stop cleanly on abort or when mock host does not implement /api/doc/*
+            break;
+          }
+        }
+      })();
+    };
+
     const flushPendingSaves = async (): Promise<void> => {
       workspaceBindControl.cancelBind();
-      for (const view of activeConnectViews) {
-        view.cancel();
+      if (liveSyncAbort) {
+        liveSyncAbort.abort();
+        liveSyncAbort = null;
+      }
+      if (docSyncTimer) {
+        clearTimeout(docSyncTimer);
+        docSyncTimer = null;
+      }
+      if (docSyncDirty) {
+        await syncLocalCanvasNow().catch(() => {});
       }
       if (draftSaveTimer) {
         clearTimeout(draftSaveTimer);
@@ -660,12 +733,18 @@ async function initStudio(): Promise<void> {
     });
 
     engine.addHistoryChangeListener(() => {
-      if (restoringDraft) return;
+      if (restoringDraft || applyingRemoteDoc) return;
       if (engine.history.canUndo()) {
         userHasEdited = true;
         hideDraftRecoveryBanner();
         scheduleDraftAutosave();
+        scheduleDocSyncToServer();
       }
+    });
+
+    engine.addLayerChangeListener(() => {
+      if (restoringDraft || applyingRemoteDoc) return;
+      scheduleDocSyncToServer();
     });
 
     const applyPreferences = (prefs?: PaintStudioPreferences | null): void => {
@@ -712,14 +791,20 @@ async function initStudio(): Promise<void> {
     };
 
     const applyPayload = async (payload: PaintStudioOpenPayload) => {
+      const rawWorkspace = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
       const incomingWorkspace = extractWorkspaceFromPayload(payload);
-      if (incomingWorkspace) {
+      if (rawWorkspace && isScratchWorkspacePath(rawWorkspace)) {
         handlingExternalBind = true;
         try {
           workspaceBindControl.notifyExternalBound(payload);
-          for (const view of activeConnectViews) {
-            view.notifyExternalBound(payload);
-          }
+        } finally {
+          handlingExternalBind = false;
+        }
+        header.refreshWorkspaceHeader();
+      } else if (incomingWorkspace) {
+        handlingExternalBind = true;
+        try {
+          workspaceBindControl.notifyExternalBound(payload);
         } finally {
           handlingExternalBind = false;
         }
@@ -745,9 +830,6 @@ async function initStudio(): Promise<void> {
         header.refreshWorkspaceHeader();
       } else if (payload.bindError) {
         workspaceBindControl.failBind(payload.bindError);
-        for (const view of activeConnectViews) {
-          view.notifyExternalBindFailed(payload.bindError);
-        }
         header.refreshWorkspaceHeader();
       } else {
         header.refreshWorkspaceHeader();
@@ -884,9 +966,6 @@ async function initStudio(): Promise<void> {
         agentDock?.syncCapabilities();
         const canSend = Boolean(getHostCapabilities()?.message);
         workspaceBindControl.setCanSendMessage(canSend);
-        for (const view of activeConnectViews) {
-          view.setCanSendMessage(canSend);
-        }
         if (ctx.displayMode !== undefined) {
           requestAnimationFrame(() => {
             engine.fitToViewport();
@@ -910,9 +989,6 @@ async function initStudio(): Promise<void> {
     agentDock.syncCapabilities();
     const initialCanSend = Boolean(getHostCapabilities()?.message);
     workspaceBindControl.setCanSendMessage(initialCanSend);
-    for (const view of activeConnectViews) {
-      view.setCanSendMessage(initialCanSend);
-    }
 
     // Single startup RPC bootstrapping transfer, settings, preferences, and staged state
     const appState = await callGetState();
@@ -944,6 +1020,12 @@ async function initStudio(): Promise<void> {
 
     // Lazy App AI auth: never block first launch on credentials; prompt only when the user invokes Gemini Refine
     await drainPendingToolResult();
+
+    // Hydrate from server canonical document if a headless Host Agent already edited it, then start live bidirectional sync
+    await applyRemoteDocumentSnapshot(false, true).catch(() => {
+      liveSyncAvailable = false;
+    });
+    startLiveDocSyncLoop();
 
     if (!currentFilePath && !userHasEdited) {
       showDraftRecoveryBanner(getAppState()?.unsavedDraft ?? appState.unsavedDraft);

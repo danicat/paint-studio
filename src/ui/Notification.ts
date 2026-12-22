@@ -14,6 +14,12 @@
  * limitations under the License.
  */
 
+import {
+  createToastRegion,
+  type ToastRegionHandle,
+  type ToastTone,
+} from '@danicat/mcp-app-kit-ui/feedback';
+import { formatPathWithSlashBreaks } from '@danicat/mcp-app-kit-ui/file-picker';
 import { announceStudioStatus } from './a11y.ts';
 import { ICONS } from './icons.ts';
 
@@ -24,18 +30,22 @@ export interface FileNotFoundOptions {
 }
 
 export class NotificationManager {
-  private static container: HTMLElement | null = null;
-  private static pendingTimers: Set<ReturnType<typeof setTimeout>> = new Set();
+  private static toastRegion: ToastRegionHandle | null = null;
+  private static toastRegionDoc: Document | null = null;
 
-  private static getContainer(): HTMLElement {
-    if (!this.container) {
-      this.container = document.createElement('div');
-      this.container.className = 'notification-container';
-      this.container.setAttribute('role', 'region');
-      this.container.setAttribute('aria-label', 'Notifications');
-      document.body.appendChild(this.container);
+  private static getToastRegion(): ToastRegionHandle | null {
+    if (typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
+      return null;
     }
-    return this.container;
+    if (!this.toastRegion || this.toastRegionDoc !== document) {
+      this.toastRegion?.destroy();
+      this.toastRegion = createToastRegion({
+        document,
+        ariaLabel: 'Notifications',
+      });
+      this.toastRegionDoc = document;
+    }
+    return this.toastRegion;
   }
 
   public static show(
@@ -44,61 +54,17 @@ export class NotificationManager {
     duration = 4000,
     detail?: string
   ): void {
-    const container = this.getContainer();
-
-    const toast = document.createElement('div');
-    toast.className = `notification-toast toast-${type}`;
-    toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
-
-    const icon = document.createElement('span');
-    icon.className = 'toast-icon';
-    if (type === 'success') icon.innerHTML = ICONS.check;
-    else if (type === 'error') icon.innerHTML = ICONS.alertTriangle;
-    else icon.innerHTML = ICONS.info;
-
-    const content = document.createElement('div');
-    content.className = 'toast-message';
-
-    const titleEl = document.createElement('div');
-    titleEl.className = 'toast-title';
-    titleEl.textContent = message;
-    content.appendChild(titleEl);
-
-    if (detail) {
-      const detailEl = document.createElement('pre');
-      detailEl.className = 'toast-detail';
-      detailEl.textContent = detail;
-      content.appendChild(detailEl);
+    const tone: ToastTone = type === 'error' ? 'danger' : type;
+    const region = this.getToastRegion();
+    if (region) {
+      region.show({
+        tone,
+        title: detail ? message : undefined,
+        message: detail || message,
+        durationMs: type === 'error' ? 0 : duration,
+      });
     }
-
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'toast-close';
-    closeBtn.innerHTML = ICONS.close;
-    closeBtn.title = 'Dismiss';
-    closeBtn.setAttribute('aria-label', 'Dismiss notification');
-    closeBtn.onclick = () => toast.remove();
-
-    toast.appendChild(icon);
-    toast.appendChild(content);
-    toast.appendChild(closeBtn);
-
-    container.appendChild(toast);
     announceStudioStatus(detail ? `${message}: ${detail}` : message);
-
-    // Fail-fast rule: Errors stay visible until explicitly dismissed by user
-    if (duration > 0) {
-      const fadeTimer = setTimeout(() => {
-        this.pendingTimers.delete(fadeTimer);
-        toast.classList.add('toast-fade-out');
-        const removeTimer = setTimeout(() => {
-          this.pendingTimers.delete(removeTimer);
-          toast.remove();
-        }, 250);
-        this.pendingTimers.add(removeTimer);
-      }, duration);
-      this.pendingTimers.add(fadeTimer);
-    }
   }
 
   public static error(message: string, detail?: string): void {
@@ -115,13 +81,7 @@ export class NotificationManager {
   }
 
   public static clearToasts(): void {
-    for (const timer of this.pendingTimers) {
-      clearTimeout(timer);
-    }
-    this.pendingTimers.clear();
-    if (this.container) {
-      this.container.textContent = '';
-    }
+    this.toastRegion?.clear();
   }
 
   public static fileNotFound(options: FileNotFoundOptions): void {
@@ -155,7 +115,11 @@ export class NotificationManager {
 
     const pathEl = document.createElement('pre');
     pathEl.className = 'file-not-found-path';
-    pathEl.textContent = options.filePath;
+    if (typeof document.createTextNode === 'function') {
+      pathEl.appendChild(formatPathWithSlashBreaks(options.filePath, document));
+    } else {
+      pathEl.textContent = options.filePath;
+    }
 
     const actionsEl = document.createElement('div');
     actionsEl.className = 'file-not-found-actions';

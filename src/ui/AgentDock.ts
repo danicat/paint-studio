@@ -39,7 +39,7 @@ import {
 import { ICONS } from './icons.ts';
 import { isImeComposing } from './Modal.ts';
 import { NotificationManager } from './Notification.ts';
-import { announceStudioStatus, upgradeToolbarTooltips } from './a11y.ts';
+import { announceStudioStatus } from './a11y.ts';
 
 export type AgentDockTarget = 'canvas' | 'selection' | 'layers';
 
@@ -93,7 +93,6 @@ export class AgentDock {
     this.bindEvents();
     this.syncCapabilities();
     this.refreshChips();
-    upgradeToolbarTooltips(this.container);
   }
 
   private render(): void {
@@ -122,11 +121,10 @@ export class AgentDock {
           type="button"
           id="dock-attach-btn"
           class="btn-dock-attach"
-          title="Attach to next chat message (⇧⌘↵)"
           aria-label="Attach to next chat message (⇧⌘↵)"
-          data-tip="Attach to next turn"
-          data-kbd="⇧⌘↵"
-          data-axis="block-start"
+          data-kit-tooltip="Attach to next turn"
+          data-kit-tooltip-kbd="⇧⌘↵"
+          data-kit-tooltip-placement="top"
         >
           ${ICONS.attach}
           <span>Attach</span>
@@ -135,11 +133,10 @@ export class AgentDock {
           type="button"
           id="dock-send-btn"
           class="btn-dock-send"
-          title="Send to Host AI (⌘↵)"
           aria-label="Send to Host AI (⌘↵)"
-          data-tip="Send to Host AI"
-          data-kbd="⌘↵"
-          data-axis="block-start"
+          data-kit-tooltip="Send to Host AI"
+          data-kit-tooltip-kbd="⌘↵"
+          data-kit-tooltip-placement="top"
         >
           <span>Send</span>
           ${ICONS.sendUp}

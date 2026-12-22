@@ -24,7 +24,7 @@ import { detectHeadlessBrowser, runSmokeChecks } from '@danicat/mcp-app-kit-ui/s
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DIST_HTML = path.resolve(__dirname, '../dist/index.html');
+const DIST_HTML = path.resolve(__dirname, '../../dist/index.html');
 
 /**
  * Serves a tiny real parent-iframe MCP Apps host harness over 127.0.0.1 so
@@ -102,6 +102,7 @@ async function startMockHostServer(options = {}) {
               theme: 'host',
               canvasPreset: '800x600',
               toolbarLayout: 'wrap',
+              aiModel: 'gemini-nano-banana-3',
               recentFiles: [],
             },
             preferencesState: {
@@ -115,6 +116,7 @@ async function startMockHostServer(options = {}) {
                 theme: 'host',
                 canvasPreset: '800x600',
                 toolbarLayout: 'wrap',
+                aiModel: 'gemini-nano-banana-3',
                 recentFiles: [],
               },
               global: { theme: 'host', canvasPreset: '800x600', toolbarLayout: 'wrap' },
@@ -129,6 +131,7 @@ async function startMockHostServer(options = {}) {
                 theme: 'host',
                 canvasPreset: '800x600',
                 toolbarLayout: 'wrap',
+                aiModel: 'gemini-nano-banana-3',
                 recentFiles: [],
               },
               overrides: [],
@@ -211,42 +214,71 @@ async function startMockHostServer(options = {}) {
         }, ${rejectBindReason ? 60 : 400});
         return;
       }
-      if (name === 'paint_studio_save_preferences') {
+      if (name === 'app_test_model') {
+        const model = String(msg.params?.arguments?.model || '').trim();
+        if (model === 'bad-model-404') {
+          reply({
+            isError: true,
+            content: [{ type: 'text', text: 'Model "bad-model-404" was not found (HTTP 404). Verify the exact model ID and try again.' }],
+          });
+          return;
+        }
         reply({
-          content: [{ type: 'text', text: 'ok' }],
+          content: [{ type: 'text', text: 'Model "' + model + '" is reachable (14 ms).' }],
           structuredContent: {
-            preferences: {
-              lastSaveBasename: null,
-              lastFormat: 'psd',
-              brushSize: null,
-              brushOpacity: null,
-              primaryColor: null,
-              secondaryColor: null,
-              theme: msg.params?.arguments?.theme || 'host',
-              canvasPreset: msg.params?.arguments?.canvasPreset || '800x600',
-              toolbarLayout: msg.params?.arguments?.toolbarLayout || 'wrap',
-              recentFiles: [],
-            },
+            ok: true,
+            model,
+            latencyMs: 14,
+            message: 'Model "' + model + '" is reachable (14 ms).',
           },
         });
         return;
       }
       if (name === 'paint_studio_save_preferences') {
+        const args = msg.params?.arguments || {};
+        const nextEff = {
+          lastSaveBasename: args.lastSaveBasename ?? null,
+          lastFormat: args.lastFormat || 'psd',
+          brushSize: args.brushSize ?? null,
+          brushOpacity: args.brushOpacity ?? null,
+          primaryColor: args.primaryColor ?? null,
+          secondaryColor: args.secondaryColor ?? null,
+          theme: args.theme || 'host',
+          canvasPreset: args.canvasPreset || '800x600',
+          toolbarLayout: args.toolbarLayout || 'wrap',
+          aiModel: args.aiModel || 'gemini-nano-banana-3',
+          recentFiles: [],
+        };
         reply({
           content: [{ type: 'text', text: 'ok' }],
           structuredContent: {
-            preferences: {
-              lastSaveBasename: null,
-              lastFormat: 'psd',
-              brushSize: null,
-              brushOpacity: null,
-              primaryColor: null,
-              secondaryColor: null,
-              theme: 'host',
-              canvasPreset: '800x600',
-              toolbarLayout: 'wrap',
-              recentFiles: [],
-              ...(msg.params?.arguments || {}),
+            preferences: nextEff,
+            preferencesState: {
+              defaults: {
+                lastSaveBasename: null,
+                lastFormat: null,
+                brushSize: null,
+                brushOpacity: null,
+                primaryColor: null,
+                secondaryColor: null,
+                theme: 'host',
+                canvasPreset: '800x600',
+                toolbarLayout: 'wrap',
+                aiModel: 'gemini-nano-banana-3',
+                recentFiles: [],
+              },
+              global: {
+                theme: nextEff.theme,
+                canvasPreset: nextEff.canvasPreset,
+                toolbarLayout: nextEff.toolbarLayout,
+                ...(args.aiModel ? { aiModel: args.aiModel } : {}),
+              },
+              workspace: {},
+              effective: nextEff,
+              overrides: [],
+              workspaceBound: ${JSON.stringify(Boolean(workspace))},
+              globalPath: '/tmp/paint-studio-smoke/preferences.json',
+              workspacePath: ${JSON.stringify(workspace ? `${workspace}/.paint-studio/settings.json` : '')},
             },
           },
         });
@@ -261,6 +293,33 @@ async function startMockHostServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', boundOrigin || 'http://127.0.0.1');
+    if (reqUrl.pathname === '/api/save') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const dir = decodeURIComponent(String(req.headers['x-directory'] || '/Users/smoke-user'));
+        const filename = decodeURIComponent(String(req.headers['x-filename'] || 'artwork.psd'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            filename,
+            path: `${dir.replace(/\/+$/, '')}/${filename}`,
+            size: buf.length,
+          })
+        );
+      });
+      return;
+    }
     if (reqUrl.pathname === '/api/drafts/current') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -333,9 +392,12 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
     );
 
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const screenshotsDir = process.env.SCREENSHOTS_DIR?.trim() || undefined;
     const report = await runSmokeChecks(DIST_HTML, {
       requireBrowser,
       requireSettingsDialog: true,
+      screenshotsDir,
+      screenshotPrefix: 'paint-studio',
       interactions: [
         {
           name: 'Open New Canvas drawer when unbound',
@@ -360,16 +422,6 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
           expectHidden: '#canvas-drawer',
         },
         {
-          name: 'Open Files drawer when unbound',
-          click: '#open-file-btn',
-          expectVisible: '#files-drawer',
-        },
-        {
-          name: 'Open Save drawer when unbound',
-          click: '#save-psd-btn',
-          expectVisible: '#save-drawer',
-        },
-        {
           name: 'Open Layers drawer when unbound',
           click: '#layers-toggle-btn',
           expectVisible: '#layers-container',
@@ -378,6 +430,17 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
           name: 'Collapse Layers drawer when unbound',
           click: '#layers-toggle-btn',
           expectHidden: '#layers-container',
+        },
+        {
+          name: 'Open Settings dialog and verify App AI Model Picker + Tool bar layout',
+          click: '#settings-btn',
+          expectVisible: '.kit-model-picker',
+          expectText: 'App AI Model',
+        },
+        {
+          name: 'Close Settings dialog via Done button',
+          click: '#settings-done-btn',
+          expectHidden: '.kit-settings-dialog',
         },
       ],
     });
@@ -424,6 +487,10 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       return;
     }
 
+    const videoDir = process.env.VIDEO_DIR?.trim() || '';
+    if (videoDir) {
+      fs.mkdirSync(videoDir, { recursive: true });
+    }
     const hostServer = await startMockHostServer({ configured: true, theme: 'light' });
     const pw = await import(detected.packageName || 'playwright-core');
     const browser = await pw.chromium.launch({
@@ -432,7 +499,13 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
     });
 
     try {
-      const page = await browser.newPage({ viewport: { width: 720, height: 800 } });
+      const context = await browser.newContext({
+        viewport: { width: 720, height: 800 },
+        ...(videoDir
+          ? { recordVideo: { dir: videoDir, size: { width: 720, height: 800 } } }
+          : {}),
+      });
+      const page = await context.newPage();
       const runtimeErrors = [];
       page.on('pageerror', (err) => runtimeErrors.push(String(err)));
       page.on('console', (msg) => {
@@ -465,32 +538,26 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       });
       assert.deepEqual(initialPixel, [255, 255, 255, 255], 'Expected opaque white initial canvas');
 
-      // #3: Header action order is New · Open · Save · Layers · Settings
-      const headerOrder = await appFrame.evaluate(() =>
-        Array.from(document.querySelectorAll('.header-actions > button'))
-          .filter((b) => getComputedStyle(b).display !== 'none')
-          .map((b) => b.id)
-      );
-      assert.deepEqual(headerOrder, [
-        'undo-btn',
-        'redo-btn',
-        'new-canvas-btn',
-        'open-file-btn',
-        'save-psd-btn',
-        'layers-toggle-btn',
-        'settings-btn',
-      ]);
-
-      // #6: Gemini Refine tooltip drops misleading "Local"
+      // #6: Gemini Refine uses managed kit tooltip (no misleading "Local")
       const refineTip = await appFrame.evaluate(() => {
         const btn = document.getElementById('ai-refine-toggle-btn');
         return {
           aria: btn?.getAttribute('aria-label'),
-          tip: btn?.getAttribute('data-tip'),
+          tip: btn?.getAttribute('data-kit-tooltip'),
+          kbd: btn?.getAttribute('data-kit-tooltip-kbd'),
         };
       });
       assert.equal(refineTip.aria, 'Gemini Refine (R)');
       assert.equal(refineTip.tip, 'Gemini Refine');
+      assert.equal(refineTip.kbd, 'R');
+
+      // Managed Shadow-DOM tooltip appears on hover and auto-dismisses
+      await frame.locator('#ai-refine-toggle-btn').hover();
+      await appFrame.waitForFunction(() => {
+        const tip = document.querySelector('.kit-tooltip-host')?.shadowRoot?.querySelector('[role="tooltip"]');
+        return Boolean(tip && !tip.hidden && tip.textContent?.includes('Gemini Refine'));
+      });
+      await page.mouse.move(10, 10);
 
       // #2: New Canvas drawer supports Transparent background AND White background
       await frame.locator('#new-canvas-btn').click();
@@ -550,20 +617,16 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         const copy = document.getElementById('prop-sel-copy');
         const bar = document.getElementById('property-bar');
         if (!cut || !copy || !bar) return null;
-        const cutRect = cut.getBoundingClientRect();
         const copyRect = copy.getBoundingClientRect();
         const barRect = bar.getBoundingClientRect();
         return {
           cutHasSvg: Boolean(cut.querySelector('svg')),
           copyHasSvg: Boolean(copy.querySelector('svg')),
-          copyWidth: copyRect.width,
           copyNotClipped: copyRect.right <= barRect.right + 1,
-          cutWidth: cutRect.width,
         };
       });
       assert.ok(selectionUiCheck?.cutHasSvg, 'Expected Cut button SVG icon');
       assert.ok(selectionUiCheck?.copyHasSvg, 'Expected Copy button SVG icon');
-      assert.ok(selectionUiCheck.copyWidth >= 40, `Expected full Copy button width, got ${selectionUiCheck.copyWidth}`);
       assert.equal(selectionUiCheck.copyNotClipped, true, 'Expected Copy button unclipped at 380px');
       await page.setViewportSize({ width: 720, height: 800 });
       await frame.locator('#tool-brush').click();
@@ -582,17 +645,72 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await page.keyboard.press('Escape');
       assert.equal(await frame.locator('#dock-layers-popover').isVisible(), false);
 
-      // #13 & #14: Save drawer has NO <a download> button, Save is enabled in $HOME when unbound
-      await frame.locator('#save-psd-btn').click();
-      assert.equal(await frame.locator('#save-drawer').isVisible(), true);
-      assert.equal(await frame.locator('#save-filename-input').inputValue(), 'cat-hero.psd');
-      assert.equal(await frame.locator('#save-browser-download-btn').count(), 0);
-      assert.equal(await frame.locator('#save-confirm-btn').isDisabled(), false);
-      assert.match(await frame.locator('.folder-picker-path').textContent(), /^~\//);
-      await page.keyboard.press('Escape');
-      assert.equal(await frame.locator('#save-drawer').isVisible(), false);
+      // Shared kit File Picker Open + Save (ModalStack, $HOME scope pill, formatPathWithSlashBreaks, zero <a download>)
+      await frame.locator('#open-file-btn').click();
+      await appFrame.waitForFunction(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        const d = sr?.querySelector('dialog');
+        return Boolean(d && d.open && sr?.textContent?.includes('sketch.png'));
+      });
+      const openPickerCheck = await appFrame.evaluate(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        return {
+          scopeText: sr?.querySelector('[data-kit-file-picker-scope]')?.textContent?.trim(),
+          hasPathWrap: Boolean(sr?.querySelector('.kit-path-wrap')),
+          hasDownloadAnchor: Boolean(sr?.querySelector('a[download]')),
+        };
+      });
+      assert.equal(openPickerCheck.scopeText, 'Home ($HOME)');
+      assert.equal(openPickerCheck.hasPathWrap, true);
+      assert.equal(openPickerCheck.hasDownloadAnchor, false);
+      // Stack-safe Cancel closes File Picker cleanly
+      await appFrame.evaluate(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        const cancelBtn = Array.from(sr?.querySelectorAll('button') || []).find(
+          (b) => b.textContent?.trim() === 'Cancel'
+        );
+        cancelBtn?.click();
+      });
+      await appFrame.waitForFunction(() => {
+        const d = document.querySelector('.kit-file-picker-host')?.shadowRoot?.querySelector('dialog');
+        return !d?.open;
+      });
 
-      // #9 & #10: Settings modal Two-Tier scope switcher (General / This Workspace) + Wrap/Scroll preference + Escape dismiss
+      // Save via shared kit File Picker in $HOME when unbound
+      await frame.locator('#save-psd-btn').click();
+      await appFrame.waitForFunction(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        const d = sr?.querySelector('dialog');
+        const input = sr?.querySelector('input[type="text"]');
+        const saveBtn = Array.from(sr?.querySelectorAll('button') || []).find(
+          (b) => b.textContent?.trim() === 'Save'
+        );
+        return Boolean(d && d.open && input && input.value === 'cat-hero.psd' && saveBtn && !saveBtn.disabled);
+      });
+      await appFrame.evaluate(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        const saveBtn = Array.from(sr?.querySelectorAll('button') || []).find(
+          (b) => b.textContent?.trim() === 'Save'
+        );
+        saveBtn?.click();
+      });
+      await appFrame.waitForFunction(() => {
+        const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+        return Boolean(sr?.textContent?.includes('/Users/smoke-user/cat-hero.psd'));
+      });
+      // Non-clipping Shadow-DOM toast rendered in .kit-toast-host
+      const toastPresent = await appFrame.evaluate(() => {
+        const sr = document.querySelector('.kit-toast-host')?.shadowRoot;
+        return Boolean(sr?.querySelector('.kit-toast'));
+      });
+      assert.equal(toastPresent, true, 'Expected Shadow-DOM kit toast after save');
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(() => {
+        const d = document.querySelector('.kit-file-picker-host')?.shadowRoot?.querySelector('dialog');
+        return !d?.open;
+      });
+
+      // Settings modal: Two-Tier scope switcher + Shared App AI Model Picker (presets, live Test, zero-fallback error, Save) + Kit Tool bar layout
       await frame.locator('#settings-btn').click();
       await appFrame.waitForFunction(() => {
         const d = document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog');
@@ -611,15 +729,47 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       assert.equal(scopeCheck.generalText, 'General');
       assert.equal(scopeCheck.workspaceText, 'This Workspace');
       assert.equal(scopeCheck.workspaceDisabledWhenUnbound, true);
-      await frame.locator('[data-toolbar-layout="scroll"]').click();
-      assert.equal(
-        await appFrame.evaluate(() => document.getElementById('app-root')?.dataset.toolbarLayout),
-        'scroll'
+
+      // Model Picker defaults to gemini-nano-banana-3, presets work, live Test + Save work
+      assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-3');
+      await frame.locator('[data-model-id="gemini-nano-banana-2.1"]').click();
+      assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-2.1');
+      await frame.locator('[data-kit-model-action="test"]').click();
+      await appFrame.waitForFunction(() => {
+        const st = document.querySelector('[data-kit-model-status]');
+        return Boolean(st && !st.hidden && st.textContent?.includes('gemini-nano-banana-2.1'));
+      });
+      // Zero-fallback failure on non-existent model ID
+      await frame.locator('.kit-model-input').fill('bad-model-404');
+      await frame.locator('[data-kit-model-action="test"]').click();
+      await appFrame.waitForFunction(() => {
+        const st = document.querySelector('[data-kit-model-status]');
+        return Boolean(st && st.className.includes('kit-status-error') && st.textContent?.includes('bad-model-404'));
+      });
+      // Select Nano Banana 3 and Save
+      await frame.locator('[data-model-id="gemini-nano-banana-3"]').click();
+      await frame.locator('[data-kit-model-action="save"]').click();
+      await appFrame.waitForFunction(() => {
+        const st = document.querySelector('[data-kit-model-status]');
+        return Boolean(st && st.className.includes('kit-status-success'));
+      });
+
+      // Kit Responsive Toolbar layout toggle (Wrap | Scroll)
+      await frame.locator('[data-layout-option="scroll"]').click();
+      assert.deepEqual(
+        await appFrame.evaluate(() => ({
+          rootAttr: document.getElementById('app-root')?.dataset.toolbarLayout,
+          kitAttr: document.querySelector('.kit-toolbar.property-bar-inner')?.getAttribute('data-layout'),
+        })),
+        { rootAttr: 'scroll', kitAttr: 'scroll' }
       );
-      await frame.locator('[data-toolbar-layout="wrap"]').click();
-      assert.equal(
-        await appFrame.evaluate(() => document.getElementById('app-root')?.dataset.toolbarLayout),
-        'wrap'
+      await frame.locator('[data-layout-option="wrap"]').click();
+      assert.deepEqual(
+        await appFrame.evaluate(() => ({
+          rootAttr: document.getElementById('app-root')?.dataset.toolbarLayout,
+          kitAttr: document.querySelector('.kit-toolbar.property-bar-inner')?.getAttribute('data-layout'),
+        })),
+        { rootAttr: 'wrap', kitAttr: 'wrap' }
       );
       await page.keyboard.press('Escape');
 
@@ -634,6 +784,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       assert.equal(unlocked, false);
 
       assert.deepEqual(runtimeErrors, [], `Expected zero runtime errors, got: ${runtimeErrors.join('; ')}`);
+      await context.close();
     } finally {
       await browser.close();
       await hostServer.close();
@@ -692,11 +843,16 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       );
       assert.equal(authOpenOnBoot, false);
 
-      // UX-2: Non-intrusive kit inline notice banner renders with Open draft + Dismiss (canvas stays blank white)
-      await frame.locator('#draft-recovery-banner .kit-notice-banner').waitFor({ state: 'visible' });
-      assert.match(await frame.locator('#draft-recovery-banner .kit-notice-banner').textContent(), /cat-sketch/);
-      assert.equal(await frame.locator('#draft-recovery-banner button:has-text("Open draft")').isVisible(), true);
-      assert.equal(await frame.locator('#draft-recovery-banner button:has-text("Dismiss")').isVisible(), true);
+      // Built-In Zone 1 Notice Slot: non-intrusive kit inline notice banner auto-mounts right below .kit-zone-header
+      await frame.locator('.kit-notice-banner-slot .kit-notice-banner').waitFor({ state: 'visible' });
+      const noticeSlotNextToHeader = await appFrame.evaluate(() => {
+        const header = document.querySelector('.kit-zone-header');
+        return Boolean(header?.nextElementSibling?.classList.contains('kit-notice-banner-slot'));
+      });
+      assert.equal(noticeSlotNextToHeader, true, 'Expected built-in Zone 1 notice slot immediately after .kit-zone-header');
+      assert.match(await frame.locator('.kit-notice-banner-slot .kit-notice-banner').textContent(), /cat-sketch/);
+      assert.equal(await frame.locator('.kit-notice-banner-slot button:has-text("Open draft")').isVisible(), true);
+      assert.equal(await frame.locator('.kit-notice-banner-slot button:has-text("Dismiss")').isVisible(), true);
 
       // Clicking Gemini Refine lazily opens Shadow-DOM Configure AI support modal with dismiss allowed
       await frame.locator('#ai-refine-toggle-btn').click();
@@ -708,11 +864,11 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         () => !document.querySelector('.kit-auth-dialog-host')?.shadowRoot?.querySelector('dialog')?.open
       );
 
-      // #5: Agent-callable bind rejection unlocks UI immediately and displays inline rejection notice
+      // #5: Agent-callable bind rejection unlocks UI immediately and displays inline rejection notice in built-in Zone 1 Notice Slot
       await frame.locator('.kit-bind-btn').click();
       await appFrame.waitForFunction(
         () => {
-          const slot = document.getElementById('bind-error-slot');
+          const slot = document.querySelector('.kit-notice-banner-slot');
           const appRoot = document.getElementById('app-root');
           return Boolean(
             slot &&

@@ -21,8 +21,10 @@ import {
   resolveEnvPath,
   writeEnterpriseDotEnv,
 } from '../lib/dotenv.mjs';
+import { DEFAULT_AI_MODEL, isValidModelId } from '../lib/storage.mjs';
 
-export const DEFAULT_MODEL = 'gemini-3.1-flash-lite-image';
+export const DEFAULT_MODEL = DEFAULT_AI_MODEL;
+export { isValidModelId };
 
 export const STYLE_PRESETS = {
   polish:
@@ -35,6 +37,14 @@ export const STYLE_PRESETS = {
 
 const SYSTEM_INSTRUCTION =
   "You are a master digital artist and illustrator. When given a rough sketch, doodle, or image, look past crude mouse-drawn lines or shorthand shapes to recognize the intended subject and refine it into a clean, well-constructed drawing with natural proportions, structure, volume, and cohesive detail. Stay strictly anchored to the exact subjects, poses, spatial layout, and color cues already present in the input image. Never introduce new elements that are not in the original image: do not add backgrounds, scenery, ground planes, props, extra characters, text, or decorative flourishes unless they are already drawn. Preserve blank or plain background areas as clean, empty space matching the original canvas background.";
+
+const FAITHFULNESS_MODIFIERS = {
+  strict: '',
+  balanced:
+    'Faithfulness: balanced. Preserve the core subjects, poses, and composition while allowing natural shading, texture, and subtle lighting enhancements.',
+  creative:
+    'Faithfulness: creative. Use the input image as compositional and subject guidance while freely elevating style, brushwork, lighting, and artistic details per the prompt.',
+};
 
 const BACKEND_LABELS = {
   gemini_enterprise: 'Enterprise / ADC (gemini_enterprise)',
@@ -200,6 +210,7 @@ export class GeminiService {
         : DEFAULT_MODEL;
     this.model = this.defaultModel;
     this.authProbe = typeof options.authProbe === 'function' ? options.authProbe : null;
+    this.modelProbe = typeof options.modelProbe === 'function' ? options.modelProbe : null;
     this.client = options.client || null;
     this.timeoutMs = options.timeoutMs ?? 90000;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 15000;
@@ -385,6 +396,105 @@ export class GeminiService {
     };
   }
 
+  async testModel(rawModelId, { signal } = {}) {
+    if (!isValidModelId(rawModelId)) {
+      throw new Error(
+        `Invalid model identifier "${String(rawModelId ?? '')}": must be 1 to 256 characters with no whitespace, control characters, "?", "#", or "..".`
+      );
+    }
+    const modelId = rawModelId.trim();
+    if (signal?.aborted) {
+      throw new Error(`Model test for "${modelId}" was cancelled.`);
+    }
+
+    const { values, settings } = this._loadFromDotEnv();
+    if (!this.modelProbe && !this.client && !settings.auth.configured) {
+      throw new Error(
+        'App AI is not configured. Open Configure AI support in Settings (⌘,) before testing a model.'
+      );
+    }
+
+    const controller = new AbortController();
+    let timerId = null;
+    let onExternalAbort = null;
+    const probeTimeoutMs = this.probeTimeoutMs;
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeout(() => {
+        controller.abort();
+        reject(
+          createSafeSummaryError(
+            `Model probe for "${modelId}" timed out after ${probeTimeoutMs}ms.`
+          )
+        );
+      }, probeTimeoutMs);
+    });
+
+    const cancelPromise = signal
+      ? new Promise((_, reject) => {
+          onExternalAbort = () => {
+            controller.abort();
+            reject(createSafeSummaryError(`Model test for "${modelId}" was cancelled.`));
+          };
+          if (signal.aborted) {
+            onExternalAbort();
+          } else {
+            signal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        })
+      : null;
+
+    const startedAt = Date.now();
+    try {
+      let probePromise;
+      if (this.modelProbe) {
+        probePromise = Promise.resolve().then(() =>
+          this.modelProbe(modelId, settings, { signal: controller.signal })
+        );
+      } else {
+        const ai = this.client || this._createLiveClient(settings, values);
+        this.client = ai;
+        probePromise = ai.models.get({
+          model: modelId,
+          config: { abortSignal: controller.signal },
+        });
+      }
+      probePromise.catch(() => {});
+      const racers = [probePromise, timeoutPromise];
+      if (cancelPromise) racers.push(cancelPromise);
+      await Promise.race(racers);
+    } catch (err) {
+      const rawStatus = Number.isInteger(err?.status)
+        ? err.status
+        : Number.isInteger(err?.statusCode)
+          ? err.statusCode
+          : null;
+      const upperCode = typeof err?.code === 'string' ? err.code.trim().toUpperCase() : '';
+      const message =
+        rawStatus === 404 || upperCode === 'NOT_FOUND'
+          ? `Model "${modelId}" was not found (HTTP 404). Verify the exact model ID and try again.`
+          : `Model "${modelId}" test failed: ${formatSafeGeminiError(err, 'model probe')}`;
+      const wrapped = new Error(message);
+      if (err?.status !== undefined) wrapped.status = err.status;
+      if (err?.code !== undefined) wrapped.code = err.code;
+      throw wrapped;
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      if (signal && onExternalAbort) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    return {
+      ok: true,
+      model: modelId,
+      latencyMs,
+      message: `Model "${modelId}" is reachable (${latencyMs} ms).`,
+    };
+  }
+
   async getClient() {
     if (this.client) {
       return this.client;
@@ -399,6 +509,7 @@ export class GeminiService {
     image,
     prompt = '',
     preset = '',
+    faithfulness = 'strict',
     model,
     timeoutMs,
     signal,
@@ -433,10 +544,7 @@ export class GeminiService {
     }
 
     const inputMimeType = detectImageMimeType(Buffer.from(cleanBase64, 'base64'));
-    if (
-      model !== undefined &&
-      (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(model.trim()))
-    ) {
+    if (model !== undefined && !isValidModelId(model)) {
       throw new Error(`Invalid model identifier "${String(model)}".`);
     }
 
@@ -446,16 +554,25 @@ export class GeminiService {
 
     const ai = await this.getClient();
     const rawModel = model ?? this.model ?? DEFAULT_MODEL;
-    if (typeof rawModel !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(rawModel.trim())) {
+    if (!isValidModelId(rawModel)) {
       throw new Error(`Invalid model identifier "${String(rawModel)}".`);
     }
 
     const activeModel = rawModel.trim();
+    const normFaithfulness =
+      typeof faithfulness === 'string' && faithfulness.trim() ? faithfulness.trim().toLowerCase() : 'strict';
+    if (!Object.prototype.hasOwnProperty.call(FAITHFULNESS_MODIFIERS, normFaithfulness)) {
+      throw new Error(
+        `Invalid faithfulness "${faithfulness}". Valid values are: strict, balanced, creative.`
+      );
+    }
     const presetPrompt = normalizedPreset ? STYLE_PRESETS[normalizedPreset] : '';
-    const finalPrompt =
+    const basePrompt =
       presetPrompt && normalizedPrompt
         ? `${presetPrompt}\n\nAdditional user instructions: ${normalizedPrompt}`
         : presetPrompt || normalizedPrompt;
+    const faithNote = FAITHFULNESS_MODIFIERS[normFaithfulness];
+    const finalPrompt = faithNote ? `${basePrompt}\n\n${faithNote}` : basePrompt;
 
     const effectiveTimeoutMs = timeoutMs ?? this.timeoutMs;
     const abortController = new AbortController();

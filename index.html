@@ -26,9 +26,7 @@
   <div id="app" class="studio-container">
     <div id="app-root" class="studio-shell">
       <!-- Zone 1: Compact Single-Row Top Bar (40px) -->
-      <header id="header-bar" class="zone-top"></header>
-      <div id="bind-error-slot" class="bind-error-slot"></div>
-      <div id="draft-recovery-banner" class="draft-recovery-slot"></div>
+      <header id="header-bar" class="zone-top kit-zone-header"></header>
 
       <!-- Zone 2: Progressive Contextual Strip (Tool Properties + Collapsible Gemini Refine) -->
       <section id="zone-strip" class="zone-strip-wrap" aria-label="Tool controls">
@@ -42,8 +40,6 @@
         <main id="canvas-viewport-container" class="canvas-viewport-container"></main>
         <aside id="layers-container" class="stage-drawer layers-drawer" hidden></aside>
         <aside id="canvas-drawer" class="stage-drawer canvas-drawer" hidden></aside>
-        <aside id="files-drawer" class="stage-drawer files-drawer" hidden></aside>
-        <aside id="save-drawer" class="stage-drawer save-drawer" hidden></aside>
       </div>
 
       <!-- Zone 4: Unified Bottom Agent Dock (Exclusive to Main Coding Agent) -->

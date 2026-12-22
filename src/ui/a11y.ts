@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-let nextHintId = 0;
-
 /**
  * Progressive enhancement for toolbar roving focus: keeps native
  * `focusgroup="toolbar wrap"` / `focusgroup="toolbar wrap block"` in markup,
@@ -92,67 +90,6 @@ export function installToolbarFocusgroupFallback(root: ParentNode = document): v
         target.focus();
       }
     });
-  }
-}
-
-/**
- * Progressively upgrade icon-button `title` tooltips to native `popover="hint"`
- * + `interestfor` + perpendicular CSS Anchor Positioning (`position-area`) ONLY
- * when the browser natively supports both interest invokers and `position-area`.
- * Removes `title` on upgrade so double tooltips never stack; elsewhere the
- * baseline `title` tooltip stays cleanly active.
- */
-export function upgradeToolbarTooltips(root: ParentNode = document): void {
-  if (
-    typeof HTMLButtonElement === 'undefined' ||
-    typeof CSS === 'undefined' ||
-    !('interestForElement' in HTMLButtonElement.prototype) ||
-    !CSS.supports('position-area', 'block-end')
-  ) {
-    return;
-  }
-
-  const buttons = root.querySelectorAll<HTMLButtonElement>('button[data-tip], [role="toolbar"] button[title]');
-  for (const btn of buttons) {
-    if (btn.dataset.hintUpgraded === '1') continue;
-    const label = btn.dataset.tip || btn.getAttribute('title') || '';
-    const kbd = btn.dataset.kbd || '';
-    if (!label.trim()) continue;
-
-    btn.dataset.hintUpgraded = '1';
-    const tip = document.createElement('div');
-    tip.id = `studio-hint-${++nextHintId}`;
-    tip.className = 'studio-hint-popover';
-    const axis = btn.dataset.axis || (btn.closest('[aria-orientation="vertical"]') ? 'inline-end' : 'block-end');
-    tip.dataset.axis = axis;
-    tip.setAttribute('popover', 'hint');
-
-    const textSpan = document.createElement('span');
-    textSpan.className = 'studio-hint-label';
-    textSpan.textContent = label;
-    tip.appendChild(textSpan);
-
-    if (kbd) {
-      const kbdEl = document.createElement('kbd');
-      kbdEl.className = 'studio-hint-kbd';
-      kbdEl.textContent = kbd;
-      tip.appendChild(kbdEl);
-    }
-
-    // Only set role="tooltip" + aria-describedby when hint adds info beyond aria-label
-    const normalizedTip = kbd ? `${label} ${kbd}`.trim().toLowerCase() : label.trim().toLowerCase();
-    const accessibleName = (btn.getAttribute('aria-label') || btn.textContent || '')
-      .replace(/[()]/g, '')
-      .trim()
-      .toLowerCase();
-    if (normalizedTip !== accessibleName && !btn.hasAttribute('aria-describedby')) {
-      tip.setAttribute('role', 'tooltip');
-      btn.setAttribute('aria-describedby', tip.id);
-    }
-
-    btn.setAttribute('interestfor', tip.id);
-    btn.removeAttribute('title');
-    document.body.appendChild(tip);
   }
 }
 

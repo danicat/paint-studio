@@ -181,6 +181,10 @@ export class CanvasEngine {
     return null;
   }
 
+  public notifyLayersUpdated(): void {
+    this.notifyLayerChange();
+  }
+
   private notifyLayerChange(): void {
     for (const cb of this.layerChangeListeners) {
       cb();

@@ -902,6 +902,18 @@ export function writeAtomicSecureFile(filePath, content, encoding = undefined) {
   }
 }
 
+export const DEFAULT_AI_MODEL = 'gemini-nano-banana-3';
+
+export function isValidModelId(raw) {
+  if (typeof raw !== 'string') return false;
+  const id = raw.trim();
+  if (!id || id.length > 256) return false;
+  if (/\s/.test(id)) return false;
+  if (/[\x00-\x1f\x7f]/.test(id)) return false;
+  if (id.includes('?') || id.includes('#') || id.includes('..')) return false;
+  return true;
+}
+
 export const DEFAULT_PREFERENCES = Object.freeze({
   lastSaveBasename: null,
   lastFormat: null,
@@ -912,6 +924,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   theme: 'host',
   canvasPreset: '800x600',
   toolbarLayout: 'wrap',
+  aiModel: DEFAULT_AI_MODEL,
   recentFiles: [],
 });
 
@@ -925,6 +938,7 @@ const TIERED_PREF_KEYS = new Set([
   'theme',
   'canvasPreset',
   'toolbarLayout',
+  'aiModel',
 ]);
 
 function sanitizePartialPreferences(parsed) {
@@ -977,6 +991,9 @@ function sanitizePartialPreferences(parsed) {
   if ('toolbarLayout' in parsed && ['wrap', 'scroll'].includes(parsed.toolbarLayout)) {
     out.toolbarLayout = parsed.toolbarLayout;
   }
+  if ('aiModel' in parsed && isValidModelId(parsed.aiModel)) {
+    out.aiModel = parsed.aiModel.trim();
+  }
   return out;
 }
 
@@ -1018,6 +1035,12 @@ function validatePreferenceValue(key, value) {
       if (['wrap', 'scroll'].includes(value)) return value;
       throw createAppError(
         `Invalid toolbarLayout "${value}": expected wrap or scroll.`,
+        400
+      );
+    case 'aiModel':
+      if (isValidModelId(value)) return value.trim();
+      throw createAppError(
+        `Invalid aiModel "${String(value)}": model ID must be 1 to 256 characters with no whitespace, control characters, "?", "#", or "..".`,
         400
       );
     default:

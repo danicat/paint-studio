@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runSetupAuthCli } from '../server/cli/setup-auth.mjs';
 import { parseDotEnv, resolveEnvPath } from '../server/lib/dotenv.mjs';
+import { buildHermeticChildEnv, installHermeticProcessEnv } from './helpers/hermetic-env.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -156,9 +157,8 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-cli-apikey-'));
     const envPath = resolveEnvPath(tempDir);
     const secret = 'AIzaSyDirectFileSecretKey9876543210';
-    const prevKey = process.env.GEMINI_API_KEY;
+    const restoreEnv = installHermeticProcessEnv({ fakeHome: tempDir });
     try {
-      delete process.env.GEMINI_API_KEY;
       fs.writeFileSync(
         envPath,
         `GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=${secret}\n`,
@@ -177,8 +177,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       assert.ok(!checkOut.toString().includes(secret), '--check must never print the API key');
       assert.equal(process.env.GEMINI_API_KEY, undefined, '--check must not mutate process.env');
     } finally {
-      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = prevKey;
+      restoreEnv();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
@@ -190,7 +189,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       const output = execFileSync(
         process.execPath,
         [serverEntry, 'setup', 'auth', '--data-dir', tempDir, '--path'],
-        { encoding: 'utf-8', timeout: 5000 }
+        { encoding: 'utf-8', timeout: 5000, env: buildHermeticChildEnv(tempDir) }
       );
       assert.equal(output.trim(), resolveEnvPath(tempDir));
     } finally {
@@ -200,7 +199,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
 
   test('parseArgs flag validation handles --help, removed --set-secret, unknown options, missing values, and conflicting actions', async () => {
     const helpOut = createCaptureStream();
-    assert.equal(await runSetupAuthCli(['-h'], { stdout: helpOut, stderr: createCaptureStream() }), 0);
+    assert.equal(await runSetupAuthCli(['-h'], { stdout: helpOut, stderr: createCaptureStream(), env: {} }), 0);
     assert.match(helpOut.toString(), /Usage: paint-studio setup auth/);
     assert.ok(!helpOut.toString().includes('--set-secret'), 'help text must not advertise --set-secret');
 
@@ -209,6 +208,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       await runSetupAuthCli(['--set-secret', 'GEMINI_API_KEY'], {
         stdout: createCaptureStream(),
         stderr: removedFlagErr,
+        env: {},
       }),
       2
     );
@@ -216,7 +216,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
 
     const unknownErr = createCaptureStream();
     assert.equal(
-      await runSetupAuthCli(['--bogus'], { stdout: createCaptureStream(), stderr: unknownErr }),
+      await runSetupAuthCli(['--bogus'], { stdout: createCaptureStream(), stderr: unknownErr, env: {} }),
       2
     );
     assert.match(unknownErr.toString(), /Unknown option/i);
@@ -226,6 +226,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       await runSetupAuthCli(['--enterprise', '--check'], {
         stdout: createCaptureStream(),
         stderr: missingValErr,
+        env: {},
       }),
       2
     );
@@ -236,6 +237,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       await runSetupAuthCli(['--enterprise='], {
         stdout: createCaptureStream(),
         stderr: emptyValErr,
+        env: {},
       }),
       2
     );
@@ -246,6 +248,7 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       await runSetupAuthCli(['--path', '--check'], {
         stdout: createCaptureStream(),
         stderr: conflictErr,
+        env: {},
       }),
       2
     );

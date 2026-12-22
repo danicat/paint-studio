@@ -35,19 +35,25 @@ import {
   isValidBindToken,
 } from './lib/bind-store.mjs';
 import { createLogger } from './lib/logger.mjs';
+import { DocumentStore } from './lib/document.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
 import {
+  ALLOWED_SAVE_EXTENSIONS,
   DraftStore,
   PreferencesStore,
   StagedStore,
   createAppError,
   expandInputPath,
+  isBlockedSystemPath,
   listBrowseDirectory,
   resolveDataDir,
   resolveHomeRoot,
   resolveReadableFile,
+  resolveWritableFile,
   validateRelativeTarget,
+  validateSingleSegmentFilename,
   validateWorkspacePath,
+  writeAtomicSecureFile,
 } from './lib/storage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -125,12 +131,14 @@ export async function createPaintStudioMcpServer(options = {}) {
   const prefsStore = new PreferencesStore(dataDir);
   const stagedStore = new StagedStore(dataDir);
   const draftStore = new DraftStore(dataDir);
+  const documentStore = options.documentStore || new DocumentStore();
   const bindStore = new WorkspaceBindStore(options.bindStoreOptions);
   const geminiService =
     options.geminiService ||
     new GeminiService({
       dataDir,
       authProbe: options.authProbe,
+      modelProbe: options.modelProbe,
     });
   const htmlPath = resolveAppHtmlPath(options.appHtmlPath);
   const allowHtmlCache = !options.appHtmlPath && !process.env.PAINT_STUDIO_APP_HTML;
@@ -188,6 +196,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     dataDir,
     stagedStore,
     draftStore,
+    documentStore,
     logger,
     onStaged: () => {
       if (mcpServer.isConnected()) {
@@ -499,6 +508,27 @@ export async function createPaintStudioMcpServer(options = {}) {
           }
         }
 
+        if (workspaceDir) {
+          documentStore.setWorkspace(workspaceDir);
+        }
+
+        if (initialFile && initialFile.ext !== '.gif') {
+          const isSameDirtyFile =
+            !asLayer &&
+            documentStore.dirty &&
+            documentStore.activeFilePath &&
+            documentStore.activeFilePath === initialFile.path;
+          if (!isSameDirtyFile) {
+            await documentStore.loadFromFilePath(initialFile.path, { asLayer });
+          }
+        } else if (
+          hasExplicitCanvasDims &&
+          !documentStore.dirty &&
+          (width !== documentStore.width || height !== documentStore.height)
+        ) {
+          documentStore.createCanvas({ width, height, background: 'white' });
+        }
+
         const structuredPayload = {
           workspace: workspaceDir,
           needsWorkspace: false,
@@ -507,10 +537,11 @@ export async function createPaintStudioMcpServer(options = {}) {
           initialFile,
           initialFileError,
           asLayer,
-          width,
-          height,
+          width: documentStore.width,
+          height: documentStore.height,
           hasExplicitCanvasDims,
           uiSupported,
+          document: documentStore.getMetadata(),
         };
 
         if (rawBindToken) {
@@ -692,6 +723,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           .nullable()
           .optional(),
         toolbarLayout: z.enum(['wrap', 'scroll']).nullable().optional(),
+        aiModel: z.string().max(256).nullable().optional(),
         addRecentFile: z.string().optional(),
       }),
       _meta: {
@@ -835,6 +867,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         stagedId: z.string().min(1),
         preset: z.enum(['polish', 'watercolor', '2d-anime']).optional(),
         prompt: z.string().optional(),
+        model: z.string().max(256).optional(),
         workspace: z.string().optional(),
       }),
       _meta: {
@@ -865,9 +898,21 @@ export async function createPaintStudioMcpServer(options = {}) {
       };
 
       try {
+        let validatedWorkspace = '';
         if (typeof args.workspace === 'string' && args.workspace.trim()) {
-          validateWorkspacePath(args.workspace);
+          validatedWorkspace = validateWorkspacePath(args.workspace).workspaceDir;
         }
+
+        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace);
+        const preferredModel =
+          (typeof args.model === 'string' && args.model.trim()) ||
+          (validatedWorkspace && typeof twoTierPrefs.workspace.aiModel === 'string'
+            ? twoTierPrefs.workspace.aiModel.trim()
+            : '') ||
+          (typeof twoTierPrefs.global.aiModel === 'string' ? twoTierPrefs.global.aiModel.trim() : '') ||
+          (typeof geminiService.getSettings === 'function' ? geminiService.getSettings()?.model : '') ||
+          geminiService.model ||
+          DEFAULT_MODEL;
 
         const activePreset = args.preset ?? '';
 
@@ -890,6 +935,7 @@ export async function createPaintStudioMcpServer(options = {}) {
             image: stagedInput.buffer.toString('base64'),
             preset: activePreset,
             prompt: args.prompt ?? '',
+            model: preferredModel,
             signal: extra?.signal,
           });
         } finally {
@@ -911,7 +957,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           }
         }
 
-        const activeModel = geminiService.model || DEFAULT_MODEL;
+        const activeModel = preferredModel;
         await sendProgress(100, 'Refinement complete.');
         return {
           content: [{ type: 'text', text: `Refined image staged as ${stagedOut.stagedId}` }],
@@ -1076,6 +1122,1013 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
+  // 12. App-only tool: app_test_model (real live zero-fallback probe against exact model ID)
+  registerAppTool(
+    mcpServer,
+    'app_test_model',
+    {
+      title: 'Test App AI Model',
+      description:
+        'Run a real live zero-fallback probe against the exact requested Gemini model identifier.',
+      inputSchema: z.object({
+        model: z.string(),
+      }),
+      _meta: {
+        ui: { visibility: ['app'] },
+      },
+    },
+    async (args, extra) => {
+      const uiErr = requireUiCapability('app_test_model');
+      if (uiErr) return uiErr;
+
+      try {
+        const result = await geminiService.testModel(args.model, {
+          signal: extra?.signal,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: result.message,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('app_test_model failed', err);
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: err?.message || 'Model probe failed.',
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // =========================================================================
+  // Phase 2 Model-Visible Host Agent Tool Surface (16 additional tools -> 17 total)
+  // Headless-first on canonical DocumentStore + live bidirectional side-pane sync
+  // =========================================================================
+
+  const regionSchema = z.object({
+    x: z.number(),
+    y: z.number(),
+    w: z.number().positive(),
+    h: z.number().positive(),
+  });
+
+  function resolvePreferredAiModel(explicitModel, workspaceDir) {
+    const twoTierPrefs = prefsStore.readTwoTier(workspaceDir || '');
+    return (
+      (typeof explicitModel === 'string' && explicitModel.trim()) ||
+      (workspaceDir && typeof twoTierPrefs.workspace.aiModel === 'string'
+        ? twoTierPrefs.workspace.aiModel.trim()
+        : '') ||
+      (typeof twoTierPrefs.global.aiModel === 'string' ? twoTierPrefs.global.aiModel.trim() : '') ||
+      (typeof geminiService.getSettings === 'function' ? geminiService.getSettings()?.model : '') ||
+      geminiService.model ||
+      DEFAULT_MODEL
+    );
+  }
+
+  function formatNonSecretSettings(twoTier, scope = 'effective') {
+    const pickNonSecret = (obj) => {
+      const out = {};
+      if (obj.theme !== undefined) out.theme = obj.theme;
+      if (obj.canvasPreset !== undefined) out.canvasPreset = obj.canvasPreset;
+      if (obj.toolbarLayout !== undefined) out.toolbarLayout = obj.toolbarLayout;
+      if (obj.aiModel !== undefined) out.refineModel = obj.aiModel;
+      return out;
+    };
+    const effective = pickNonSecret(twoTier.effective);
+    const globalTier = pickNonSecret(twoTier.global);
+    const workspaceTier = pickNonSecret(twoTier.workspace);
+    const defaults = pickNonSecret(twoTier.defaults);
+    const overrides = (twoTier.overrides || []).map((k) => (k === 'aiModel' ? 'refineModel' : k));
+    const selected =
+      scope === 'global' ? globalTier : scope === 'workspace' ? workspaceTier : effective;
+    return {
+      scope,
+      workspaceBound: Boolean(twoTier.workspaceBound),
+      settings: selected,
+      effective,
+      global: globalTier,
+      workspace: workspaceTier,
+      defaults,
+      overrides,
+    };
+  }
+
+  function notifyResourceListChangedSafe() {
+    if (mcpServer.isConnected()) {
+      try {
+        mcpServer.sendResourceListChanged();
+      } catch (err) {
+        logger.warn('Failed to send resource list changed notification', err);
+      }
+    }
+  }
+
+  // Tool 2: get_canvas
+  mcpServer.registerTool(
+    'get_canvas',
+    {
+      title: 'Get Canvas State',
+      description:
+        'Inspect the canonical Paint Studio document: dimensions, active file, dirty state, undo/redo depth, and full layer stack.',
+      inputSchema: z.object({}),
+    },
+    async () => {
+      const meta = documentStore.getMetadata();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Canvas "${meta.name}" (${meta.width}x${meta.height}, ${meta.layers.length} layer(s), rev ${meta.revision}, dirty=${meta.dirty}).`,
+          },
+        ],
+        structuredContent: meta,
+      };
+    }
+  );
+
+  // Tool 3: export_image
+  mcpServer.registerTool(
+    'export_image',
+    {
+      title: 'Export Canvas or Layers Image',
+      description:
+        'Render the composite canvas (or specific layerIds / region) to png, jpeg, webp, or psd, stage it on disk, and return its filePath and MCP resource URI for visual inspection.',
+      inputSchema: z.object({
+        format: z.enum(['png', 'jpeg', 'jpg', 'webp', 'psd']).optional(),
+        layerIds: z.array(z.string().min(1)).optional(),
+        region: regionSchema.optional(),
+        filename: z.string().optional(),
+        quality: z.number().min(1).max(100).optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const exported = await documentStore.exportBytes({
+          format: args.format ?? 'png',
+          layerIds: args.layerIds ?? null,
+          region: args.region ?? null,
+          quality: args.quality ?? 90,
+        });
+        const baseName =
+          typeof args.filename === 'string' && args.filename.trim()
+            ? args.filename.trim().replace(/\.(psd|png|jpg|jpeg|webp)$/i, '')
+            : 'export';
+        const staged = stagedStore.stageBuffer(
+          exported.buffer,
+          `${baseName}${exported.ext}`,
+          exported.mimeType
+        );
+        notifyResourceListChangedSafe();
+        const payload = {
+          ...staged,
+          format: exported.format,
+          width: exported.width,
+          height: exported.height,
+        };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Exported ${exported.format.toUpperCase()} (${exported.width}x${exported.height}) to ${staged.filePath} (${staged.resourceUri}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        logger.error('export_image failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to export image.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 4: create_canvas
+  mcpServer.registerTool(
+    'create_canvas',
+    {
+      title: 'Create New Canvas',
+      description:
+        'Create a fresh canonical canvas (default 800x600 white) and broadcast the update to any open Paint Studio side pane.',
+      inputSchema: z.object({
+        width: z.number().int().min(1).max(8192).optional(),
+        height: z.number().int().min(1).max(8192).optional(),
+        background: z.enum(['white', 'transparent']).optional(),
+        name: z.string().max(128).optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const meta = documentStore.createCanvas({
+          width: args.width ?? 800,
+          height: args.height ?? 600,
+          background: args.background ?? 'white',
+          name: args.name ?? 'Untitled',
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Created ${args.background ?? 'white'} canvas "${meta.name}" (${meta.width}x${meta.height}).`,
+            },
+          ],
+          structuredContent: meta,
+        };
+      } catch (err) {
+        logger.error('create_canvas failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to create canvas.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 5: resize_canvas
+  mcpServer.registerTool(
+    'resize_canvas',
+    {
+      title: 'Resize Canvas',
+      description:
+        'Resize the canonical canvas (crop with 9-point anchor or scale content) as one atomic undo step.',
+      inputSchema: z.object({
+        width: z.number().int().min(1).max(8192),
+        height: z.number().int().min(1).max(8192),
+        mode: z.enum(['crop', 'scale']).optional(),
+        anchor: z
+          .enum([
+            'top-left',
+            'top',
+            'top-right',
+            'left',
+            'center',
+            'right',
+            'bottom-left',
+            'bottom',
+            'bottom-right',
+          ])
+          .optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const meta = documentStore.resizeCanvas({
+          width: args.width,
+          height: args.height,
+          mode: args.mode ?? 'crop',
+          anchor: args.anchor ?? 'top-left',
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Resized canvas to ${meta.width}x${meta.height} (${args.mode ?? 'crop'}).`,
+            },
+          ],
+          structuredContent: meta,
+        };
+      } catch (err) {
+        logger.error('resize_canvas failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to resize canvas.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 6: save_document
+  mcpServer.registerTool(
+    'save_document',
+    {
+      title: 'Save Document to Disk',
+      description:
+        'Save the canonical canvas as psd, png, jpg, or webp strictly inside the bound workspace (or $HOME when unbound), clearing dirty state and any unsaved draft.',
+      inputSchema: z.object({
+        path: z.string().optional(),
+        directory: z.string().optional(),
+        filename: z.string().optional(),
+        format: z.enum(['psd', 'png', 'jpg', 'jpeg', 'webp']).optional(),
+        workspace: z.string().optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const explicitWs = typeof args.workspace === 'string' ? args.workspace.trim() : '';
+        const activeWs = explicitWs || documentStore.workspace;
+        const hasWorkspace = Boolean(activeWs);
+        const rootDir = hasWorkspace
+          ? validateWorkspacePath(activeWs).workspaceDir
+          : resolveHomeRoot();
+        if (hasWorkspace) {
+          documentStore.setWorkspace(rootDir);
+        }
+
+        let rawTarget = '';
+        if (typeof args.path === 'string' && args.path.trim()) {
+          rawTarget = args.path.trim();
+        } else if (typeof args.directory === 'string' && args.directory.trim() && typeof args.filename === 'string' && args.filename.trim()) {
+          const { filename } = validateSingleSegmentFilename(args.filename, ALLOWED_SAVE_EXTENSIONS);
+          const expandedDir = expandInputPath(args.directory);
+          const resolvedDir = path.isAbsolute(expandedDir)
+            ? path.resolve(expandedDir)
+            : path.resolve(rootDir, expandedDir);
+          rawTarget = path.join(resolvedDir, filename);
+        } else if (typeof args.filename === 'string' && args.filename.trim()) {
+          const { filename } = validateSingleSegmentFilename(args.filename, ALLOWED_SAVE_EXTENSIONS);
+          rawTarget = path.join(rootDir, filename);
+        } else if (documentStore.activeFilePath) {
+          rawTarget = documentStore.activeFilePath;
+        } else {
+          throw createAppError(
+            'Missing save destination: provide "path", or ("directory" and "filename"), or "filename".',
+            400
+          );
+        }
+
+        // Infer or apply format extension
+        let requestedFormat = args.format ? args.format.toLowerCase() : '';
+        const existingExt = path.extname(rawTarget).toLowerCase();
+        if (!existingExt) {
+          const fmt = requestedFormat === 'jpeg' ? 'jpg' : requestedFormat || 'psd';
+          rawTarget = `${rawTarget}.${fmt}`;
+        }
+        const finalExt = path.extname(rawTarget).toLowerCase();
+        if (!requestedFormat) {
+          requestedFormat =
+            finalExt === '.jpg' || finalExt === '.jpeg'
+              ? 'jpg'
+              : finalExt === '.png'
+                ? 'png'
+                : finalExt === '.webp'
+                  ? 'webp'
+                  : 'psd';
+        }
+
+        const writable = resolveWritableFile(rawTarget, {
+          workspaceDir: rootDir,
+          allowHomeRoot: !hasWorkspace,
+        });
+
+        const exported = await documentStore.exportBytes({ format: requestedFormat });
+
+        if (!fs.existsSync(writable.targetDir)) {
+          fs.mkdirSync(writable.targetDir, { recursive: true });
+        }
+        const realTargetDir = fs.realpathSync(writable.targetDir);
+        if (isBlockedSystemPath(realTargetDir) || !writable.isWithinAllowedRoot(realTargetDir)) {
+          throw createAppError(
+            `Access denied: resolved target directory "${realTargetDir}" is outside allowed root.`,
+            403
+          );
+        }
+        const finalResolvedTarget = path.join(realTargetDir, writable.filename);
+        if (
+          isBlockedSystemPath(finalResolvedTarget) ||
+          !writable.isWithinAllowedRoot(finalResolvedTarget)
+        ) {
+          throw createAppError(
+            `Access denied: resolved target path "${finalResolvedTarget}" is outside allowed root.`,
+            403
+          );
+        }
+
+        writeAtomicSecureFile(writable.path, exported.buffer);
+        draftStore.clear(hasWorkspace ? rootDir : '');
+        const docMeta = documentStore.markSaved(writable.path, writable.filename);
+        prefsStore.update({
+          lastSaveBasename: writable.filename.replace(/\.(psd|png|jpg|jpeg|webp)$/i, ''),
+          lastFormat: exported.format === 'jpeg' ? 'jpg' : exported.format,
+          addRecentFile: writable.path,
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Saved ${exported.format.toUpperCase()} (${exported.buffer.length} bytes) to ${writable.path}.`,
+            },
+          ],
+          structuredContent: {
+            path: writable.path,
+            filename: writable.filename,
+            format: exported.format,
+            size: exported.buffer.length,
+            width: exported.width,
+            height: exported.height,
+            document: docMeta,
+          },
+        };
+      } catch (err) {
+        logger.error('save_document failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to save document.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 7: add_layer
+  mcpServer.registerTool(
+    'add_layer',
+    {
+      title: 'Add Layer',
+      description:
+        'Add a blank layer or load an image from imagePath or stagedId into a new layer as one atomic undo step.',
+      inputSchema: z.object({
+        name: z.string().max(128).optional(),
+        index: z.number().int().min(0).optional(),
+        imagePath: z.string().optional(),
+        stagedId: z.string().optional(),
+        opacity: z.number().min(0).max(1).optional(),
+        blendMode: z.string().optional(),
+        visible: z.boolean().optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        let imageBuffer = null;
+        let imageExt = '';
+        if (typeof args.stagedId === 'string' && args.stagedId.trim()) {
+          const staged = stagedStore.read(args.stagedId.trim());
+          imageBuffer = staged.buffer;
+          imageExt = path.extname(staged.stagedId).toLowerCase();
+        } else if (typeof args.imagePath === 'string' && args.imagePath.trim()) {
+          const hasWorkspace = Boolean(documentStore.workspace);
+          const rootDir = hasWorkspace
+            ? validateWorkspacePath(documentStore.workspace).workspaceDir
+            : resolveHomeRoot();
+          const readable = resolveReadableFile(args.imagePath.trim(), {
+            workspaceDir: rootDir,
+            extraAllowedDirs: [dataDir, stagedStore.stagedDir],
+            allowHomeRoot: !hasWorkspace,
+          });
+          imageBuffer = fs.readFileSync(readable.path);
+          imageExt = readable.ext;
+        }
+
+        const result = await documentStore.addLayer({
+          name: args.name,
+          index: args.index,
+          imageBuffer,
+          imageExt,
+          opacity: args.opacity ?? 1,
+          blendMode: args.blendMode ?? 'source-over',
+          visible: args.visible ?? true,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Added layer "${result.layer.name}" (${result.layer.id}) at index ${result.layer.index}.`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('add_layer failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to add layer.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 8: update_layer
+  mcpServer.registerTool(
+    'update_layer',
+    {
+      title: 'Update Layer Properties',
+      description:
+        'Rename, toggle visibility/lock, adjust opacity or blendMode, or reorder an existing layer as one atomic undo step.',
+      inputSchema: z.object({
+        layerId: z.string().min(1),
+        name: z.string().max(128).optional(),
+        visible: z.boolean().optional(),
+        opacity: z.number().min(0).max(1).optional(),
+        blendMode: z.string().optional(),
+        locked: z.boolean().optional(),
+        orderIndex: z.number().int().min(0).optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = documentStore.updateLayer(args);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated layer "${result.layer.name}" (${result.layer.id}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('update_layer failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to update layer.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 9: delete_layer
+  mcpServer.registerTool(
+    'delete_layer',
+    {
+      title: 'Delete Layer',
+      description:
+        'Delete a layer by layerId as one atomic undo step. Fails cleanly if it is the last remaining layer.',
+      inputSchema: z.object({
+        layerId: z.string().min(1),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = documentStore.deleteLayer(args.layerId);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Deleted layer ${result.deletedLayerId}. ${result.document.layers.length} layer(s) remaining.`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('delete_layer failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to delete layer.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 10: compose_layers
+  mcpServer.registerTool(
+    'compose_layers',
+    {
+      title: 'Compose or Transform Layers',
+      description:
+        'Duplicate, merge, flatten, clear, or affine-transform (dx, dy, scaleX, scaleY, rotateDeg, flipX, flipY) layers as one atomic undo step.',
+      inputSchema: z.object({
+        action: z.enum(['duplicate', 'merge', 'flatten', 'clear', 'transform']),
+        layerId: z.string().optional(),
+        layerIds: z.array(z.string().min(1)).optional(),
+        name: z.string().max(128).optional(),
+        dx: z.number().optional(),
+        dy: z.number().optional(),
+        scaleX: z.number().optional(),
+        scaleY: z.number().optional(),
+        rotateDeg: z.number().optional(),
+        flipX: z.boolean().optional(),
+        flipY: z.boolean().optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = documentStore.composeLayers(args);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Completed compose_layers "${args.action}" -> layer "${result.layer.name}" (${result.layer.id}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('compose_layers failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to compose layers.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 11: draw_svg
+  mcpServer.registerTool(
+    'draw_svg',
+    {
+      title: 'Draw Sanitized SVG onto Layer',
+      description:
+        'Sanitize and rasterize SVG markup onto a target layer (or a new top layer) with optional region {x,y,w,h} as one atomic undo step.',
+      inputSchema: z.object({
+        svg: z.string().min(1),
+        layerId: z.string().optional(),
+        layerName: z.string().max(128).optional(),
+        region: regionSchema.optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = await documentStore.drawSvg(args);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Rasterized SVG onto layer "${result.layer.name}" (${result.layer.id}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('draw_svg failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to draw SVG.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 12: draw_shapes
+  const shapeOpSchema = z.discriminatedUnion('type', [
+    z.object({
+      type: z.literal('rect'),
+      x: z.number(),
+      y: z.number(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+      fill: z.string().optional(),
+      stroke: z.string().optional(),
+      strokeWidth: z.number().min(0).optional(),
+      rx: z.number().min(0).optional(),
+      ry: z.number().min(0).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('ellipse'),
+      cx: z.number().optional(),
+      cy: z.number().optional(),
+      rx: z.number().positive().optional(),
+      ry: z.number().positive().optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      width: z.number().positive().optional(),
+      height: z.number().positive().optional(),
+      fill: z.string().optional(),
+      stroke: z.string().optional(),
+      strokeWidth: z.number().min(0).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('line'),
+      x1: z.number(),
+      y1: z.number(),
+      x2: z.number(),
+      y2: z.number(),
+      stroke: z.string().optional(),
+      color: z.string().optional(),
+      strokeWidth: z.number().positive().optional(),
+      lineCap: z.enum(['butt', 'round', 'square']).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('arrow'),
+      x1: z.number(),
+      y1: z.number(),
+      x2: z.number(),
+      y2: z.number(),
+      stroke: z.string().optional(),
+      color: z.string().optional(),
+      strokeWidth: z.number().positive().optional(),
+      headSize: z.number().positive().optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('text'),
+      x: z.number(),
+      y: z.number(),
+      text: z.string().min(1),
+      fill: z.string().optional(),
+      color: z.string().optional(),
+      fontSize: z.number().positive().optional(),
+      fontWeight: z.enum(['normal', 'bold']).optional(),
+      fontFamily: z.string().optional(),
+      textAnchor: z.enum(['start', 'middle', 'end']).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('fill'),
+      x: z.number(),
+      y: z.number(),
+      color: z.string().optional(),
+      fill: z.string().optional(),
+      tolerance: z.number().min(0).max(255).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+  ]);
+
+  mcpServer.registerTool(
+    'draw_shapes',
+    {
+      title: 'Draw Batched Shapes, Text & Flood Fills',
+      description:
+        'Render a batched list of vector shapes (rect, ellipse, line, arrow, text) and scanline flood fills onto a target or new layer as one atomic undo step.',
+      inputSchema: z.object({
+        ops: z.array(shapeOpSchema).min(1),
+        layerId: z.string().optional(),
+        layerName: z.string().max(128).optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = await documentStore.drawShapes(args);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Rendered ${result.opsCount} shape op(s) onto layer "${result.layer.name}" (${result.layer.id}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('draw_shapes failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to draw shapes.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 13: edit_region
+  mcpServer.registerTool(
+    'edit_region',
+    {
+      title: 'Edit Rectangular Layer Region',
+      description:
+        'Erase a rectangular region on layerId, or copy/cut that region onto a target or new layer at optional (destX, destY) as one atomic undo step.',
+      inputSchema: z.object({
+        action: z.enum(['erase', 'copy_to_layer', 'cut_to_layer']),
+        layerId: z.string().min(1),
+        region: regionSchema,
+        targetLayerId: z.string().optional(),
+        targetLayerName: z.string().max(128).optional(),
+        destX: z.number().optional(),
+        destY: z.number().optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = documentStore.editRegion(args);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Completed edit_region "${args.action}" on region (${result.region.x},${result.region.y},${result.region.w}x${result.region.h}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('edit_region failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to edit region.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 14: refine_layer
+  mcpServer.registerTool(
+    'refine_layer',
+    {
+      title: 'Refine Canvas or Layer with App AI',
+      description:
+        'Run Gemini image refinement on the composite canvas, a specific layerId, or a region using the configured App AI model (gemini-nano-banana-3 default) or an explicit model override. Always writes output to a new top layer.',
+      inputSchema: z.object({
+        preset: z.enum(['polish', 'watercolor', '2d-anime']).optional(),
+        prompt: z.string().optional(),
+        faithfulness: z.enum(['strict', 'balanced', 'creative']).optional(),
+        model: z.string().max(256).optional(),
+        layerId: z.string().optional(),
+        region: regionSchema.optional(),
+      }),
+    },
+    async (args = {}, extra) => {
+      try {
+        const activePreset = args.preset ?? (args.prompt ? '' : 'polish');
+        const faithfulness = args.faithfulness ?? 'strict';
+        const effectiveModel = resolvePreferredAiModel(args.model, documentStore.workspace);
+
+        const sourceExport = await documentStore.exportBytes({
+          format: 'png',
+          layerIds: args.layerId ? [args.layerId] : null,
+          region: args.region ?? null,
+        });
+
+        const refined = await geminiService.refineImage({
+          image: sourceExport.buffer.toString('base64'),
+          preset: activePreset,
+          prompt: args.prompt ?? '',
+          faithfulness,
+          model: effectiveModel,
+          signal: extra?.signal,
+        });
+
+        const outBuf = Buffer.from(refined.image, 'base64');
+        const mimeType = refined.mimeType || 'image/png';
+        const outExt =
+          mimeType === 'image/jpeg' ? '.jpg' : mimeType === 'image/webp' ? '.webp' : '.png';
+        const labelSource = (args.prompt || activePreset || 'Refine').trim();
+        const added = await documentStore.addRefinedTopLayer(outBuf, mimeType, {
+          label: `AI: ${labelSource.slice(0, 28)}`,
+          region: args.region ?? null,
+        });
+
+        const staged = stagedStore.stageBuffer(outBuf, `ai-refined${outExt}`, mimeType);
+        notifyResourceListChangedSafe();
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Refined with ${effectiveModel} and added new top layer "${added.layer.name}" (${added.layer.id}). Preview staged at ${staged.filePath}.`,
+            },
+          ],
+          structuredContent: {
+            layer: added.layer,
+            staged,
+            model: effectiveModel,
+            preset: activePreset || null,
+            faithfulness,
+            document: added.document,
+          },
+        };
+      } catch (err) {
+        logger.error('refine_layer failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'AI layer refinement failed.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 15: undo_redo
+  mcpServer.registerTool(
+    'undo_redo',
+    {
+      title: 'Undo or Redo Document History',
+      description: 'Step backward (undo) or forward (redo) in the canonical document history.',
+      inputSchema: z.object({
+        action: z.enum(['undo', 'redo']),
+        steps: z.number().int().min(1).max(30).optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const result = documentStore.undoRedo({
+          action: args.action,
+          steps: args.steps ?? 1,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Applied ${result.action} (${result.stepsApplied} step(s)); now at rev ${result.document.revision}.`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('undo_redo failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Undo/redo failed.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 16: get_settings (strictly non-secret UI & model settings only)
+  mcpServer.registerTool(
+    'get_settings',
+    {
+      title: 'Get Non-Secret Paint Studio Settings',
+      description:
+        'Read non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) for effective, global, or workspace scope. Never exposes API keys, tokens, or credentials.',
+      inputSchema: z.object({
+        scope: z.enum(['effective', 'global', 'workspace']).optional(),
+        workspace: z.string().optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const scope = args.scope ?? 'effective';
+        const rawWs =
+          (typeof args.workspace === 'string' && args.workspace.trim()) ||
+          documentStore.workspace ||
+          '';
+        const validatedWs = rawWs ? validateWorkspacePath(rawWs).workspaceDir : '';
+        const twoTier = prefsStore.readTwoTier(validatedWs);
+        const result = formatNonSecretSettings(twoTier, scope);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Loaded ${scope} Paint Studio settings (refineModel=${result.effective.refineModel}, theme=${result.effective.theme}, toolbarLayout=${result.effective.toolbarLayout}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('get_settings failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to read settings.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 17: update_settings (strictly non-secret UI & model settings only)
+  mcpServer.registerTool(
+    'update_settings',
+    {
+      title: 'Update Non-Secret Paint Studio Settings',
+      description:
+        'Update non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) at the global or workspace tier. Pass null to reset a workspace override. Never accepts or writes credentials.',
+      inputSchema: z.object({
+        scope: z.enum(['global', 'workspace']),
+        workspace: z.string().optional(),
+        theme: z.enum(['host', 'light', 'dark']).nullable().optional(),
+        canvasPreset: z
+          .enum(['800x600', '1024x768', '1280x720', '1024x1024', '1920x1080'])
+          .nullable()
+          .optional(),
+        toolbarLayout: z.enum(['wrap', 'scroll']).nullable().optional(),
+        refineModel: z.string().max(256).nullable().optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const scope = args.scope;
+        const rawWs =
+          (typeof args.workspace === 'string' && args.workspace.trim()) ||
+          documentStore.workspace ||
+          '';
+        const validatedWs = rawWs ? validateWorkspacePath(rawWs).workspaceDir : '';
+
+        const patch = {};
+        if ('theme' in args) patch.theme = args.theme;
+        if ('canvasPreset' in args) patch.canvasPreset = args.canvasPreset;
+        if ('toolbarLayout' in args) patch.toolbarLayout = args.toolbarLayout;
+        if ('refineModel' in args) patch.aiModel = args.refineModel;
+
+        if (scope === 'workspace') {
+          if (!validatedWs) {
+            throw createAppError(
+              'A bound workspace directory is required to save workspace-scoped settings.',
+              400
+            );
+          }
+          prefsStore.updateWorkspace(validatedWs, patch);
+        } else {
+          prefsStore.update(patch);
+        }
+
+        const twoTier = prefsStore.readTwoTier(validatedWs);
+        const result = formatNonSecretSettings(twoTier, scope);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Updated ${scope} Paint Studio settings (effective refineModel=${result.effective.refineModel}).`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('update_settings failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to update settings.' }],
+        };
+      }
+    }
+  );
+
   return {
     mcpServer,
     loopback,
@@ -1083,6 +2136,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     prefsStore,
     stagedStore,
     draftStore,
+    documentStore,
     bindStore,
     geminiService,
     logger,

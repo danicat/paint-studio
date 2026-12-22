@@ -26,12 +26,13 @@ import {
   type McpUiUpdateModelContextRequest,
 } from '@modelcontextprotocol/ext-apps';
 import type { AuthBackend, AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
-import { generateBindToken } from '@danicat/mcp-app-kit-ui/bind';
+import { generateBindToken, isScratchWorkspacePath } from '@danicat/mcp-app-kit-ui/bind';
 import {
   fetchLoopback,
   LoopbackFetchError,
   type LoopbackFetchOptions,
 } from '@danicat/mcp-app-kit-ui/loopback';
+import type { ModelPreset, ModelTestResult } from '@danicat/mcp-app-kit-ui/model-picker';
 import {
   resolveEffectiveSettings,
   type SettingsScope,
@@ -42,15 +43,41 @@ import {
   applyTheme,
   type HostStyleVariables,
 } from '@danicat/mcp-app-kit-ui/theme';
+import type { ToolbarLayout } from '@danicat/mcp-app-kit-ui/toolbar';
 
-export { fetchLoopback, generateBindToken, LoopbackFetchError };
+export { fetchLoopback, generateBindToken, isScratchWorkspacePath, LoopbackFetchError };
 export type {
   AuthBackend,
   AuthStatusSnapshot,
   LoopbackFetchOptions,
+  ModelPreset,
+  ModelTestResult,
   SettingsScope,
+  ToolbarLayout,
   TwoTierSettingsSnapshot,
 };
+
+export type SaveFormat = 'psd' | 'png' | 'jpg' | 'webp';
+
+export const DEFAULT_AI_MODEL = 'gemini-nano-banana-3';
+
+export const AI_MODEL_PRESETS: readonly ModelPreset[] = Object.freeze([
+  {
+    id: 'gemini-nano-banana-3',
+    label: 'Nano Banana 3',
+    description: 'Default refinement model (Gemini 4)',
+  },
+  {
+    id: 'gemini-nano-banana-2.1',
+    label: 'Nano Banana 2.1',
+    description: 'High-quality Gemini image refinement',
+  },
+  {
+    id: 'gemini-3.1-flash-lite-image',
+    label: 'Nano Banana 2 Lite',
+    description: 'Fast lightweight image refinement',
+  },
+]);
 
 export interface AuthStatusInfo {
   configured: boolean;
@@ -117,6 +144,36 @@ export interface TransferConfig {
   openUrl: string;
   saveUrl: string;
   draftUrl: string;
+  docWaitUrl: string;
+  docSnapshotUrl: string;
+  docSyncUrl: string;
+}
+
+export interface CanonicalDocumentSnapshot {
+  buffer: ArrayBuffer;
+  revision: number;
+  documentId: string;
+  name: string;
+  dirty: boolean;
+  activeFilePath: string | null;
+  activeLayerId: string;
+  source: string;
+  layerIds: string[];
+}
+
+export interface CanonicalDocumentWaitResult {
+  changed: boolean;
+  document: {
+    documentId: string;
+    revision: number;
+    source: string;
+    name: string;
+    width: number;
+    height: number;
+    dirty: boolean;
+    activeFilePath: string | null;
+    activeLayerId: string;
+  };
 }
 
 export interface UnsavedDraftInfo {
@@ -131,11 +188,11 @@ export interface UnsavedDraftInfo {
 
 export type ThemePreference = 'host' | 'light' | 'dark';
 export type CanvasPreset = '800x600' | '1024x768' | '1280x720' | '1024x1024' | '1920x1080';
-export type ToolbarLayoutMode = 'wrap' | 'scroll';
+export type ToolbarLayoutMode = ToolbarLayout;
 
 export interface PaintStudioPreferences {
   lastSaveBasename: string | null;
-  lastFormat: 'psd' | 'png' | 'jpg' | 'webp' | null;
+  lastFormat: SaveFormat | null;
   brushSize: number | null;
   brushOpacity: number | null;
   primaryColor: string | null;
@@ -143,6 +200,7 @@ export interface PaintStudioPreferences {
   theme?: ThemePreference;
   canvasPreset?: CanvasPreset;
   toolbarLayout?: ToolbarLayoutMode;
+  aiModel?: string;
   recentFiles: string[];
   [key: string]: unknown;
 }
@@ -157,6 +215,7 @@ export const DEFAULT_PAINT_STUDIO_PREFERENCES: PaintStudioPreferences = {
   theme: 'host',
   canvasPreset: '800x600',
   toolbarLayout: 'wrap',
+  aiModel: DEFAULT_AI_MODEL,
   recentFiles: [],
 };
 
@@ -473,6 +532,7 @@ let pendingStateFetch: Promise<PaintStudioStatePayload> | null = null;
 
 let userThemePreference: ThemePreference = 'host';
 let userToolbarLayout: ToolbarLayoutMode = 'wrap';
+const toolbarLayoutListeners = new Set<(mode: ToolbarLayoutMode) => void>();
 let lastHostTheme: 'light' | 'dark' | null = null;
 let lastHostStyleVariables: HostStyleVariables | null = null;
 const appliedHostStyleKeys = new Set<string>();
@@ -510,12 +570,23 @@ export function getToolbarLayoutMode(): ToolbarLayoutMode {
   return userToolbarLayout;
 }
 
+export function onToolbarLayoutChange(listener: (mode: ToolbarLayoutMode) => void): () => void {
+  toolbarLayoutListeners.add(listener);
+  return () => {
+    toolbarLayoutListeners.delete(listener);
+  };
+}
+
 export function setToolbarLayoutMode(mode: ToolbarLayoutMode): void {
   userToolbarLayout = mode === 'scroll' ? 'scroll' : 'wrap';
-  if (typeof document === 'undefined') return;
-  const appRoot = document.getElementById('app-root');
-  if (appRoot) {
-    appRoot.dataset.toolbarLayout = userToolbarLayout;
+  if (typeof document !== 'undefined') {
+    const appRoot = document.getElementById('app-root');
+    if (appRoot) {
+      appRoot.dataset.toolbarLayout = userToolbarLayout;
+    }
+  }
+  for (const listener of toolbarLayoutListeners) {
+    listener(userToolbarLayout);
   }
 }
 
@@ -563,13 +634,21 @@ export function setAuthSettings(settings: AuthSettingsState | null): void {
   }
 }
 
+function sanitizeBoundWorkspacePath(raw: string | null | undefined): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed || isScratchWorkspacePath(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
 export function setActiveWorkspaceState(
   workspace: string | null | undefined,
   worktree: WorktreeInfo | null = null
 ): void {
-  const trimmed = typeof workspace === 'string' ? workspace.trim() : '';
-  appStore.workspace = trimmed;
-  appStore.worktree = trimmed ? worktree : null;
+  const sanitized = sanitizeBoundWorkspacePath(workspace);
+  appStore.workspace = sanitized;
+  appStore.worktree = sanitized ? worktree : null;
 
   if (appStore.state) {
     setAppState({
@@ -583,8 +662,7 @@ export function setActiveWorkspaceState(
 export function extractWorkspaceFromPayload(
   payload?: { workspace?: string | null } | null
 ): string {
-  const raw = payload?.workspace ?? '';
-  return typeof raw === 'string' ? raw.trim() : '';
+  return sanitizeBoundWorkspacePath(payload?.workspace);
 }
 
 export function getUserThemePreference(): ThemePreference {
@@ -715,7 +793,7 @@ export async function requestDisplayMode(mode: McpUiDisplayMode): Promise<McpUiD
 }
 
 export function setAppState(next: PaintStudioStatePayload): void {
-  const workspace = typeof next.workspace === 'string' ? next.workspace.trim() : '';
+  const workspace = sanitizeBoundWorkspacePath(next.workspace);
   const homeDir =
     typeof next.homeDir === 'string' && next.homeDir.trim()
       ? next.homeDir.trim()
@@ -756,6 +834,9 @@ function normalizeTransferConfig(raw: { origin?: string; token?: string } | unde
     openUrl: `${origin}/api/file`,
     saveUrl: `${origin}/api/save`,
     draftUrl: `${origin}/api/drafts/current`,
+    docWaitUrl: `${origin}/api/doc/wait`,
+    docSnapshotUrl: `${origin}/api/doc/snapshot`,
+    docSyncUrl: `${origin}/api/doc/sync`,
   };
 }
 
@@ -874,6 +955,40 @@ export async function callRefreshAuth(
   }
   setAuthSettings(structured);
   return structured;
+}
+
+export async function callTestModel(
+  model: string,
+  options?: ServerToolRequestOptions
+): Promise<ModelTestResult> {
+  const trimmed = model.trim();
+  const res = await callServerToolQueued(
+    {
+      name: 'app_test_model',
+      arguments: { model: trimmed },
+    },
+    {
+      ...options,
+      timeout: options?.timeout ?? 25_000,
+    }
+  );
+  if (res.isError) {
+    return {
+      ok: false,
+      message: extractToolTextError(res),
+    };
+  }
+  const structured = res.structuredContent as
+    | { ok?: boolean; model?: string; latencyMs?: number; message?: string }
+    | undefined;
+  return {
+    ok: Boolean(structured?.ok ?? true),
+    latencyMs: typeof structured?.latencyMs === 'number' ? structured.latencyMs : undefined,
+    message:
+      typeof structured?.message === 'string' && structured.message.trim()
+        ? structured.message.trim()
+        : `Model "${trimmed}" is reachable.`,
+  };
 }
 
 export async function callWaitWorkspaceBind(
@@ -1268,6 +1383,110 @@ export async function discardUnsavedDraft(): Promise<void> {
       unsavedDraft: null,
     });
   }
+}
+
+export async function fetchCanonicalDocumentSnapshot(): Promise<CanonicalDocumentSnapshot> {
+  const transfer = await resolveTransferConfig();
+  const res = await fetchLoopback(transfer.docSnapshotUrl, {
+    method: 'GET',
+    token: transfer.token,
+    headers: {
+      'X-Paint-Studio-Token': transfer.token,
+    },
+    timeoutMs: 20_000,
+    action: 'Load canonical canvas snapshot',
+  });
+  const buffer = await res.arrayBuffer();
+  const revision = Number(res.headers.get('X-Doc-Revision') ?? '0');
+  const documentId = res.headers.get('X-Doc-Id') || '';
+  const rawName = res.headers.get('X-Doc-Name') || '';
+  const rawActiveFile = res.headers.get('X-Doc-Active-File') || '';
+  const rawLayerIds = res.headers.get('X-Doc-Layer-Ids') || '';
+  let layerIds: string[] = [];
+  if (rawLayerIds) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(rawLayerIds));
+      if (Array.isArray(parsed)) layerIds = parsed.filter((x) => typeof x === 'string');
+    } catch {
+      layerIds = [];
+    }
+  }
+  return {
+    buffer,
+    revision: Number.isFinite(revision) ? revision : 0,
+    documentId,
+    name: rawName ? decodeURIComponent(rawName) : 'Untitled',
+    dirty: res.headers.get('X-Doc-Dirty') === '1',
+    activeFilePath: rawActiveFile ? decodeURIComponent(rawActiveFile) : null,
+    activeLayerId: res.headers.get('X-Doc-Active-Layer') || '',
+    source: res.headers.get('X-Doc-Source') || 'mcp',
+    layerIds,
+  };
+}
+
+export async function waitForCanonicalDocumentChange(
+  sinceRevision: number,
+  timeoutMs = 15_000,
+  signal?: AbortSignal
+): Promise<CanonicalDocumentWaitResult> {
+  const transfer = await resolveTransferConfig();
+  const url = `${transfer.docWaitUrl}?since=${encodeURIComponent(String(sinceRevision))}&timeout=${encodeURIComponent(String(timeoutMs))}`;
+  const res = await fetchLoopback(url, {
+    method: 'GET',
+    token: transfer.token,
+    headers: {
+      'X-Paint-Studio-Token': transfer.token,
+    },
+    signal,
+    timeoutMs: timeoutMs + 5_000,
+    action: 'Wait for live canvas updates',
+  });
+  return (await res.json()) as CanonicalDocumentWaitResult;
+}
+
+export async function syncCanvasToCanonicalDocument(
+  psdBytes: ArrayBuffer | Uint8Array | Blob,
+  meta: {
+    name?: string | null;
+    activeFilePath?: string | null;
+    dirty?: boolean;
+    layerIds: string[];
+    activeLayerId?: string;
+  }
+): Promise<{ revision: number; documentId: string }> {
+  const transfer = await resolveTransferConfig();
+  const headers: Record<string, string> = {
+    'Content-Type': 'image/vnd.adobe.photoshop',
+    'X-Paint-Studio-Token': transfer.token,
+    'X-Document-Name': encodeURIComponent((meta.name || 'Untitled').trim() || 'Untitled'),
+    'X-Doc-Dirty': meta.dirty === false ? '0' : '1',
+    'X-Doc-Layer-Ids': encodeURIComponent(JSON.stringify(meta.layerIds)),
+  };
+  if (meta.activeLayerId) {
+    headers['X-Doc-Active-Layer'] = meta.activeLayerId;
+  }
+  if (meta.activeFilePath !== undefined) {
+    headers['X-Doc-Active-File'] = meta.activeFilePath
+      ? encodeURIComponent(meta.activeFilePath)
+      : '';
+  }
+  const body: BodyInit =
+    psdBytes instanceof Uint8Array ? new Uint8Array(psdBytes).buffer : psdBytes;
+  const res = await fetchLoopback(transfer.docSyncUrl, {
+    method: 'POST',
+    token: transfer.token,
+    headers,
+    body,
+    timeoutMs: 20_000,
+    action: 'Sync canvas edits to server',
+  });
+  const json = (await res.json()) as {
+    document?: { revision?: number; documentId?: string };
+  };
+  return {
+    revision: typeof json?.document?.revision === 'number' ? json.document.revision : 0,
+    documentId: json?.document?.documentId || '',
+  };
 }
 
 export async function openFileBinary(filePath: string): Promise<Response> {

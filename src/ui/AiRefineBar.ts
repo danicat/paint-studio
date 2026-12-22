@@ -20,7 +20,6 @@ import { canvasToBlob, decodeImageElement } from '../utils/imageIO.ts';
 import { ICONS } from './icons.ts';
 import { isImeComposing } from './Modal.ts';
 import { NotificationManager } from './Notification.ts';
-import { upgradeToolbarTooltips } from './a11y.ts';
 
 export interface AiRefineController {
   toggle: () => Promise<boolean>;
@@ -40,17 +39,17 @@ export function mountAiRefineBar(
   bar.innerHTML = `
     <div class="ai-refine-row">
       <div class="ai-preset-group" role="group" aria-label="Gemini Refine style presets">
-        <button type="button" class="ai-preset-btn" data-ai-preset="polish" title="Polish image without adding external elements" aria-label="Polish Image" data-tip="Polish Image" data-axis="block-end">
+        <button type="button" class="ai-preset-btn" data-ai-preset="polish" aria-label="Polish Image" data-kit-tooltip="Polish image without adding external elements" data-kit-tooltip-placement="bottom">
           ${ICONS.aiWand}<span>Polish Image</span>
         </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="watercolor" title="Watercolor style" aria-label="Watercolor" data-tip="Watercolor" data-axis="block-end">
+        <button type="button" class="ai-preset-btn" data-ai-preset="watercolor" aria-label="Watercolor" data-kit-tooltip="Watercolor style" data-kit-tooltip-placement="bottom">
           ${ICONS.presetWater}<span>Watercolor</span>
         </button>
-        <button type="button" class="ai-preset-btn" data-ai-preset="2d-anime" title="2D Anime illustration" aria-label="2D Anime" data-tip="2D Anime" data-axis="block-end">
+        <button type="button" class="ai-preset-btn" data-ai-preset="2d-anime" aria-label="2D Anime" data-kit-tooltip="2D Anime illustration" data-kit-tooltip-placement="bottom">
           ${ICONS.presetAnime}<span>2D Anime</span>
         </button>
       </div>
-      <button type="button" id="btn-ai-refine-close" class="icon-btn" title="Close Gemini Refine (Esc)" aria-label="Close Gemini Refine" data-tip="Close" data-kbd="Esc" data-axis="block-end">
+      <button type="button" id="btn-ai-refine-close" class="icon-btn" aria-label="Close Gemini Refine" data-kit-tooltip="Close Gemini Refine" data-kit-tooltip-kbd="Esc" data-kit-tooltip-placement="bottom">
         ${ICONS.close}
       </button>
     </div>
@@ -62,14 +61,12 @@ export function mountAiRefineBar(
         placeholder="Describe an edit, then press Enter..."
         aria-label="Gemini Refine prompt"
       />
-      <button type="button" id="btn-ai-refine-generate" class="btn-ai-refine-submit" title="Refine canvas as new layer (Enter)">
+      <button type="button" id="btn-ai-refine-generate" class="btn-ai-refine-submit" data-kit-tooltip="Refine canvas as new layer" data-kit-tooltip-kbd="Enter" data-kit-tooltip-placement="bottom">
         ${ICONS.aiWand}
         <span>Refine</span>
       </button>
     </div>
   `;
-
-  upgradeToolbarTooltips(bar);
 
   const promptInput = bar.querySelector('#ai-refine-prompt') as HTMLInputElement | null;
   const generateBtn = bar.querySelector('#btn-ai-refine-generate') as HTMLButtonElement | null;

@@ -14,11 +14,18 @@
  * limitations under the License.
  */
 
+import { getDefaultModalStack, ModalStack } from '@danicat/mcp-app-kit-ui/modal';
+
+export { getDefaultModalStack, ModalStack };
+
 export function isImeComposing(e: KeyboardEvent): boolean {
   return e.isComposing || e.keyCode === 229;
 }
 
 export function isOverlayBlocking(): boolean {
+  if (getDefaultModalStack().size() > 0) {
+    return true;
+  }
   if (typeof document === 'undefined') return false;
   if (
     document.querySelector(
@@ -28,7 +35,9 @@ export function isOverlayBlocking(): boolean {
     return true;
   }
   if (typeof document.querySelectorAll === 'function') {
-    const dialogHosts = document.querySelectorAll('.kit-settings-host, .kit-auth-dialog-host');
+    const dialogHosts = document.querySelectorAll(
+      '.kit-settings-host, .kit-auth-dialog-host, .kit-file-picker-host, .kit-modal-host'
+    );
     for (const host of dialogHosts) {
       if (host.shadowRoot?.querySelector('dialog[open]')) {
         return true;

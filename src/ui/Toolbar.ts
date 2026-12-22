@@ -22,7 +22,7 @@ import { TextTool } from '../engine/tools/TextTool.ts';
 import { BucketTool } from '../engine/tools/BucketTool.ts';
 import { EraserTool } from '../engine/tools/EraserTool.ts';
 import { ICONS } from './icons.ts';
-import { installToolbarFocusgroupFallback, upgradeToolbarTooltips } from './a11y.ts';
+import { installToolbarFocusgroupFallback } from './a11y.ts';
 import { shouldIgnoreCanvasShortcut } from './Modal.ts';
 
 interface ToolButtonDef {
@@ -79,7 +79,6 @@ export class Toolbar {
     // Default active tool: Brush
     this.activateTool('brush');
     installToolbarFocusgroupFallback(this.container);
-    upgradeToolbarTooltips(this.container);
   }
 
   private render(): void {
@@ -92,10 +91,9 @@ export class Toolbar {
           class="tool-btn"
           aria-pressed="${t.id === 'brush'}"
           aria-label="${t.label} (${t.kbd})"
-          title="${t.label} (${t.kbd})"
-          data-tip="${t.label}"
-          data-kbd="${t.kbd}"
-          data-axis="inline-end"
+          data-kit-tooltip="${t.label}"
+          data-kit-tooltip-kbd="${t.kbd}"
+          data-kit-tooltip-placement="bottom"
         >${t.icon}</button>
       `
     ).join('');
@@ -116,18 +114,17 @@ export class Toolbar {
           class="tool-btn"
           aria-pressed="false"
           aria-label="Resize Canvas"
-          title="Resize Canvas"
-          data-tip="Resize Canvas"
-          data-axis="inline-end"
+          data-kit-tooltip="Resize Canvas"
+          data-kit-tooltip-placement="bottom"
         >${ICONS.canvasSize}</button>
       </div>
 
       <div class="toolbar-color-dock" role="group" aria-label="Foreground and background colors">
         <div class="toolbar-color-wells">
-          <div id="prop-primary-swatch" class="prop-swatch toolbar-swatch-primary" title="Foreground color">
+          <div id="prop-primary-swatch" class="prop-swatch toolbar-swatch-primary" data-kit-tooltip="Foreground color" data-kit-tooltip-placement="top">
             <input type="color" id="prop-primary-color" aria-label="Foreground color" />
           </div>
-          <div id="prop-secondary-swatch" class="prop-swatch toolbar-swatch-secondary" title="Background color">
+          <div id="prop-secondary-swatch" class="prop-swatch toolbar-swatch-secondary" data-kit-tooltip="Background color" data-kit-tooltip-placement="top">
             <input type="color" id="prop-secondary-color" aria-label="Background color" />
           </div>
         </div>
@@ -135,11 +132,10 @@ export class Toolbar {
           type="button"
           id="prop-btn-swap-colors"
           class="btn-swap-colors"
-          title="Swap colors (X)"
           aria-label="Swap foreground and background colors (X)"
-          data-tip="Swap colors"
-          data-kbd="X"
-          data-axis="inline-end"
+          data-kit-tooltip="Swap colors"
+          data-kit-tooltip-kbd="X"
+          data-kit-tooltip-placement="top"
         >${ICONS.swap}</button>
       </div>
     `;

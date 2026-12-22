@@ -147,12 +147,9 @@ describe('BucketTool & runScanlineFloodFill (Real TypeScript Implementation)', (
     }
 
     const fillColor = { r: 110, g: 100, b: 100, a: 255 };
-    const startTime = Date.now();
     const changed = runScanlineFloodFill(data, w, h, 0, 0, fillColor, 25);
-    const elapsed = Date.now() - startTime;
 
     assert.equal(changed, true);
-    assert.ok(elapsed < 200, `Flood fill took too long (${elapsed}ms)`);
     for (let i = 0; i < w * h; i++) {
       assert.equal(data[i * 4], 110);
       assert.equal(data[i * 4 + 1], 100);

@@ -1,8 +1,25 @@
 # Paint Studio Agent Rules
 
-This workspace uses the **Paint Studio** plugin (`paint-studio`), exclusively a side-pane (`aux_pane`) MCP App for multi-layer drawing, PSD editing, and App AI image refinement (Gemini Refine) in Antigravity.
+This workspace uses the **Paint Studio** plugin (`paint-studio`), a side-pane (`aux_pane`) MCP App and headless-first multi-layer canvas server for drawing, PSD editing, and App AI image refinement (Gemini Refine) in Antigravity.
 
-1. **Always pass canonical arguments to `open_paint_studio`**: Whenever opening Paint Studio or replying to a `[Paint Studio · Connect Workspace]` message from the side pane, call `open_paint_studio` with this conversation's exact active workspace or linked Git worktree path (`workspace: "<active workspace path>"`), optional `target` file path, and any `bind_token` included in the message so an already-open tab binds in place. Never guess another repository path. If the user clicks Bind to Workspace when no active workspace is attached to this conversation, immediately call `open_paint_studio` with the received `bind_token` and `bind_error: "No active workspace is attached to this conversation. Open a project folder or continue in unbound mode."` so the side pane unlocks right away with an inline notice instead of waiting for timeout.
-2. **Use canonical schema names**: Use `workspace` and `target` with `open_paint_studio`, and `preset` (`polish`, `watercolor`, or `2d-anime`) for Gemini Refine (App AI).
-3. **Keep credentials out of chat**: Never ask the user to paste raw API keys or tokens into chat. Direct App AI setup or credential changes to Paint Studio's **Configure AI support** screen (reachable via **Settings (`⌘,`)** or lazily when invoking Gemini Refine) or the `node dist/server.mjs setup auth` CLI.
-4. **Fail fast with zero fallbacks**: Never substitute mock images or silent fallbacks when App AI authentication is missing or a file operation fails. Report the exact error and direct the user to **Configure AI support** or **Connect Workspace**.
+## 1. Workspace Binding & `open_paint_studio`
+
+- **Always pass canonical arguments to `open_paint_studio`**: Whenever opening Paint Studio or replying to a `[Paint Studio · Connect Workspace]` message from the side pane, call `open_paint_studio` with this conversation's exact active workspace or linked Git worktree path (`workspace: "<active workspace path>"`), optional `target` file path, and any `bind_token` included in the message so an already-open tab binds in place. Never guess another repository path.
+- **Explicit rejection (`bind_error`)**: If the user clicks **Bind to Workspace** when no active workspace is attached to this conversation, immediately call `open_paint_studio` with the received `bind_token` and `bind_error: "No active workspace is attached to this conversation. Open a project folder or continue in unbound mode."` so the side pane unlocks right away with an inline notice instead of waiting for timeout.
+- **Idempotent open with unsaved-draft guard**: Re-calling `open_paint_studio` refreshes/binds the side pane without clobbering unsaved edits on the canonical server document.
+
+## 2. Headless-First & Live Co-Editing Tool Surface (17 Model-Visible Tools)
+
+The Paint Studio MCP server owns the canonical multi-layer document (PSD + layer pixels + undo/redo history). All canvas tools work headlessly even when the side pane is closed, and broadcast live updates immediately when the side pane is open (human edits in the side pane also sync back to the server document):
+
+- **Lifecycle & Inspect**: `open_paint_studio`, `get_canvas`, `export_image` (returns a staged `filePath` and `paint-studio://staged/...` URI so you can visually inspect your work with `read_file`).
+- **Document**: `create_canvas`, `resize_canvas`, `save_document` (confined to bound workspace, or `$HOME` when unbound; clears dirty state and unsaved draft).
+- **Layers**: `add_layer`, `update_layer`, `delete_layer`, `compose_layers` (`duplicate`, `merge`, `flatten`, `clear`, `transform`).
+- **Drawing & Regions**: `draw_svg` (sanitized SVG rasterized onto a target or new layer), `draw_shapes` (`rect`, `ellipse`, `line`, `arrow`, `text`, `fill` batched as one atomic undo step), `edit_region` (`erase`, `copy_to_layer`, `cut_to_layer`).
+- **AI & History**: `refine_layer` (`preset`: `polish`, `watercolor`, or `2d-anime`; `faithfulness`: `strict`, `balanced`, or `creative`; always writes to a new top layer using the configured App AI model, defaulting to `gemini-nano-banana-3`), `undo_redo` (`undo` / `redo`).
+- **Non-Secret Settings**: `get_settings`, `update_settings` (`theme`, `canvasPreset`, `toolbarLayout`, `refineModel` across `global` and `workspace` tiers).
+
+## 3. Credentials & Fail-Fast Guardrails
+
+- **Keep credentials out of chat**: Never ask the user to paste raw API keys or tokens into chat. `get_settings` and `update_settings` strictly manage non-secret preferences only. Direct App AI credential setup or changes to Paint Studio's **Configure App AI** screen (reachable via **Settings (`⌘,`)** or lazily when invoking Gemini Refine) or the `node dist/server.mjs setup auth` CLI.
+- **Fail fast with zero fallbacks**: Never substitute mock images, invalid model fallbacks, or silent fallbacks when App AI authentication is missing, a model ID does not exist, or a file operation fails. Report the exact error and direct the user to **Configure App AI** or **Settings (`⌘,`)**.

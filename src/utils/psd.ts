@@ -229,12 +229,22 @@ export function serializePsd(engine: CanvasEngine): ArrayBuffer & Uint8Array<Arr
   ) as ArrayBuffer as ArrayBuffer & Uint8Array<ArrayBuffer>;
 }
 
+export interface ParsePsdOptions {
+  preserveViewport?: boolean;
+  layerIds?: string[];
+  activeLayerId?: string;
+}
+
 /**
  * Parse a PSD ArrayBuffer into Layer instances and optionally load them into a CanvasEngine.
  * Validates dimensions (1..8192), flattens nested layer groups bottom-to-top,
  * preserves lock state, marks layers dirty, and commits an undo history baseline.
  */
-export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumentData {
+export function parsePsd(
+  buffer: ArrayBuffer,
+  engine?: CanvasEngine,
+  options: ParsePsdOptions = {}
+): PsdDocumentData {
   if (!buffer || buffer.byteLength === 0) {
     throw new Error('Cannot parse PSD: Input ArrayBuffer is empty (0 bytes).');
   }
@@ -277,6 +287,9 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
       const node = flatNodes[i];
       const layerName = node.name?.trim() || `Layer ${i + 1}`;
       const layer = new Layer(psd.width, psd.height, layerName);
+      if (options.layerIds && typeof options.layerIds[i] === 'string' && options.layerIds[i].trim()) {
+        layer.id = options.layerIds[i].trim();
+      }
 
       layer.visible = node.hidden !== true;
       layer.opacity =
@@ -299,6 +312,9 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
     }
   } else if (psd.canvas) {
     const layer = new Layer(psd.width, psd.height, 'Background');
+    if (options.layerIds && typeof options.layerIds[0] === 'string' && options.layerIds[0].trim()) {
+      layer.id = options.layerIds[0].trim();
+    }
     layer.ctx.drawImage(psd.canvas as unknown as CanvasImageSource, 0, 0);
     layer.markDirty();
     layers.push(layer);
@@ -309,6 +325,7 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
   }
 
   if (engine) {
+    const dimsChanged = engine.width !== psd.width || engine.height !== psd.height;
     engine.width = psd.width;
     engine.height = psd.height;
     if (engine.displayCanvas) {
@@ -320,7 +337,11 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
       engine.overlayCanvas.height = psd.height;
     }
     engine.layers = layers;
-    engine.activeLayerIndex = Math.max(0, layers.length - 1);
+    const matchedActiveIdx = options.activeLayerId
+      ? layers.findIndex((l) => l.id === options.activeLayerId)
+      : -1;
+    engine.activeLayerIndex =
+      matchedActiveIdx >= 0 ? matchedActiveIdx : Math.max(0, layers.length - 1);
 
     if (engine.history && typeof engine.history.clear === 'function') {
       engine.history.clear();
@@ -331,8 +352,14 @@ export function parsePsd(buffer: ArrayBuffer, engine?: CanvasEngine): PsdDocumen
     if (typeof engine.render === 'function') {
       engine.render();
     }
-    if (typeof engine.fitToViewport === 'function') {
+    if (
+      typeof engine.fitToViewport === 'function' &&
+      (!options.preserveViewport || dimsChanged)
+    ) {
       engine.fitToViewport();
+    }
+    if (typeof engine.notifyLayersUpdated === 'function') {
+      engine.notifyLayersUpdated();
     }
   }
 

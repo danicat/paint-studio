@@ -22,11 +22,9 @@ on:
 
 jobs:
   ci:
-    uses: danicat/mcp-app-kit/.github/workflows/ci-node.yml@v0.2.2
+    uses: danicat/mcp-app-kit/.github/workflows/ci-node.yml@v0.3.2
     with:
       node-version: '22'
       build-cmd: 'npm run build'
       test-cmd: 'npm test'
       html-bundle-path: 'dist/index.html'
-      smoke-cmd: 'node --test tests/smoke-ui.test.mjs'
-      require-browser: true

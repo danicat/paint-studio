@@ -26,6 +26,12 @@ const __dirname = path.dirname(__filename);
 const MINIMAL_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=';
 
+async function flushAsync() {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
 function createMockCanvas(width = 800, height = 600) {
   let w = width;
   let h = height;
@@ -429,7 +435,7 @@ describe('Clipboard Image / PSD Paste & Canvas Drag-and-Drop', () => {
         imgPrevented = true;
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
     assert.equal(imgPrevented, true);
     assert.equal(engine.width, 640);
     assert.equal(engine.height, 480);
@@ -463,7 +469,7 @@ describe('Clipboard Image / PSD Paste & Canvas Drag-and-Drop', () => {
         ctrlVPrevented = true;
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
     assert.equal(ctrlVPrevented, true);
     assert.equal(engine.layers.length, 1, 'Ctrl+V on macOS pastes onto active layer without creating layers');
     assert.equal(canvasChanges, 2);
@@ -482,7 +488,7 @@ describe('Clipboard Image / PSD Paste & Canvas Drag-and-Drop', () => {
         },
       });
     }
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
     assert.equal(dropPrevented, true);
     assert.equal(engine.layers.length, 1, 'dropping an image file pastes onto active layer without creating layers');
 
@@ -508,7 +514,7 @@ describe('Clipboard Image / PSD Paste & Canvas Drag-and-Drop', () => {
         shiftPastePrevented = true;
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
     assert.equal(shiftPastePrevented, true);
     assert.equal(engine.layers.length, 2, 'Cmd+Shift+V must paste onto a new layer');
     assert.equal(engine.layers[1].name, 'screenshot');
@@ -526,7 +532,7 @@ describe('Clipboard Image / PSD Paste & Canvas Drag-and-Drop', () => {
         ctrlShiftVPrevented = true;
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAsync();
     assert.equal(ctrlShiftVPrevented, true);
     assert.equal(engine.layers.length, 3, 'Ctrl+Shift+V on macOS must paste onto a new layer');
     assert.equal(engine.layers[2].name, 'Pasted Layer');
