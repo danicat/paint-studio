@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   release:
-    uses: danicat/mcp-app-kit/.github/workflows/release-node.yml@v0.3.2
+    uses: danicat/mcp-app-kit/.github/workflows/release-node.yml@20899330d2f39bc2bed5fe01f0bbf10779791a11
     with:
       node-version: '22'
       build-cmd: 'npm run build'
