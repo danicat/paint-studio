@@ -99,7 +99,7 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
 
     // Aborting an in-flight call's signal MUST NOT release its slot before underlying promise settles
     inFlightAbort.abort();
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setImmediate(r));
     assert.equal(queue.inFlight, 3);
     assert.deepEqual(started, [1, 2, 3], '4th call must wait until an in-flight promise settles');
 
@@ -449,11 +449,16 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     // 3. In-flight abort cancels immediately via forwarded signal
     const inFlightAc = new AbortController();
     let observedSignal = null;
+    let notifyDispatched;
+    const dispatched = new Promise((resolve) => {
+      notifyDispatched = resolve;
+    });
     const pendingBind = apiMod.callWaitWorkspaceBind('bind-tok-2', 12_000, {
       signal: inFlightAc.signal,
       app: {
         callServerTool: (_params, opts) => {
           observedSignal = opts?.signal ?? null;
+          notifyDispatched();
           return new Promise((_resolve, reject) => {
             opts?.signal?.addEventListener(
               'abort',
@@ -469,7 +474,7 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
       },
     });
 
-    await new Promise((r) => setTimeout(r, 5));
+    await dispatched;
     assert.equal(observedSignal, inFlightAc.signal);
     inFlightAc.abort();
     await assert.rejects(pendingBind, { name: 'AbortError' });

@@ -136,10 +136,12 @@ npm install
 npm run typecheck
 npm run build
 npm test
+npm run test:hermetic
+npm run plugin:refresh
 agy plugin validate --strict .
 ```
 
-`npm run build` bundles the single-file UI (`dist/index.html`) and standalone Node MCP server (`dist/server.mjs`). For fast UI iteration, set `PAINT_STUDIO_APP_HTML=/path/to/dist/index.html`. After rebuilding `dist/server.mjs`, restart `paint-studio_paint-studio` in **MCP Servers** settings or via `RefreshMcpServers`.
+`npm run build` bundles the single-file UI (`dist/index.html`) and standalone Node MCP server (`dist/server.mjs`). `npm run test:hermetic` runs the full unit/server suite under an empty isolated `$HOME` and hostile ambient environment variables, verifying zero writes to `$HOME`. `npm run plugin:refresh` validates a symlinked plugin install in place without touching workspace `node_modules/`, or syncs allowlisted runtime files into an independent directory copy with SHA-256 parity checks. For fast UI iteration, set `PAINT_STUDIO_APP_HTML=/path/to/dist/index.html`. After rebuilding `dist/server.mjs`, restart `paint-studio_paint-studio` in **MCP Servers** settings or via `RefreshMcpServers`.
 
 ---
 

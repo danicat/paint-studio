@@ -89,7 +89,8 @@ function rawHttpRequest({ port, method = 'GET', path: reqPath = '/api/health', h
 }
 
 async function connectInProcessPair(serverOptions = {}, clientCapabilities = UI_CLIENT_CAPABILITIES) {
-  const restoreEnv = installHermeticProcessEnv();
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-inproc-home-'));
+  const restoreEnv = installHermeticProcessEnv({ fakeHome });
   try {
     const serverCtx = await createPaintStudioMcpServer(serverOptions);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -104,16 +105,27 @@ async function connectInProcessPair(serverOptions = {}, clientCapabilities = UI_
     return {
       serverCtx,
       client,
+      fakeHome,
       async close() {
         await client.close().catch(() => {});
         await serverCtx.close().catch(() => {});
         restoreEnv();
+        fs.rmSync(fakeHome, { recursive: true, force: true });
       },
     };
   } catch (err) {
     restoreEnv();
+    fs.rmSync(fakeHome, { recursive: true, force: true });
     throw err;
   }
+}
+
+async function waitForBindWaiter(bindStore, token) {
+  for (let i = 0; i < 200; i++) {
+    if (bindStore.waiters.has(token)) return;
+    await new Promise((r) => setImmediate(r));
+  }
+  throw new Error(`Timed out waiting for bind waiter "${token}" to register`);
 }
 
 describe('Cross-Platform System & Credential Path Blocking + Worktree Detection', () => {
@@ -344,8 +356,8 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         name: 'paint_studio_wait_workspace_bind',
         arguments: { bind_token: token1, timeout_ms: 5000 },
       });
-      // Give the wait RPC a moment to register
-      await new Promise((r) => setTimeout(r, 40));
+      // Wait deterministically for the wait RPC to register on bindStore
+      await waitForBindWaiter(pair.serverCtx.bindStore, token1);
       const open1 = await pair.client.callTool({
         name: 'open_paint_studio',
         arguments: { workspace: workspaceDir, bind_token: token1 },
@@ -365,7 +377,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         name: 'paint_studio_wait_workspace_bind',
         arguments: { bind_token: rejectToken1, timeout_ms: 5000 },
       });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitForBindWaiter(pair.serverCtx.bindStore, rejectToken1);
       const rejectOpen1 = await pair.client.callTool({
         name: 'open_paint_studio',
         arguments: {

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+import path from 'node:path';
+
 export const AMBIENT_LEAK_ENV_VARS = [
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
@@ -45,7 +47,11 @@ export function buildHermeticChildEnv(fakeHome, overrides = {}) {
   if (fakeHome) {
     env.HOME = fakeHome;
     env.USERPROFILE = fakeHome;
-    env.XDG_CONFIG_HOME = `${fakeHome}/.config`;
+    env.XDG_CONFIG_HOME = path.join(fakeHome, '.config');
+    env.XDG_DATA_HOME = path.join(fakeHome, '.local', 'share');
+    env.XDG_CACHE_HOME = path.join(fakeHome, '.cache');
+    env.APPDATA = path.join(fakeHome, 'AppData', 'Roaming');
+    env.LOCALAPPDATA = path.join(fakeHome, 'AppData', 'Local');
   }
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) {
@@ -65,7 +71,17 @@ export function buildHermeticChildEnv(fakeHome, overrides = {}) {
 export function installHermeticProcessEnv({ fakeHome = null, overrides = {} } = {}) {
   const keys = new Set([
     ...AMBIENT_LEAK_ENV_VARS,
-    ...(fakeHome ? ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME'] : []),
+    ...(fakeHome
+      ? [
+          'HOME',
+          'USERPROFILE',
+          'XDG_CONFIG_HOME',
+          'XDG_DATA_HOME',
+          'XDG_CACHE_HOME',
+          'APPDATA',
+          'LOCALAPPDATA',
+        ]
+      : []),
     ...Object.keys(overrides),
   ]);
   const prev = {};
@@ -78,7 +94,11 @@ export function installHermeticProcessEnv({ fakeHome = null, overrides = {} } = 
   if (fakeHome) {
     process.env.HOME = fakeHome;
     process.env.USERPROFILE = fakeHome;
-    process.env.XDG_CONFIG_HOME = `${fakeHome}/.config`;
+    process.env.XDG_CONFIG_HOME = path.join(fakeHome, '.config');
+    process.env.XDG_DATA_HOME = path.join(fakeHome, '.local', 'share');
+    process.env.XDG_CACHE_HOME = path.join(fakeHome, '.cache');
+    process.env.APPDATA = path.join(fakeHome, 'AppData', 'Roaming');
+    process.env.LOCALAPPDATA = path.join(fakeHome, 'AppData', 'Local');
   }
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) {

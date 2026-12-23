@@ -77,7 +77,8 @@ function makeSolidPng(width, height, r, g, b, a = 255) {
 }
 
 async function connectPair(serverOptions = {}, clientCapabilities = {}) {
-  const restoreEnv = installHermeticProcessEnv();
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-host-home-'));
+  const restoreEnv = installHermeticProcessEnv({ fakeHome });
   try {
     const serverCtx = await createPaintStudioMcpServer(serverOptions);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -92,14 +93,17 @@ async function connectPair(serverOptions = {}, clientCapabilities = {}) {
     return {
       serverCtx,
       client,
+      fakeHome,
       async close() {
         await client.close().catch(() => {});
         await serverCtx.close().catch(() => {});
         restoreEnv();
+        fs.rmSync(fakeHome, { recursive: true, force: true });
       },
     };
   } catch (err) {
     restoreEnv();
+    fs.rmSync(fakeHome, { recursive: true, force: true });
     throw err;
   }
 }

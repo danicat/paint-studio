@@ -41,7 +41,7 @@ for (const file of ["plugin.json", "package.json"]) {
 ' "${VERSION}"
 
 npm run build
-npm test
+npm run test:hermetic
 agy plugin validate --strict .
 
 git add -A
