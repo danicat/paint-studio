@@ -98,7 +98,13 @@ function createMockDom() {
         return child;
       },
       remove() {
-        if (id) elementsById.delete(id);
+        const unregisterIds = (node) => {
+          if (node.id) elementsById.delete(node.id);
+          for (const child of node.children || []) {
+            unregisterIds(child);
+          }
+        };
+        unregisterIds(el);
         const idx = body.children.indexOf(el);
         if (idx !== -1) body.children.splice(idx, 1);
       },
@@ -250,6 +256,7 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
         '.kit-auth-host:not([hidden])',
         '.kit-bind-overlay-host:not([hidden])',
         '[data-kit-bind-locked="true"]',
+        '.ps-overlay-host',
         'dialog[open]',
         '.modal-overlay',
       ]) {

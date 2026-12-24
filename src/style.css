@@ -55,18 +55,23 @@
   accent-color: var(--ui-accent);
 }
 
-/* Dark Mode surface mapping layered directly on @danicat/mcp-app-kit-ui v0.2.2 M3/WCAG AA tokens:
-   --ui-bg (#16181f) -> --ui-surface (#1e212b) -> --ui-card-bg (#262a36) -> --ui-surface-highest (#2e3342) */
+/* Dark Mode elevated neutral surface mapping (#181A20 to #282C36 per mcp-app-design WCAG 2.2 AA):
+   --ui-bg (#181a20) -> --ui-surface (#1f222b) -> --ui-card-bg (#252934) -> --ui-surface-high (#282c36) */
 :root[data-theme="dark"] {
-  --ui-surface-lowest: var(--ui-bg);
-  --ui-surface-container: var(--ui-surface);
-  --ui-surface-high: #2c3140;
+  --ui-bg: #181a20;
+  --ui-surface: #1f222b;
+  --ui-surface-subtle: #1c1f28;
+  --ui-card-bg: #252934;
+  --ui-surface-highest: #2c3140;
+  --ui-surface-lowest: #181a20;
+  --ui-surface-container: #1f222b;
+  --ui-surface-high: #282c36;
   --ui-tonal-bg: #1b2b48;
   --ui-tonal-hover: #24385c;
   --ui-tonal-border: #7aa8eb;
   --ui-tonal-fg: var(--ui-text);
   --ui-tooltip-border: #cbd5e1;
-  --ui-tooltip-kbd-fg: #16181f;
+  --ui-tooltip-kbd-fg: #181a20;
   --ui-tooltip-kbd-border: #cbd5e1;
   --ui-danger-hover: #f87171;
   accent-color: var(--ui-accent);
@@ -74,15 +79,20 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme]) {
-    --ui-surface-lowest: var(--ui-bg);
-    --ui-surface-container: var(--ui-surface);
-    --ui-surface-high: #2c3140;
+    --ui-bg: #181a20;
+    --ui-surface: #1f222b;
+    --ui-surface-subtle: #1c1f28;
+    --ui-card-bg: #252934;
+    --ui-surface-highest: #2c3140;
+    --ui-surface-lowest: #181a20;
+    --ui-surface-container: #1f222b;
+    --ui-surface-high: #282c36;
     --ui-tonal-bg: #1b2b48;
     --ui-tonal-hover: #24385c;
     --ui-tonal-border: #7aa8eb;
     --ui-tonal-fg: var(--ui-text);
     --ui-tooltip-border: #cbd5e1;
-    --ui-tooltip-kbd-fg: #16181f;
+    --ui-tooltip-kbd-fg: #181a20;
     --ui-tooltip-kbd-border: #cbd5e1;
     --ui-danger-hover: #f87171;
     accent-color: var(--ui-accent);
@@ -144,28 +154,28 @@
 
 :root[data-theme-source="user"][data-theme="dark"] {
   color-scheme: dark;
-  --color-background-primary: #16181f;
-  --color-background-secondary: #1e212b;
+  --color-background-primary: #181a20;
+  --color-background-secondary: #1f222b;
   --color-text-primary: #eaeff7;
   --color-text-secondary: #b4bfd0;
   --color-text-tertiary: #a3b0c4;
-  --color-text-inverse: #16181f;
+  --color-text-inverse: #181a20;
   --color-border-primary: #8390a8;
   --color-border-secondary: #3e4559;
   --color-ring-primary: #8ab4f8;
-  --ui-bg: #16181f;
-  --ui-card-bg: #262a36;
-  --ui-surface: #1e212b;
-  --ui-surface-container: #1e212b;
-  --ui-surface-highest: #2e3342;
-  --ui-surface-subtle: #1a1d26;
-  --ui-surface-high: #2c3140;
-  --ui-surface-lowest: #16181f;
+  --ui-bg: #181a20;
+  --ui-card-bg: #252934;
+  --ui-surface: #1f222b;
+  --ui-surface-container: #1f222b;
+  --ui-surface-highest: #2c3140;
+  --ui-surface-subtle: #1c1f28;
+  --ui-surface-high: #282c36;
+  --ui-surface-lowest: #181a20;
   --ui-text: #eaeff7;
   --ui-text-primary: #eaeff7;
   --ui-text-secondary: #b4bfd0;
   --ui-text-muted: #a3b0c4;
-  --ui-text-inverse: #16181f;
+  --ui-text-inverse: #181a20;
   --ui-icon: #d4dce8;
   --ui-icon-fg: #d4dce8;
   --ui-border: #8390a8;
@@ -197,10 +207,10 @@
   --ui-disabled-bg: #232734;
   --ui-disabled-fg: #8b95a7;
   --ui-tooltip-bg: #eaeff7;
-  --ui-tooltip-fg: #16181f;
+  --ui-tooltip-fg: #181a20;
   --ui-tooltip-border: #cbd5e1;
   --ui-tooltip-kbd-bg: #d4dce8;
-  --ui-tooltip-kbd-fg: #16181f;
+  --ui-tooltip-kbd-fg: #181a20;
   --ui-tooltip-kbd-border: #cbd5e1;
   --ui-backdrop: rgba(8, 10, 15, 0.72);
 }
@@ -1153,7 +1163,7 @@ pre,
 
 .layer-eye-btn.hidden-layer {
   color: var(--ui-text-muted);
-  opacity: 0.45;
+  opacity: 1;
 }
 
 .layer-thumb {

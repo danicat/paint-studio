@@ -494,10 +494,11 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.equal(boundRes.payload?.workspace, '/repo/bound');
   });
 
-  test('setUserThemePreference and applyHostContext layer user overrides cleanly over @danicat/mcp-app-kit-ui/theme', () => {
+  test('setUserThemePreference and applyHostContext isolate explicit Light/Dark overrides from host variables and css', () => {
     const prevDocument = globalThis.document;
     const attrs = new Map();
     const styleProps = new Map();
+    const headChildren = [];
     const rootEl = {
       dataset: {},
       style: {
@@ -509,31 +510,88 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
       getAttribute: (k) => attrs.get(k) ?? null,
       removeAttribute: (k) => attrs.delete(k),
     };
-    globalThis.document = { documentElement: rootEl };
+    const makeStyleEl = () => {
+      const elAttrs = new Map();
+      const el = {
+        tagName: 'STYLE',
+        textContent: '',
+        setAttribute: (k, v) => elAttrs.set(k, String(v)),
+        getAttribute: (k) => elAttrs.get(k) ?? null,
+        hasAttribute: (k) => elAttrs.has(k),
+        remove: () => {
+          const idx = headChildren.indexOf(el);
+          if (idx !== -1) headChildren.splice(idx, 1);
+        },
+      };
+      return el;
+    };
+    globalThis.document = {
+      documentElement: rootEl,
+      head: {
+        appendChild: (child) => {
+          headChildren.push(child);
+          return child;
+        },
+        querySelector: (sel) => {
+          if (sel === 'style[data-kit-host-fonts]') {
+            return headChildren.find((c) => c.hasAttribute('data-kit-host-fonts')) ?? null;
+          }
+          return null;
+        },
+      },
+      createElement: () => makeStyleEl(),
+    };
 
     try {
       apiMod.setUserThemePreference('host');
       apiMod.applyHostContext({
-        theme: 'dark',
-        styles: { variables: { '--color-background-primary': '#10141c' } },
+        theme: 'light',
+        styles: {
+          variables: { '--color-background-primary': '#ffffff', '--color-text-primary': '#111111' },
+          css: { fonts: '@font-face { font-family: "HostLightFont"; src: local("Arial"); }' },
+        },
+      });
+      assert.equal(attrs.get('data-theme'), 'light');
+      assert.equal(rootEl.dataset.themeSource, 'host');
+      assert.equal(styleProps.get('--color-background-primary'), '#ffffff');
+      assert.ok(
+        globalThis.document.head.querySelector('style[data-kit-host-fonts]'),
+        'Expected host fonts style tag in System (host) mode'
+      );
+
+      // Explicit user dark override strips host variables AND host CSS/font tags
+      apiMod.setUserThemePreference('dark');
+      assert.equal(attrs.get('data-theme'), 'dark');
+      assert.equal(rootEl.dataset.themeSource, 'user');
+      assert.equal(styleProps.get('--color-background-primary'), undefined);
+      assert.equal(
+        globalThis.document.head.querySelector('style[data-kit-host-fonts]'),
+        null,
+        'Explicit Dark override must strip host-injected style[data-kit-host-fonts]'
+      );
+
+      // Subsequent host update with light variables + css must be ignored while in explicit Dark mode
+      apiMod.applyHostContext({
+        theme: 'light',
+        styles: {
+          variables: { '--color-background-primary': '#fefefe' },
+          css: { fonts: '@font-face { font-family: "HostLightFont2"; src: local("Arial"); }' },
+        },
       });
       assert.equal(attrs.get('data-theme'), 'dark');
-      assert.equal(rootEl.dataset.themeSource, 'host');
-      assert.equal(styleProps.get('--color-background-primary'), '#10141c');
-
-      // Explicit user light override persists even when host sends dark update
-      apiMod.setUserThemePreference('light');
-      assert.equal(attrs.get('data-theme'), 'light');
       assert.equal(rootEl.dataset.themeSource, 'user');
+      assert.equal(styleProps.get('--color-background-primary'), undefined);
+      assert.equal(globalThis.document.head.querySelector('style[data-kit-host-fonts]'), null);
 
-      apiMod.applyHostContext({ theme: 'dark' });
-      assert.equal(attrs.get('data-theme'), 'light');
-      assert.equal(rootEl.dataset.themeSource, 'user');
-
-      // Restoring Follow Host reapplies last host theme
+      // Restoring System (host) reapplies last host theme, variables, and css
       apiMod.setUserThemePreference('host');
-      assert.equal(attrs.get('data-theme'), 'dark');
+      assert.equal(attrs.get('data-theme'), 'light');
       assert.equal(rootEl.dataset.themeSource, 'host');
+      assert.equal(styleProps.get('--color-background-primary'), '#fefefe');
+      assert.ok(
+        globalThis.document.head.querySelector('style[data-kit-host-fonts]')?.textContent.includes('HostLightFont2'),
+        'Expected host css fonts restored when switching back to System (host)'
+      );
     } finally {
       globalThis.document = prevDocument;
     }

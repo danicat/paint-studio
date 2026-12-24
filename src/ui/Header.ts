@@ -373,12 +373,21 @@ export class Header {
     if (pill) {
       const bareName = this.getBareDocumentName();
       pill.textContent = bareName;
-      pill.title = `Click to rename "${bareName}"`;
+      pill.setAttribute('data-kit-tooltip', `Click to rename "${bareName}"`);
+      pill.setAttribute('data-kit-tooltip-placement', 'bottom');
       pill.setAttribute('aria-label', `Rename document: ${bareName}`);
     }
 
     if (bindSlot) {
       bindSlot.hidden = bound;
+      for (const el of bindSlot.querySelectorAll('[title]')) {
+        const tip = el.getAttribute('title');
+        if (tip) {
+          el.setAttribute('data-kit-tooltip', tip);
+          el.setAttribute('data-kit-tooltip-placement', 'bottom');
+        }
+        el.removeAttribute('title');
+      }
     }
 
     if (worktreeBtn) {
@@ -565,7 +574,7 @@ export class Header {
   private render(): void {
     this.container.innerHTML = `
       <div class="header-left">
-        <div class="app-brand" title="Paint Studio">
+        <div class="app-brand" data-kit-tooltip="Paint Studio" data-kit-tooltip-placement="bottom">
           <div class="brand-logo">${logoSvg}</div>
           <span class="app-title">Paint Studio</span>
         </div>
@@ -574,7 +583,8 @@ export class Header {
             type="button"
             id="active-file-pill"
             class="active-file-pill"
-            title="Click to rename &quot;Untitled&quot;"
+            data-kit-tooltip="Click to rename &quot;Untitled&quot;"
+            data-kit-tooltip-placement="bottom"
             aria-label="Rename document: Untitled"
           >Untitled</button>
           <input

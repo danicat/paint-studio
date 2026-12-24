@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { syncHostThemeAttribute } from '@danicat/mcp-app-kit-ui/theme';
 import type { CanvasEngine } from '../engine/CanvasEngine.ts';
 import type { SelectionRect } from '../engine/tools/SelectionTool.ts';
 import {
@@ -63,6 +64,160 @@ export interface AgentDockDeps {
  * - Send (`sendMessage`) fires an immediate Host AI turn and NEVER calls
  *   `updateModelContext`, preserving any previously attached pills.
  */
+const DOCK_POPOVER_SHADOW_CSS = `
+:host {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 10px;
+  z-index: 60;
+  width: min(296px, calc(100% - 20px));
+  display: block;
+}
+:host([hidden]) {
+  display: none !important;
+}
+.dock-layers-popover {
+  max-height: 240px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--ui-outline, #cbd5e1);
+  background-color: var(--ui-surface-highest, var(--ui-card-bg, #ffffff));
+  color: var(--ui-text-primary, var(--ui-text, #0f172a));
+  box-shadow: var(--ui-shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.28));
+  overflow: hidden;
+  font-family: var(--ui-font-sans, system-ui, -apple-system, sans-serif);
+}
+.dock-layers-popover[hidden] {
+  display: none !important;
+}
+.dock-layers-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--ui-outline-subtle, #e2e8f0);
+  background-color: var(--ui-surface, #f4f6f9);
+}
+.dock-layers-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ui-text-secondary, #475569);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-layers-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ui-text-secondary, #475569);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.btn:hover {
+  background-color: var(--ui-surface-high, #e6eaf0);
+  color: var(--ui-text-primary, #0f172a);
+}
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ui-icon-fg, var(--ui-text-secondary, #475569));
+  cursor: pointer;
+}
+.icon-btn:hover {
+  background-color: var(--ui-surface-high, #e6eaf0);
+  color: var(--ui-text-primary, #0f172a);
+}
+.btn:focus-visible,
+.icon-btn:focus-visible,
+.dock-layer-checkbox:focus-visible {
+  outline: 2px solid var(--ui-accent, #4f46e5);
+  outline-offset: 1px;
+}
+.dock-layers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.dock-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ui-text-primary, var(--ui-text, #0f172a));
+}
+.dock-layer-row:hover {
+  background-color: var(--ui-surface, #f4f6f9);
+}
+.dock-layer-checkbox {
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  accent-color: var(--ui-accent, #4f46e5);
+}
+.dock-layer-thumb {
+  width: 24px;
+  height: 18px;
+  border-radius: 3px;
+  border: 1px solid var(--ui-outline-subtle, #e2e8f0);
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #d4d8df 25%, transparent 25%),
+    linear-gradient(-45deg, #d4d8df 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #d4d8df 75%),
+    linear-gradient(-45deg, transparent 75%, #d4d8df 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+  flex-shrink: 0;
+}
+.dock-layer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-layer-hidden-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ui-text-secondary, #475569);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ui-surface-subtle, #ebeef3);
+  border: 1px solid var(--ui-outline-subtle, #e2e8f0);
+  flex-shrink: 0;
+}
+`;
+
 export class AgentDock {
   private engine: CanvasEngine;
   private container: HTMLElement;
@@ -78,6 +233,7 @@ export class AgentDock {
   private attachedBannerEl: HTMLElement | null = null;
   private attachedLabelEl: HTMLElement | null = null;
   private trayEl: HTMLElement | null = null;
+  private layersPopoverHostEl: HTMLElement | null = null;
   private layersPopoverEl: HTMLElement | null = null;
   private inputEl: HTMLTextAreaElement | null = null;
   private attachBtn: HTMLButtonElement | null = null;
@@ -97,7 +253,7 @@ export class AgentDock {
 
   private render(): void {
     this.container.innerHTML = `
-      <div id="dock-layers-popover" class="dock-layers-popover" role="dialog" aria-label="Select layers to send" hidden></div>
+      <div id="dock-layers-popover-host" class="ps-dock-popover-host" hidden></div>
 
       <div id="dock-attached-banner" class="attached-banner" hidden>
         <div class="attached-banner-info">
@@ -144,7 +300,28 @@ export class AgentDock {
       </div>
     `;
 
-    this.layersPopoverEl = this.container.querySelector('#dock-layers-popover');
+    this.layersPopoverHostEl = this.container.querySelector('#dock-layers-popover-host');
+    if (this.layersPopoverHostEl) {
+      let mountRoot: HTMLElement | ShadowRoot = this.layersPopoverHostEl;
+      if (typeof this.layersPopoverHostEl.attachShadow === 'function') {
+        const shadow = this.layersPopoverHostEl.attachShadow({ mode: 'open' });
+        const styleEl = document.createElement('style');
+        styleEl.textContent = DOCK_POPOVER_SHADOW_CSS;
+        shadow.appendChild(styleEl);
+        mountRoot = shadow;
+        syncHostThemeAttribute(this.layersPopoverHostEl, document);
+      }
+      const popover = document.createElement('div');
+      popover.id = 'dock-layers-popover';
+      popover.className = 'dock-layers-popover';
+      popover.setAttribute('role', 'dialog');
+      popover.setAttribute('aria-label', 'Select layers to send');
+      popover.hidden = true;
+      mountRoot.appendChild(popover);
+      this.layersPopoverEl = popover;
+    } else {
+      this.layersPopoverEl = null;
+    }
     this.attachedBannerEl = this.container.querySelector('#dock-attached-banner');
     this.attachedLabelEl = this.container.querySelector('#dock-attached-label');
     this.trayEl = this.container.querySelector('#dock-context-tray');
@@ -182,15 +359,26 @@ export class AgentDock {
       }
     });
 
-    // Light-dismiss layers popover on outside click or Escape
+    // Light-dismiss layers popover on outside click or Escape (Shadow-DOM composedPath safe)
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('pointerdown', (e) => {
         if (!this.layersPopoverOpen) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
         const target = e.target as Node | null;
-        if (!target) return;
-        if (this.layersPopoverEl?.contains(target)) return;
+        if (
+          this.layersPopoverHostEl &&
+          (path.includes(this.layersPopoverHostEl) ||
+            (target && this.layersPopoverHostEl.contains(target)))
+        ) {
+          return;
+        }
+        if (this.layersPopoverEl && (path.includes(this.layersPopoverEl) || (target && this.layersPopoverEl.contains(target)))) {
+          return;
+        }
         const layersChip = this.trayEl?.querySelector('#dock-chip-layers');
-        if (layersChip?.contains(target)) return;
+        if (layersChip && (path.includes(layersChip) || (target && layersChip.contains(target)))) {
+          return;
+        }
         this.closeLayersPopover();
       });
     }
@@ -239,6 +427,9 @@ export class AgentDock {
 
   private closeLayersPopover(): void {
     this.layersPopoverOpen = false;
+    if (this.layersPopoverHostEl) {
+      this.layersPopoverHostEl.hidden = true;
+    }
     if (this.layersPopoverEl) {
       this.layersPopoverEl.hidden = true;
     }
@@ -247,6 +438,9 @@ export class AgentDock {
 
   private toggleLayersPopover(): void {
     this.layersPopoverOpen = !this.layersPopoverOpen;
+    if (this.layersPopoverHostEl) {
+      this.layersPopoverHostEl.hidden = !this.layersPopoverOpen;
+    }
     if (this.layersPopoverEl) {
       this.layersPopoverEl.hidden = !this.layersPopoverOpen;
     }
@@ -361,7 +555,6 @@ export class AgentDock {
       const nameSpan = document.createElement('span');
       nameSpan.className = 'dock-layer-name';
       nameSpan.textContent = layer.name;
-      nameSpan.title = layer.name;
 
       row.appendChild(cb);
       row.appendChild(thumb);
@@ -412,7 +605,8 @@ export class AgentDock {
     canvasChip.id = 'dock-chip-canvas';
     canvasChip.className = 'm3-chip';
     canvasChip.setAttribute('aria-pressed', String(this.activeTarget === 'canvas'));
-    canvasChip.title = 'Stage full composite canvas PNG';
+    canvasChip.setAttribute('data-kit-tooltip', 'Stage full composite canvas PNG');
+    canvasChip.setAttribute('data-kit-tooltip-placement', 'top');
 
     const thumb = document.createElement('canvas');
     thumb.className = 'dock-chip-thumb';
@@ -443,7 +637,8 @@ export class AgentDock {
     );
     layersChip.setAttribute('aria-expanded', String(this.layersPopoverOpen));
     layersChip.setAttribute('aria-controls', 'dock-layers-popover');
-    layersChip.title = 'Select individual layers to attach or send together';
+    layersChip.setAttribute('data-kit-tooltip', 'Select individual layers to attach or send together');
+    layersChip.setAttribute('data-kit-tooltip-placement', 'top');
     layersChip.innerHTML = ICONS.layers;
     const layersLabel = document.createElement('span');
     layersLabel.textContent = selectedCount > 0 ? `Layers (${selectedCount})` : 'Layers';
@@ -461,7 +656,8 @@ export class AgentDock {
       selChip.id = 'dock-chip-selection';
       selChip.className = 'm3-chip';
       selChip.setAttribute('aria-pressed', String(this.activeTarget === 'selection'));
-      selChip.title = 'Stage cropped marquee selection PNG';
+      selChip.setAttribute('data-kit-tooltip', 'Stage cropped marquee selection PNG');
+      selChip.setAttribute('data-kit-tooltip-placement', 'top');
       selChip.innerHTML = ICONS.marquee;
       const selLabel = document.createElement('span');
       selLabel.textContent = `Selection ${Math.round(sel.width)}×${Math.round(sel.height)} PNG`;

@@ -77,7 +77,7 @@ export class CanvasDrawer {
           <span>${isNew ? 'New Canvas' : 'Resize Canvas'}</span>
           <span id="canvas-drawer-current-dims" class="layer-count-badge"></span>
         </div>
-        <button type="button" id="canvas-drawer-close" class="icon-btn" title="Close (Esc)" aria-label="Close ${isNew ? 'new canvas' : 'resize canvas'} drawer">
+        <button type="button" id="canvas-drawer-close" class="icon-btn" data-kit-tooltip="Close" data-kit-tooltip-kbd="Esc" data-kit-tooltip-placement="bottom" aria-label="Close ${isNew ? 'new canvas' : 'resize canvas'} drawer">
           ${ICONS.close}
         </button>
       </div>

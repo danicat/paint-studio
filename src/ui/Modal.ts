@@ -29,7 +29,7 @@ export function isOverlayBlocking(): boolean {
   if (typeof document === 'undefined') return false;
   if (
     document.querySelector(
-      'dialog[open], .modal-overlay, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden]), .kit-auth-host:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"]'
+      'dialog[open], .modal-overlay, .ps-overlay-host, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden]), .kit-auth-host:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"]'
     )
   ) {
     return true;
@@ -48,14 +48,17 @@ export function isOverlayBlocking(): boolean {
 }
 
 export function shouldIgnoreCanvasShortcut(e: KeyboardEvent): boolean {
-  const target = e.target as HTMLElement | null;
-  if (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement ||
-    Boolean(target?.isContentEditable)
-  ) {
-    return true;
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+  const targets = [path[0], e.target].filter(Boolean) as HTMLElement[];
+  for (const target of targets) {
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      Boolean(target?.isContentEditable)
+    ) {
+      return true;
+    }
   }
 
   return isOverlayBlocking();

@@ -200,7 +200,7 @@ export class SettingsDialog {
       if (
         otherDialogOpen ||
         document.querySelector(
-          '.kit-auth-host:not([hidden]), .kit-auth-setup:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"], .modal-overlay'
+          '.kit-auth-host:not([hidden]), .kit-auth-setup:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"], .modal-overlay, .ps-overlay-host'
         )
       ) {
         return;
@@ -288,7 +288,7 @@ export class SettingsDialog {
         <div class="settings-row">
           <span>Theme</span>
           <div class="seg-control" role="group" aria-label="Theme preference">
-            <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="true">Follow Host</button>
+            <button type="button" class="seg-btn" data-theme-pref="host" aria-pressed="true">System</button>
             <button type="button" class="seg-btn" data-theme-pref="light" aria-pressed="false">Light</button>
             <button type="button" class="seg-btn" data-theme-pref="dark" aria-pressed="false">Dark</button>
           </div>

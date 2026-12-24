@@ -46,11 +46,11 @@ export class LayerPanel {
           <span class="layer-panel-title">Layers</span>
         </div>
         <div class="layer-panel-actions" role="toolbar" aria-label="Layer actions">
-          <button type="button" id="btn-add-layer" class="icon-btn" title="New Layer" aria-label="New Layer">${ICONS.plus}</button>
-          <button type="button" id="btn-dup-layer" class="icon-btn" title="Duplicate Layer" aria-label="Duplicate Layer">${ICONS.duplicate}</button>
-          <button type="button" id="btn-merge-down" class="icon-btn" title="Merge Down" aria-label="Merge Down">${ICONS.mergeDown}</button>
-          <button type="button" id="btn-del-layer" class="icon-btn" title="Delete Layer" aria-label="Delete Layer">${ICONS.trash}</button>
-          ${this.onClose ? `<button type="button" id="btn-close-layers" class="icon-btn" title="Close Layers" aria-label="Close Layers">${ICONS.close}</button>` : ''}
+          <button type="button" id="btn-add-layer" class="icon-btn" data-kit-tooltip="New Layer" data-kit-tooltip-placement="bottom" aria-label="New Layer">${ICONS.plus}</button>
+          <button type="button" id="btn-dup-layer" class="icon-btn" data-kit-tooltip="Duplicate Layer" data-kit-tooltip-placement="bottom" aria-label="Duplicate Layer">${ICONS.duplicate}</button>
+          <button type="button" id="btn-merge-down" class="icon-btn" data-kit-tooltip="Merge Down" data-kit-tooltip-placement="bottom" aria-label="Merge Down">${ICONS.mergeDown}</button>
+          <button type="button" id="btn-del-layer" class="icon-btn" data-kit-tooltip="Delete Layer" data-kit-tooltip-placement="bottom" aria-label="Delete Layer">${ICONS.trash}</button>
+          ${this.onClose ? `<button type="button" id="btn-close-layers" class="icon-btn" data-kit-tooltip="Close Layers" data-kit-tooltip-placement="bottom" aria-label="Close Layers">${ICONS.close}</button>` : ''}
         </div>
       </div>
 
@@ -82,10 +82,10 @@ export class LayerPanel {
       <div id="layers-stack-list" class="layers-stack-list" role="list" aria-label="Layers stack"></div>
 
       <div class="layer-panel-footer">
-        <button type="button" id="btn-layer-up" class="btn btn-xs btn-outline" title="Move Active Layer Up" aria-label="Move Active Layer Up">
+        <button type="button" id="btn-layer-up" class="btn btn-xs btn-outline" data-kit-tooltip="Move Active Layer Up" data-kit-tooltip-placement="top" aria-label="Move Active Layer Up">
           ${ICONS.chevronUp}<span>Up</span>
         </button>
-        <button type="button" id="btn-layer-down" class="btn btn-xs btn-outline" title="Move Active Layer Down" aria-label="Move Active Layer Down">
+        <button type="button" id="btn-layer-down" class="btn btn-xs btn-outline" data-kit-tooltip="Move Active Layer Down" data-kit-tooltip-placement="top" aria-label="Move Active Layer Down">
           ${ICONS.chevronDown}<span>Down</span>
         </button>
       </div>
@@ -245,7 +245,8 @@ export class LayerPanel {
       eyeBtn.type = 'button';
       eyeBtn.className = `layer-eye-btn ${layer.visible ? '' : 'hidden-layer'}`;
       eyeBtn.innerHTML = layer.visible ? ICONS.eye : ICONS.eyeOff;
-      eyeBtn.title = layer.visible ? 'Hide layer' : 'Show layer';
+      eyeBtn.setAttribute('data-kit-tooltip', layer.visible ? 'Hide layer' : 'Show layer');
+      eyeBtn.setAttribute('data-kit-tooltip-placement', 'bottom');
       eyeBtn.setAttribute('aria-label', layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`);
       eyeBtn.setAttribute('aria-pressed', String(layer.visible));
       eyeBtn.onclick = (e) => {
@@ -261,9 +262,10 @@ export class LayerPanel {
       lockBtn.type = 'button';
       lockBtn.className = `layer-eye-btn layer-lock-btn ${layer.locked ? 'locked-layer' : 'unlocked-layer'}`;
       lockBtn.style.color = layer.locked ? 'var(--ui-accent)' : 'var(--ui-text-muted)';
-      lockBtn.style.opacity = layer.locked ? '1' : '0.45';
+      lockBtn.style.opacity = '1';
       lockBtn.innerHTML = layer.locked ? ICONS.lock : ICONS.unlock;
-      lockBtn.title = layer.locked ? 'Unlock layer' : 'Lock layer';
+      lockBtn.setAttribute('data-kit-tooltip', layer.locked ? 'Unlock layer' : 'Lock layer');
+      lockBtn.setAttribute('data-kit-tooltip-placement', 'bottom');
       lockBtn.setAttribute('aria-label', layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`);
       lockBtn.setAttribute('aria-pressed', String(layer.locked));
       lockBtn.onclick = (e) => {
@@ -287,7 +289,8 @@ export class LayerPanel {
       const nameSpan = document.createElement('span');
       nameSpan.className = 'layer-name';
       nameSpan.textContent = layer.name;
-      nameSpan.title = 'Double-click to rename';
+      nameSpan.setAttribute('data-kit-tooltip', 'Double-click to rename');
+      nameSpan.setAttribute('data-kit-tooltip-placement', 'bottom');
       nameSpan.ondblclick = (e) => {
         e.stopPropagation();
         this.startInlineRename(i, nameSpan);

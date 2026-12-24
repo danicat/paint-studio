@@ -42,6 +42,7 @@ async function startMockHostServer(options = {}) {
         : null;
   const rejectBindReason = options.rejectBindReason ?? '';
   const unsavedDraft = options.unsavedDraft ?? null;
+  const hostStyles = options.hostStyles ?? null;
   const appHtml = fs.readFileSync(DIST_HTML, 'utf-8');
 
   let boundOrigin = '';
@@ -76,6 +77,7 @@ async function startMockHostServer(options = {}) {
         },
         hostContext: {
           theme: ${JSON.stringify(theme)},
+          ${hostStyles ? `styles: ${JSON.stringify(hostStyles)},` : ''}
           displayMode: 'inline',
           availableDisplayModes: ['inline'],
         },
@@ -299,6 +301,25 @@ async function startMockHostServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', boundOrigin || 'http://127.0.0.1');
+    if (reqUrl.pathname === '/api/file') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const requestedPath = reqUrl.searchParams.get('path') || '/Users/smoke-user/sketch.png';
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: `File not found: "${requestedPath}"`,
+          statusCode: 404,
+        })
+      );
+      return;
+    }
     if (reqUrl.pathname === '/api/save') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -967,6 +988,452 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       assert.equal(layout.wtHasSvg, true, '#worktree-branch-btn must render monochrome branch SVG');
       assert.equal(layout.headerOverflowX, false, 'Zone 1 header must not overflow horizontally at 380px');
       assert.equal(layout.settingsClipped, false, 'Settings button must not clip past right edge at 380px');
+    } finally {
+      await browser.close();
+      await hostServer.close();
+    }
+  });
+
+  test('TB-0113 Dark Mode WCAG 2.2 AA contrast, Shadow-DOM overlays, zero raw title tooltips, and host CSS/variable override isolation', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const screenshotsDir = process.env.SCREENSHOTS_DIR?.trim() || '';
+    if (screenshotsDir) {
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+    }
+
+    // Light host injecting hostile light CSS variables AND host font CSS rules
+    const hostServer = await startMockHostServer({
+      configured: true,
+      theme: 'light',
+      hostStyles: {
+        variables: {
+          '--color-background-primary': '#ffffff',
+          '--color-background-secondary': '#f8fafc',
+          '--color-background-tertiary': '#f1f5f9',
+          '--color-text-primary': '#0f172a',
+          '--color-text-secondary': '#334155',
+        },
+        css: {
+          fonts: '@font-face { font-family: "HostLightSentinel"; src: local("Arial"); }',
+        },
+      },
+    });
+
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    const contrastHelperSource = `
+      function parseRgba(cssColor) {
+        const m = String(cssColor || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] !== undefined ? Number(m[4]) : 1 };
+      }
+      function blendOver(fg, bg) {
+        const a = fg.a;
+        return {
+          r: fg.r * a + bg.r * (1 - a),
+          g: fg.g * a + bg.g * (1 - a),
+          b: fg.b * a + bg.b * (1 - a),
+          a: 1,
+        };
+      }
+      function relLuminance(c) {
+        const ch = [c.r, c.g, c.b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      }
+      function contrastRatio(c1, c2) {
+        const l1 = relLuminance(c1);
+        const l2 = relLuminance(c2);
+        const hi = Math.max(l1, l2);
+        const lo = Math.min(l1, l2);
+        return (hi + 0.05) / (lo + 0.05);
+      }
+      function effectiveBg(el) {
+        let cur = el;
+        const layers = [];
+        while (cur) {
+          const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0) layers.push(bg);
+          if (bg && bg.a >= 0.999) break;
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+        let acc = { r: 24, g: 26, b: 32, a: 1 };
+        for (let i = layers.length - 1; i >= 0; i--) {
+          acc = blendOver(layers[i], acc);
+        }
+        return acc;
+      }
+    `;
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 760, height: 820 } });
+      const runtimeErrors = [];
+      page.on('pageerror', (err) => runtimeErrors.push(String(err)));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          runtimeErrors.push(msg.text());
+        }
+      });
+
+      await page.goto(hostServer.url, { waitUntil: 'load' });
+      const frame = page.frameLocator('#app-frame');
+      const frameHandle = await page.locator('#app-frame').elementHandle();
+      const appFrame = await frameHandle.contentFrame();
+      assert.ok(appFrame);
+
+      await appFrame.waitForFunction(
+        () => {
+          const bindBtn = document.querySelector('.kit-bind-btn');
+          return Boolean(bindBtn && !bindBtn.disabled);
+        },
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // 1. System Light Mode check: host font CSS is present and TextTool Add button has >= 4.5:1 contrast
+      const lightBootCheck = await appFrame.evaluate(() => ({
+        theme: document.documentElement.getAttribute('data-theme'),
+        themeSource: document.documentElement.dataset.themeSource,
+        hasHostFonts: Boolean(document.head.querySelector('style[data-kit-host-fonts]')),
+      }));
+      assert.equal(lightBootCheck.theme, 'light');
+      assert.equal(lightBootCheck.themeSource, 'host');
+      assert.equal(lightBootCheck.hasHostFonts, true);
+
+      await frame.locator('#tool-text').click();
+      const canvasBox = await frame.locator('#canvas-viewport-container canvas').first().boundingBox();
+      assert.ok(canvasBox && canvasBox.width > 50);
+      await page.mouse.click(canvasBox.x + 120, canvasBox.y + 120);
+      await appFrame.waitForFunction(() =>
+        Boolean(document.getElementById('engine-floating-text-host')?.shadowRoot?.getElementById('engine-text-commit-btn'))
+      );
+
+      const lightTextBtn = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const host = document.getElementById('engine-floating-text-host');
+          const btn = host?.shadowRoot?.getElementById('engine-text-commit-btn');
+          const st = btn ? getComputedStyle(btn) : null;
+          const fg = st ? parseRgba(st.color) : null;
+          const bg = st ? parseRgba(st.backgroundColor) : null;
+          return {
+            inShadowDom: Boolean(host?.shadowRoot?.getElementById('engine-floating-text-box')),
+            ratio: fg && bg ? contrastRatio(fg, bg) : 0,
+            color: st?.color,
+            backgroundColor: st?.backgroundColor,
+          };
+        `)
+      );
+      assert.equal(lightTextBtn.inShadowDom, true, 'TextTool floating box must mount inside open Shadow DOM');
+      assert.ok(
+        lightTextBtn.ratio >= 4.5,
+        `Expected Light Mode TextTool Add button contrast >= 4.5:1, got ${lightTextBtn.ratio.toFixed(2)}:1 (${lightTextBtn.color} on ${lightTextBtn.backgroundColor})`
+      );
+
+      if (screenshotsDir) {
+        await page.screenshot({ path: path.join(screenshotsDir, 'tb-0113-light-text-tool.png') });
+      }
+      await page.keyboard.press('Escape');
+
+      // 2. Open Settings: verify "System" label (not "Follow Host") and switch to explicit Dark Mode on Light Host
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(() =>
+        Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog')?.open)
+      );
+      const themeOptionLabels = await appFrame.evaluate(() => {
+        return Array.from(document.querySelectorAll('[data-theme-pref]') || []).map((btn) => ({
+          value: btn.getAttribute('data-theme-pref'),
+          label: btn.textContent?.trim(),
+        }));
+      });
+      assert.deepEqual(themeOptionLabels, [
+        { value: 'host', label: 'System' },
+        { value: 'light', label: 'Light' },
+        { value: 'dark', label: 'Dark' },
+      ]);
+
+      await frame.locator('[data-theme-pref="dark"]').click();
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(
+        () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog')?.open
+      );
+
+      // Verify explicit Dark override stripped BOTH host variables AND host font <style> tag
+      const darkOverrideState = await appFrame.evaluate(() => ({
+        theme: document.documentElement.getAttribute('data-theme'),
+        themeSource: document.documentElement.dataset.themeSource,
+        uiBg: getComputedStyle(document.documentElement).getPropertyValue('--ui-bg').trim().toLowerCase(),
+        hostInlineBgVar: document.documentElement.style.getPropertyValue('--color-background-primary'),
+        hasHostFonts: Boolean(document.head.querySelector('style[data-kit-host-fonts]')),
+      }));
+      assert.equal(darkOverrideState.theme, 'dark');
+      assert.equal(darkOverrideState.themeSource, 'user');
+      assert.equal(darkOverrideState.uiBg, '#181a20', 'Dark Mode --ui-bg must use elevated neutral #181a20');
+      assert.equal(darkOverrideState.hostInlineBgVar, '', 'Host inline CSS variables must be stripped under explicit Dark override');
+      assert.equal(darkOverrideState.hasHostFonts, false, 'Host style[data-kit-host-fonts] must be stripped under explicit Dark override');
+
+      // 3. Interactive states in Dark-on-Light-host:
+      // 3a. Layer Panel: add layer (active), hide background layer (last row) so active layer stays drawable
+      await frame.locator('#layers-toggle-btn').click();
+      await frame.locator('#btn-add-layer').click();
+      await frame.locator('.layer-eye-btn:not(.layer-lock-btn)').last().click();
+
+      const layerContrast = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const eyeBtn = document.querySelector('.layer-eye-btn.hidden-layer');
+          const lockBtn = document.querySelector('.layer-lock-btn');
+          const measure = (el) => {
+            if (!el) return null;
+            const st = getComputedStyle(el);
+            const bg = effectiveBg(el);
+            const fgRaw = parseRgba(st.color);
+            const op = parseFloat(st.opacity);
+            const fg = fgRaw ? blendOver({ ...fgRaw, a: fgRaw.a * op }, bg) : null;
+            return {
+              opacity: op,
+              color: st.color,
+              ratio: fg ? contrastRatio(fg, bg) : 0,
+              hasTitleAttr: el.hasAttribute('title'),
+              hasKitTooltip: Boolean(el.getAttribute('data-kit-tooltip')),
+            };
+          };
+          return { eye: measure(eyeBtn), lock: measure(lockBtn) };
+        `)
+      );
+      assert.ok(layerContrast.eye, 'Expected hidden layer eye button');
+      assert.ok(layerContrast.lock, 'Expected unlocked layer lock button');
+      assert.equal(layerContrast.eye.opacity, 1, 'Hidden layer eye icon must not dim via low opacity');
+      assert.equal(layerContrast.lock.opacity, 1, 'Unlocked layer lock icon must not dim via low opacity');
+      assert.ok(
+        layerContrast.eye.ratio >= 3.0,
+        `Expected Dark Mode hidden eye icon contrast >= 3.0:1, got ${layerContrast.eye.ratio.toFixed(2)}:1`
+      );
+      assert.ok(
+        layerContrast.lock.ratio >= 3.0,
+        `Expected Dark Mode unlocked lock icon contrast >= 3.0:1, got ${layerContrast.lock.ratio.toFixed(2)}:1`
+      );
+      assert.equal(layerContrast.eye.hasTitleAttr, false);
+      assert.equal(layerContrast.lock.hasTitleAttr, false);
+      assert.equal(layerContrast.eye.hasKitTooltip, true);
+      assert.equal(layerContrast.lock.hasKitTooltip, true);
+
+      // 3b. TextTool in Dark-on-Light-host: Shadow DOM, Add button >= 4.5:1, and typing 'b' does NOT trigger Brush shortcut
+      await frame.locator('#tool-text').click();
+      const canvasBox2 = await frame.locator('#canvas-viewport-container canvas').first().boundingBox();
+      assert.ok(canvasBox2 && canvasBox2.width > 50);
+      await page.mouse.click(canvasBox2.x + 80, canvasBox2.y + 110);
+      await appFrame.waitForFunction(
+        () =>
+          Boolean(
+            document.getElementById('engine-floating-text-host')?.shadowRoot?.getElementById('engine-text-commit-btn')
+          ) && document.activeElement?.id === 'engine-floating-text-host',
+        undefined,
+        { timeout: 5000 }
+      );
+      await page.keyboard.type('b');
+
+      const darkTextCheck = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const host = document.getElementById('engine-floating-text-host');
+          const sr = host?.shadowRoot;
+          const btn = sr?.getElementById('engine-text-commit-btn');
+          const input = sr?.getElementById('engine-text-input');
+          const box = sr?.getElementById('engine-floating-text-box');
+          const btnStyle = btn ? getComputedStyle(btn) : null;
+          const boxStyle = box ? getComputedStyle(box) : null;
+          const fg = btnStyle ? parseRgba(btnStyle.color) : null;
+          const bg = btnStyle ? parseRgba(btnStyle.backgroundColor) : null;
+          return {
+            inShadowDom: Boolean(sr && box),
+            hostTheme: host?.getAttribute('data-theme'),
+            inputValue: input?.value || '',
+            textToolStillActive: document.getElementById('tool-text')?.getAttribute('aria-pressed') === 'true',
+            ratio: fg && bg ? contrastRatio(fg, bg) : 0,
+            boxBgAlpha: boxStyle ? parseRgba(boxStyle.backgroundColor)?.a : 0,
+            color: btnStyle?.color,
+            backgroundColor: btnStyle?.backgroundColor,
+          };
+        `)
+      );
+      assert.equal(darkTextCheck.inShadowDom, true);
+      assert.equal(darkTextCheck.hostTheme, 'dark');
+      assert.equal(darkTextCheck.inputValue, 'b');
+      assert.equal(darkTextCheck.textToolStillActive, true, 'Typing "b" inside Shadow-DOM TextTool input must not trigger Brush shortcut');
+      assert.equal(darkTextCheck.boxBgAlpha, 1, 'TextTool floating box background must be opaque');
+      assert.ok(
+        darkTextCheck.ratio >= 4.5,
+        `Expected Dark-on-Light-host TextTool Add button contrast >= 4.5:1, got ${darkTextCheck.ratio.toFixed(2)}:1 (${darkTextCheck.color} on ${darkTextCheck.backgroundColor})`
+      );
+
+      // 3c. AgentDock layers popover in Shadow DOM + opaque surface + stays open on checkbox click
+      await frame.locator('#dock-chip-layers').click();
+      await appFrame.waitForFunction(() =>
+        Boolean(document.getElementById('dock-layers-popover-host')?.shadowRoot?.getElementById('dock-layers-popover'))
+      );
+      const dockPopoverCheck = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const host = document.getElementById('dock-layers-popover-host');
+          const sr = host?.shadowRoot;
+          const pop = sr?.getElementById('dock-layers-popover');
+          const st = pop ? getComputedStyle(pop) : null;
+          const bg = st ? parseRgba(st.backgroundColor) : null;
+          const firstRow = sr?.querySelector('.dock-layer-row');
+          const rowFg = firstRow ? parseRgba(getComputedStyle(firstRow).color) : null;
+          return {
+            inShadowDom: Boolean(sr && pop),
+            hostTheme: host?.getAttribute('data-theme'),
+            bgAlpha: bg?.a ?? 0,
+            rowContrast: rowFg && bg ? contrastRatio(rowFg, bg) : 0,
+          };
+        `)
+      );
+      assert.equal(dockPopoverCheck.inShadowDom, true);
+      assert.equal(dockPopoverCheck.hostTheme, 'dark');
+      assert.equal(dockPopoverCheck.bgAlpha, 1, 'AgentDock layers popover background must be opaque');
+      assert.ok(
+        dockPopoverCheck.rowContrast >= 4.5,
+        `Expected AgentDock layers popover row contrast >= 4.5:1, got ${dockPopoverCheck.rowContrast.toFixed(2)}:1`
+      );
+      // Clicking checkbox inside Shadow DOM must toggle selection WITHOUT closing popover
+      await frame.locator('#dock-layers-popover .dock-layer-checkbox').first().click();
+      assert.equal(await frame.locator('#dock-layers-popover').isVisible(), true);
+
+      // 3d. AiRefineBar in Dark-on-Light-host
+      await frame.locator('#ai-refine-toggle-btn').click();
+      await frame.locator('#ai-refine-bar').waitFor({ state: 'visible' });
+      const refineCheck = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const btn = document.getElementById('btn-ai-refine-generate');
+          const st = btn ? getComputedStyle(btn) : null;
+          const fg = st ? parseRgba(st.color) : null;
+          const bg = st ? parseRgba(st.backgroundColor) : null;
+          return {
+            visible: Boolean(btn),
+            ratio: fg && bg ? contrastRatio(fg, bg) : 0,
+          };
+        `)
+      );
+      assert.equal(refineCheck.visible, true);
+      assert.ok(
+        refineCheck.ratio >= 4.5,
+        `Expected AiRefineBar primary button contrast >= 4.5:1 in Dark Mode, got ${refineCheck.ratio.toFixed(2)}:1`
+      );
+
+      // Re-open AgentDock layers popover so LayerPanel + TextTool + AiRefineBar + Dock Popover are all visible together
+      await frame.locator('#dock-chip-layers').click();
+      await frame.locator('#dock-layers-popover').waitFor({ state: 'visible' });
+
+      // Capture Dark-on-Light-host interactive screenshot (LayerPanel + TextTool + AiRefineBar + AgentDock popover visible!)
+      if (screenshotsDir) {
+        await page.screenshot({ path: path.join(screenshotsDir, 'tb-0113-dark-on-light-host-interactive.png') });
+      }
+
+      // 3e. Zero raw `title` attributes across primary Paint Studio UI containers
+      const rawTitleElements = await appFrame.evaluate(() => {
+        const roots = [
+          '#header-bar',
+          '#toolbar-container',
+          '#property-bar',
+          '#ai-refine-bar',
+          '#layers-container',
+          '#canvas-drawer',
+          '#agent-dock',
+        ];
+        const found = [];
+        for (const sel of roots) {
+          const root = document.querySelector(sel);
+          if (!root) continue;
+          if (root.hasAttribute('title')) found.push(`${sel} (${root.getAttribute('title')})`);
+          for (const el of root.querySelectorAll('[title]')) {
+            found.push(`${sel} -> ${el.tagName.toLowerCase()}#${el.id || ''}.${el.className || ''} (${el.getAttribute('title')})`);
+          }
+        }
+        return found;
+      });
+      assert.deepEqual(
+        rawTitleElements,
+        [],
+        `Expected zero raw title attributes on primary UI controls, found:\n${rawTitleElements.join('\n')}`
+      );
+
+      // Close open popovers/boxes before triggering 404 overlay test
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+
+      // 4. File-not-found overlay mounts inside open Shadow DOM with >= 4.5:1 primary button contrast
+      await page.evaluate(() => {
+        document.getElementById('app-frame').contentWindow.postMessage(
+          {
+            jsonrpc: '2.0',
+            method: 'ui/notifications/tool-result',
+            params: {
+              content: [{ type: 'text', text: 'File not found' }],
+              structuredContent: {
+                initialFileError: {
+                  displayName: 'missing-sketch.png',
+                  filePath: '/Users/smoke-user/missing-sketch.png',
+                },
+              },
+            },
+          },
+          '*'
+        );
+      });
+      await appFrame.waitForFunction(
+        () => Boolean(document.getElementById('file-not-found-overlay-host')?.shadowRoot?.getElementById('file-not-found-overlay')),
+        undefined,
+        { timeout: 5000 }
+      );
+      const fnfCheck = await appFrame.evaluate(
+        new Function(`
+          ${contrastHelperSource}
+          const host = document.getElementById('file-not-found-overlay-host');
+          const sr = host?.shadowRoot;
+          const btn = sr?.getElementById('file-not-found-blank-btn');
+          const st = btn ? getComputedStyle(btn) : null;
+          const fg = st ? parseRgba(st.color) : null;
+          const bg = st ? parseRgba(st.backgroundColor) : null;
+          return {
+            inShadowDom: Boolean(sr?.getElementById('file-not-found-overlay')),
+            hostTheme: host?.getAttribute('data-theme'),
+            ratio: fg && bg ? contrastRatio(fg, bg) : 0,
+          };
+        `)
+      );
+      assert.equal(fnfCheck.inShadowDom, true);
+      assert.equal(fnfCheck.hostTheme, 'dark');
+      assert.ok(
+        fnfCheck.ratio >= 4.5,
+        `Expected File Not Found primary button contrast >= 4.5:1, got ${fnfCheck.ratio.toFixed(2)}:1`
+      );
+      if (screenshotsDir) {
+        await page.screenshot({ path: path.join(screenshotsDir, 'tb-0113-dark-file-not-found.png') });
+      }
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(() => !document.getElementById('file-not-found-overlay-host'));
+
+      console.log(
+        `[TB-0113 Measured WCAG Contrast] Light TextTool Add=${lightTextBtn.ratio.toFixed(2)}:1 | Dark-on-Light TextTool Add=${darkTextCheck.ratio.toFixed(2)}:1 | Dark Hidden Eye=${layerContrast.eye.ratio.toFixed(2)}:1 | Dark Unlocked Lock=${layerContrast.lock.ratio.toFixed(2)}:1 | Dark Dock Popover=${dockPopoverCheck.rowContrast.toFixed(2)}:1 | Dark AiRefine=${refineCheck.ratio.toFixed(2)}:1 | Dark 404 Btn=${fnfCheck.ratio.toFixed(2)}:1`
+      );
     } finally {
       await browser.close();
       await hostServer.close();

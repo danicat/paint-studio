@@ -535,6 +535,7 @@ let userToolbarLayout: ToolbarLayoutMode = 'wrap';
 const toolbarLayoutListeners = new Set<(mode: ToolbarLayoutMode) => void>();
 let lastHostTheme: 'light' | 'dark' | null = null;
 let lastHostStyleVariables: HostStyleVariables | null = null;
+let lastHostCss: NonNullable<McpUiHostContext['styles']>['css'] | null = null;
 const appliedHostStyleKeys = new Set<string>();
 
 function clearHostInlineStyleVariables(): void {
@@ -543,6 +544,10 @@ function clearHostInlineStyleVariables(): void {
     document.documentElement.style.removeProperty(key);
   }
   appliedHostStyleKeys.clear();
+  // Strip any host-injected font/theme <style> tag when switching to an explicit Light/Dark override
+  if (typeof document.head?.querySelector === 'function') {
+    document.head.querySelector('style[data-kit-host-fonts]')?.remove();
+  }
 }
 
 function recordHostStyleVariables(variables?: HostStyleVariables | null): void {
@@ -676,20 +681,26 @@ export function setUserThemePreference(theme: ThemePreference): void {
     document.documentElement.dataset.themeSource = 'host';
     const hostTheme = lastHostTheme ?? mcpApp.getHostContext()?.theme;
     const hostVars = lastHostStyleVariables ?? mcpApp.getHostContext()?.styles?.variables;
+    const hostCss = lastHostCss ?? mcpApp.getHostContext()?.styles?.css;
     if (hostTheme === 'light' || hostTheme === 'dark') {
-      applyTheme(hostTheme, hostVars);
+      applyKitHostContext({
+        theme: hostTheme,
+        styles: hostVars || hostCss ? { variables: hostVars, css: hostCss } : undefined,
+      });
       recordHostStyleVariables(hostVars);
     } else {
       document.documentElement.removeAttribute('data-theme');
       document.documentElement.style.colorScheme = 'light dark';
-      if (hostVars) {
-        applyTheme(undefined, hostVars);
+      if (hostVars || hostCss) {
+        applyKitHostContext({
+          styles: { variables: hostVars, css: hostCss },
+        });
         recordHostStyleVariables(hostVars);
       }
     }
   } else {
     document.documentElement.dataset.themeSource = 'user';
-    // Clear host inline CSS variables so Light DOM and Shadow DOM modals strictly use the user-chosen palette
+    // Strip host inline CSS variables and host <style> tags so Light/Dark overrides stay isolated
     clearHostInlineStyleVariables();
     applyTheme(theme);
   }
@@ -713,6 +724,9 @@ export function applyHostContext(ctx?: McpUiHostContext | null): void {
   if (ctx.styles?.variables) {
     lastHostStyleVariables = { ...ctx.styles.variables };
   }
+  if (ctx.styles?.css) {
+    lastHostCss = { ...ctx.styles.css };
+  }
   const effectiveTheme =
     userThemePreference === 'host' ? ctx.theme : userThemePreference;
   if (typeof document !== 'undefined' && document.documentElement) {
@@ -726,10 +740,10 @@ export function applyHostContext(ctx?: McpUiHostContext | null): void {
     });
     recordHostStyleVariables(ctx.styles?.variables);
   } else {
+    // Explicit Light/Dark override: ignore both ctx.styles.variables and ctx.styles.css
     clearHostInlineStyleVariables();
     applyKitHostContext({
       theme: effectiveTheme,
-      styles: ctx.styles?.css ? { css: ctx.styles.css } : undefined,
     });
   }
 }
