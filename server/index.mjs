@@ -35,7 +35,7 @@ import {
   isValidBindToken,
 } from './lib/bind-store.mjs';
 import { createLogger } from './lib/logger.mjs';
-import { DocumentStore } from './lib/document.mjs';
+import { DocumentStore, DocumentStoreRegistry } from './lib/document.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
 import {
   ALLOWED_SAVE_EXTENSIONS,
@@ -131,8 +131,30 @@ export async function createPaintStudioMcpServer(options = {}) {
   const prefsStore = new PreferencesStore(dataDir);
   const stagedStore = new StagedStore(dataDir);
   const draftStore = new DraftStore(dataDir);
-  const documentStore = options.documentStore || new DocumentStore();
+  const documentRegistry =
+    options.documentRegistry ||
+    new DocumentStoreRegistry({
+      maxStores: options.maxDocumentStores,
+      initialUnboundStore: options.documentStore || null,
+    });
   const bindStore = new WorkspaceBindStore(options.bindStoreOptions);
+
+  function resolveScopedDocument(rawWorkspace) {
+    const trimmed = typeof rawWorkspace === 'string' ? rawWorkspace.trim() : '';
+    if (!trimmed) {
+      return {
+        workspaceDir: '',
+        worktree: null,
+        store: documentRegistry.get(''),
+      };
+    }
+    const validated = validateWorkspacePath(trimmed);
+    return {
+      workspaceDir: validated.workspaceDir,
+      worktree: validated.worktree,
+      store: documentRegistry.get(validated.workspaceDir),
+    };
+  }
   const geminiService =
     options.geminiService ||
     new GeminiService({
@@ -196,7 +218,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     dataDir,
     stagedStore,
     draftStore,
-    documentStore,
+    documentRegistry,
     logger,
     onStaged: () => {
       if (mcpServer.isConnected()) {
@@ -296,7 +318,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Paint Studio',
       description:
         'Open the interactive multi-layer Paint Studio canvas in the Antigravity side pane. ' +
-        'Pass the active workspace directory (and optional target path or bind_token), or call with {} to open in unbound Connect Workspace mode.',
+        'Pass the active workspace directory (and optional target path or bind_token), or call with {} to open a blank scratch canvas in unbound mode.',
       inputSchema: z.object({
         workspace: z
           .string()
@@ -407,6 +429,15 @@ export async function createPaintStudioMcpServer(options = {}) {
           if (rawBindToken) {
             bindStore.reject(rawBindToken, DEFAULT_BIND_REJECT_REASON);
           }
+          const unboundStore = documentRegistry.get('');
+          if (
+            !rawBindToken &&
+            hasExplicitCanvasDims &&
+            !unboundStore.dirty &&
+            (width !== unboundStore.width || height !== unboundStore.height)
+          ) {
+            unboundStore.createCanvas({ width, height, background: 'white' });
+          }
           const unboundPayload = {
             workspace: '',
             needsWorkspace: true,
@@ -416,10 +447,11 @@ export async function createPaintStudioMcpServer(options = {}) {
             initialFile: null,
             initialFileError: null,
             asLayer,
-            width,
-            height,
+            width: unboundStore.width,
+            height: unboundStore.height,
             hasExplicitCanvasDims,
             uiSupported,
+            document: unboundStore.getMetadata(),
           };
           return {
             content: [
@@ -427,7 +459,7 @@ export async function createPaintStudioMcpServer(options = {}) {
                 type: 'text',
                 text: rawBindToken
                   ? `Workspace bind rejected: ${DEFAULT_BIND_REJECT_REASON}`
-                  : 'Paint Studio opened in unbound Connect Workspace mode. Pass an explicit workspace directory to bind a project.',
+                  : `Paint Studio opened with a blank ${unboundStore.width}x${unboundStore.height} scratch canvas in unbound mode. Pass an explicit workspace directory to bind a project.`,
               },
             ],
             structuredContent: unboundPayload,
@@ -508,25 +540,23 @@ export async function createPaintStudioMcpServer(options = {}) {
           }
         }
 
-        if (workspaceDir) {
-          documentStore.setWorkspace(workspaceDir);
-        }
+        const docStore = documentRegistry.get(workspaceDir);
 
         if (initialFile && initialFile.ext !== '.gif') {
           const isSameDirtyFile =
             !asLayer &&
-            documentStore.dirty &&
-            documentStore.activeFilePath &&
-            documentStore.activeFilePath === initialFile.path;
+            docStore.dirty &&
+            docStore.activeFilePath &&
+            docStore.activeFilePath === initialFile.path;
           if (!isSameDirtyFile) {
-            await documentStore.loadFromFilePath(initialFile.path, { asLayer });
+            await docStore.loadFromFilePath(initialFile.path, { asLayer });
           }
         } else if (
           hasExplicitCanvasDims &&
-          !documentStore.dirty &&
-          (width !== documentStore.width || height !== documentStore.height)
+          !docStore.dirty &&
+          (width !== docStore.width || height !== docStore.height)
         ) {
-          documentStore.createCanvas({ width, height, background: 'white' });
+          docStore.createCanvas({ width, height, background: 'white' });
         }
 
         const structuredPayload = {
@@ -537,11 +567,11 @@ export async function createPaintStudioMcpServer(options = {}) {
           initialFile,
           initialFileError,
           asLayer,
-          width: documentStore.width,
-          height: documentStore.height,
+          width: docStore.width,
+          height: docStore.height,
           hasExplicitCanvasDims,
           uiSupported,
-          document: documentStore.getMetadata(),
+          document: docStore.getMetadata(),
         };
 
         if (rawBindToken) {
@@ -1181,6 +1211,11 @@ export async function createPaintStudioMcpServer(options = {}) {
     h: z.number().positive(),
   });
 
+  const optionalWorkspaceSchema = z
+    .string()
+    .optional()
+    .describe('Active workspace or linked Git worktree directory path. Omit to target the unbound scratch canvas.');
+
   function resolvePreferredAiModel(explicitModel, workspaceDir) {
     const twoTierPrefs = prefsStore.readTwoTier(workspaceDir || '');
     return (
@@ -1240,19 +1275,30 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Get Canvas State',
       description:
         'Inspect the canonical Paint Studio document: dimensions, active file, dirty state, undo/redo depth, and full layer stack.',
-      inputSchema: z.object({}),
+      inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
+      }),
     },
-    async () => {
-      const meta = documentStore.getMetadata();
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Canvas "${meta.name}" (${meta.width}x${meta.height}, ${meta.layers.length} layer(s), rev ${meta.revision}, dirty=${meta.dirty}).`,
-          },
-        ],
-        structuredContent: meta,
-      };
+    async (args = {}) => {
+      try {
+        const { store } = resolveScopedDocument(args.workspace);
+        const meta = store.getMetadata();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Canvas "${meta.name}" (${meta.width}x${meta.height}, ${meta.layers.length} layer(s), rev ${meta.revision}, dirty=${meta.dirty}).`,
+            },
+          ],
+          structuredContent: meta,
+        };
+      } catch (err) {
+        logger.error('get_canvas failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to read canvas.' }],
+        };
+      }
     }
   );
 
@@ -1264,6 +1310,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Render the composite canvas (or specific layerIds / region) to png, jpeg, webp, or psd, stage it on disk, and return its filePath and MCP resource URI for visual inspection.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         format: z.enum(['png', 'jpeg', 'jpg', 'webp', 'psd']).optional(),
         layerIds: z.array(z.string().min(1)).optional(),
         region: regionSchema.optional(),
@@ -1273,7 +1320,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args = {}) => {
       try {
-        const exported = await documentStore.exportBytes({
+        const { store } = resolveScopedDocument(args.workspace);
+        const exported = await store.exportBytes({
           format: args.format ?? 'png',
           layerIds: args.layerIds ?? null,
           region: args.region ?? null,
@@ -1322,6 +1370,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Create a fresh canonical canvas (default 800x600 white) and broadcast the update to any open Paint Studio side pane.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         width: z.number().int().min(1).max(8192).optional(),
         height: z.number().int().min(1).max(8192).optional(),
         background: z.enum(['white', 'transparent']).optional(),
@@ -1330,7 +1379,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args = {}) => {
       try {
-        const meta = documentStore.createCanvas({
+        const { store } = resolveScopedDocument(args.workspace);
+        const meta = store.createCanvas({
           width: args.width ?? 800,
           height: args.height ?? 600,
           background: args.background ?? 'white',
@@ -1363,6 +1413,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Resize the canonical canvas (crop with 9-point anchor or scale content) as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         width: z.number().int().min(1).max(8192),
         height: z.number().int().min(1).max(8192),
         mode: z.enum(['crop', 'scale']).optional(),
@@ -1383,7 +1434,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const meta = documentStore.resizeCanvas({
+        const { store } = resolveScopedDocument(args.workspace);
+        const meta = store.resizeCanvas({
           width: args.width,
           height: args.height,
           mode: args.mode ?? 'crop',
@@ -1425,15 +1477,9 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args = {}) => {
       try {
-        const explicitWs = typeof args.workspace === 'string' ? args.workspace.trim() : '';
-        const activeWs = explicitWs || documentStore.workspace;
-        const hasWorkspace = Boolean(activeWs);
-        const rootDir = hasWorkspace
-          ? validateWorkspacePath(activeWs).workspaceDir
-          : resolveHomeRoot();
-        if (hasWorkspace) {
-          documentStore.setWorkspace(rootDir);
-        }
+        const { workspaceDir, store } = resolveScopedDocument(args.workspace);
+        const hasWorkspace = Boolean(workspaceDir);
+        const rootDir = hasWorkspace ? workspaceDir : resolveHomeRoot();
 
         let rawTarget = '';
         if (typeof args.path === 'string' && args.path.trim()) {
@@ -1448,8 +1494,8 @@ export async function createPaintStudioMcpServer(options = {}) {
         } else if (typeof args.filename === 'string' && args.filename.trim()) {
           const { filename } = validateSingleSegmentFilename(args.filename, ALLOWED_SAVE_EXTENSIONS);
           rawTarget = path.join(rootDir, filename);
-        } else if (documentStore.activeFilePath) {
-          rawTarget = documentStore.activeFilePath;
+        } else if (store.activeFilePath) {
+          rawTarget = store.activeFilePath;
         } else {
           throw createAppError(
             'Missing save destination: provide "path", or ("directory" and "filename"), or "filename".',
@@ -1481,7 +1527,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           allowHomeRoot: !hasWorkspace,
         });
 
-        const exported = await documentStore.exportBytes({ format: requestedFormat });
+        const exported = await store.exportBytes({ format: requestedFormat });
 
         if (!fs.existsSync(writable.targetDir)) {
           fs.mkdirSync(writable.targetDir, { recursive: true });
@@ -1506,7 +1552,7 @@ export async function createPaintStudioMcpServer(options = {}) {
 
         writeAtomicSecureFile(writable.path, exported.buffer);
         draftStore.clear(hasWorkspace ? rootDir : '');
-        const docMeta = documentStore.markSaved(writable.path, writable.filename);
+        const docMeta = store.markSaved(writable.path, writable.filename);
         prefsStore.update({
           lastSaveBasename: writable.filename.replace(/\.(psd|png|jpg|jpeg|webp)$/i, ''),
           lastFormat: exported.format === 'jpeg' ? 'jpg' : exported.format,
@@ -1548,6 +1594,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Add a blank layer or load an image from imagePath or stagedId into a new layer as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         name: z.string().max(128).optional(),
         index: z.number().int().min(0).optional(),
         imagePath: z.string().optional(),
@@ -1559,6 +1606,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args = {}) => {
       try {
+        const { workspaceDir, store } = resolveScopedDocument(args.workspace);
         let imageBuffer = null;
         let imageExt = '';
         if (typeof args.stagedId === 'string' && args.stagedId.trim()) {
@@ -1566,10 +1614,8 @@ export async function createPaintStudioMcpServer(options = {}) {
           imageBuffer = staged.buffer;
           imageExt = path.extname(staged.stagedId).toLowerCase();
         } else if (typeof args.imagePath === 'string' && args.imagePath.trim()) {
-          const hasWorkspace = Boolean(documentStore.workspace);
-          const rootDir = hasWorkspace
-            ? validateWorkspacePath(documentStore.workspace).workspaceDir
-            : resolveHomeRoot();
+          const hasWorkspace = Boolean(workspaceDir);
+          const rootDir = hasWorkspace ? workspaceDir : resolveHomeRoot();
           const readable = resolveReadableFile(args.imagePath.trim(), {
             workspaceDir: rootDir,
             extraAllowedDirs: [dataDir, stagedStore.stagedDir],
@@ -1579,7 +1625,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           imageExt = readable.ext;
         }
 
-        const result = await documentStore.addLayer({
+        const result = await store.addLayer({
           name: args.name,
           index: args.index,
           imageBuffer,
@@ -1615,6 +1661,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Rename, toggle visibility/lock, adjust opacity or blendMode, or reorder an existing layer as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         layerId: z.string().min(1),
         name: z.string().max(128).optional(),
         visible: z.boolean().optional(),
@@ -1626,7 +1673,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const result = documentStore.updateLayer(args);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.updateLayer(args);
         return {
           content: [
             {
@@ -1654,12 +1702,14 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Delete a layer by layerId as one atomic undo step. Fails cleanly if it is the last remaining layer.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         layerId: z.string().min(1),
       }),
     },
     async (args) => {
       try {
-        const result = documentStore.deleteLayer(args.layerId);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.deleteLayer(args.layerId);
         return {
           content: [
             {
@@ -1687,6 +1737,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Duplicate, merge, flatten, clear, or affine-transform (dx, dy, scaleX, scaleY, rotateDeg, flipX, flipY) layers as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         action: z.enum(['duplicate', 'merge', 'flatten', 'clear', 'transform']),
         layerId: z.string().optional(),
         layerIds: z.array(z.string().min(1)).optional(),
@@ -1702,7 +1753,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const result = documentStore.composeLayers(args);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.composeLayers(args);
         return {
           content: [
             {
@@ -1730,6 +1782,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Sanitize and rasterize SVG markup onto a target layer (or a new top layer) with optional region {x,y,w,h} as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         svg: z.string().min(1),
         layerId: z.string().optional(),
         layerName: z.string().max(128).optional(),
@@ -1738,7 +1791,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const result = await documentStore.drawSvg(args);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = await store.drawSvg(args);
         return {
           content: [
             {
@@ -1843,6 +1897,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Render a batched list of vector shapes (rect, ellipse, line, arrow, text) and scanline flood fills onto a target or new layer as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         ops: z.array(shapeOpSchema).min(1),
         layerId: z.string().optional(),
         layerName: z.string().max(128).optional(),
@@ -1850,7 +1905,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const result = await documentStore.drawShapes(args);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = await store.drawShapes(args);
         return {
           content: [
             {
@@ -1878,6 +1934,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Erase a rectangular region on layerId, or copy/cut that region onto a target or new layer at optional (destX, destY) as one atomic undo step.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         action: z.enum(['erase', 'copy_to_layer', 'cut_to_layer']),
         layerId: z.string().min(1),
         region: regionSchema,
@@ -1889,7 +1946,8 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args) => {
       try {
-        const result = documentStore.editRegion(args);
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.editRegion(args);
         return {
           content: [
             {
@@ -1917,6 +1975,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       description:
         'Run Gemini image refinement on the composite canvas, a specific layerId, or a region using the configured App AI model (gemini-nano-banana-3 default) or an explicit model override. Always writes output to a new top layer.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         preset: z.enum(['polish', 'watercolor', '2d-anime']).optional(),
         prompt: z.string().optional(),
         faithfulness: z.enum(['strict', 'balanced', 'creative']).optional(),
@@ -1927,11 +1986,12 @@ export async function createPaintStudioMcpServer(options = {}) {
     },
     async (args = {}, extra) => {
       try {
+        const { workspaceDir, store } = resolveScopedDocument(args.workspace);
         const activePreset = args.preset ?? (args.prompt ? '' : 'polish');
         const faithfulness = args.faithfulness ?? 'strict';
-        const effectiveModel = resolvePreferredAiModel(args.model, documentStore.workspace);
+        const effectiveModel = resolvePreferredAiModel(args.model, workspaceDir);
 
-        const sourceExport = await documentStore.exportBytes({
+        const sourceExport = await store.exportBytes({
           format: 'png',
           layerIds: args.layerId ? [args.layerId] : null,
           region: args.region ?? null,
@@ -1951,7 +2011,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         const outExt =
           mimeType === 'image/jpeg' ? '.jpg' : mimeType === 'image/webp' ? '.webp' : '.png';
         const labelSource = (args.prompt || activePreset || 'Refine').trim();
-        const added = await documentStore.addRefinedTopLayer(outBuf, mimeType, {
+        const added = await store.addRefinedTopLayer(outBuf, mimeType, {
           label: `AI: ${labelSource.slice(0, 28)}`,
           region: args.region ?? null,
         });
@@ -1992,13 +2052,15 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Undo or Redo Document History',
       description: 'Step backward (undo) or forward (redo) in the canonical document history.',
       inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
         action: z.enum(['undo', 'redo']),
         steps: z.number().int().min(1).max(30).optional(),
       }),
     },
     async (args) => {
       try {
-        const result = documentStore.undoRedo({
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.undoRedo({
           action: args.action,
           steps: args.steps ?? 1,
         });
@@ -2036,10 +2098,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     async (args = {}) => {
       try {
         const scope = args.scope ?? 'effective';
-        const rawWs =
-          (typeof args.workspace === 'string' && args.workspace.trim()) ||
-          documentStore.workspace ||
-          '';
+        const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : '';
         const validatedWs = rawWs ? validateWorkspacePath(rawWs).workspaceDir : '';
         const twoTier = prefsStore.readTwoTier(validatedWs);
         const result = formatNonSecretSettings(twoTier, scope);
@@ -2084,10 +2143,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     async (args) => {
       try {
         const scope = args.scope;
-        const rawWs =
-          (typeof args.workspace === 'string' && args.workspace.trim()) ||
-          documentStore.workspace ||
-          '';
+        const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : '';
         const validatedWs = rawWs ? validateWorkspacePath(rawWs).workspaceDir : '';
 
         const patch = {};
@@ -2136,12 +2192,14 @@ export async function createPaintStudioMcpServer(options = {}) {
     prefsStore,
     stagedStore,
     draftStore,
-    documentStore,
+    documentRegistry,
+    documentStore: documentRegistry.get(''),
     bindStore,
     geminiService,
     logger,
     async close() {
       bindStore.clear();
+      documentRegistry.disposeAll();
       await loopback.close();
       if (mcpServer.isConnected()) {
         await mcpServer.close();

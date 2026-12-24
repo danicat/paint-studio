@@ -367,6 +367,7 @@ export class Header {
   private syncWorkspaceControls(): void {
     const bound = this.isWorkspaceBound();
     const pill = this.container.querySelector('#active-file-pill') as HTMLButtonElement | null;
+    const bindSlot = this.container.querySelector('#workspace-bind-slot') as HTMLElement | null;
     const worktreeBtn = this.container.querySelector('#worktree-branch-btn') as HTMLButtonElement | null;
 
     if (pill) {
@@ -374,6 +375,10 @@ export class Header {
       pill.textContent = bareName;
       pill.title = `Click to rename "${bareName}"`;
       pill.setAttribute('aria-label', `Rename document: ${bareName}`);
+    }
+
+    if (bindSlot) {
+      bindSlot.hidden = bound;
     }
 
     if (worktreeBtn) {

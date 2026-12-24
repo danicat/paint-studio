@@ -385,6 +385,10 @@ pre,
   flex-shrink: 1;
 }
 
+.workspace-bind-slot[hidden] {
+  display: none !important;
+}
+
 /* Compact VS Code-style Zone 1 Bind to Workspace icon button & bound pill */
 .zone-top .kit-bind-toolbar {
   flex-wrap: nowrap;
@@ -465,6 +469,10 @@ pre,
   color: var(--ui-tonal-fg);
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.worktree-branch-btn[hidden] {
+  display: none !important;
 }
 
 .worktree-branch-btn svg {

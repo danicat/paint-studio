@@ -190,10 +190,10 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       });
       assert.ok(!openRes.isError);
 
-      // 2. create_canvas (320x240 white)
+      // 2. create_canvas (320x240 white) scoped to workspaceDir
       const created = await pair.client.callTool({
         name: 'create_canvas',
-        arguments: { width: 320, height: 240, background: 'white', name: 'hero-cat' },
+        arguments: { workspace: workspaceDir, width: 320, height: 240, background: 'white', name: 'hero-cat' },
       });
       assert.ok(!created.isError);
       assert.equal(created.structuredContent.width, 320);
@@ -204,7 +204,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // Cannot delete the last remaining layer
       const failDeleteLast = await pair.client.callTool({
         name: 'delete_layer',
-        arguments: { layerId: baseLayerId },
+        arguments: { workspace: workspaceDir, layerId: baseLayerId },
       });
       assert.equal(failDeleteLast.isError, true);
       assert.match(failDeleteLast.content[0].text, /last remaining layer/i);
@@ -218,7 +218,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       ]) {
         const badRes = await pair.client.callTool({
           name: 'draw_svg',
-          arguments: { svg: badSvg },
+          arguments: { workspace: workspaceDir, svg: badSvg },
         });
         assert.equal(badRes.isError, true, `Unsafe SVG must be rejected: ${badSvg}`);
       }
@@ -227,6 +227,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       const svgRes = await pair.client.callTool({
         name: 'draw_svg',
         arguments: {
+          workspace: workspaceDir,
           layerName: 'Vector Badge',
           svg: '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240"><rect x="10" y="10" width="100" height="80" rx="8" fill="#2563EB"/><text x="20" y="60" font-size="24" fill="#FFFFFF">CAT</text></svg>',
         },
@@ -239,6 +240,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       const shapesRes = await pair.client.callTool({
         name: 'draw_shapes',
         arguments: {
+          workspace: workspaceDir,
           layerName: 'Shapes',
           ops: [
             { type: 'rect', x: 140, y: 20, width: 140, height: 100, stroke: '#111827', strokeWidth: 4, fill: '#FFFFFF' },
@@ -257,7 +259,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // Verify flood fill painted pixel (180, 60) amber (#F59E0B = 245, 158, 11)
       const exportBeforeRefine = await pair.client.callTool({
         name: 'export_image',
-        arguments: { format: 'png', layerIds: [shapesLayerId] },
+        arguments: { workspace: workspaceDir, format: 'png', layerIds: [shapesLayerId] },
       });
       assert.ok(!exportBeforeRefine.isError);
       const shapesPng = PNG.sync.read(fs.readFileSync(exportBeforeRefine.structuredContent.filePath));
@@ -269,7 +271,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // 5. add_layer + update_layer + delete_layer
       const added = await pair.client.callTool({
         name: 'add_layer',
-        arguments: { name: 'Temp Layer', opacity: 0.5, blendMode: 'multiply' },
+        arguments: { workspace: workspaceDir, name: 'Temp Layer', opacity: 0.5, blendMode: 'multiply' },
       });
       assert.ok(!added.isError);
       const tempLayerId = added.structuredContent.layer.id;
@@ -277,7 +279,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
 
       const updated = await pair.client.callTool({
         name: 'update_layer',
-        arguments: { layerId: tempLayerId, name: 'Renamed Layer', visible: false, opacity: 0.8 },
+        arguments: { workspace: workspaceDir, layerId: tempLayerId, name: 'Renamed Layer', visible: false, opacity: 0.8 },
       });
       assert.ok(!updated.isError);
       assert.equal(updated.structuredContent.layer.name, 'Renamed Layer');
@@ -285,7 +287,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
 
       const deleted = await pair.client.callTool({
         name: 'delete_layer',
-        arguments: { layerId: tempLayerId },
+        arguments: { workspace: workspaceDir, layerId: tempLayerId },
       });
       assert.ok(!deleted.isError);
       assert.equal(deleted.structuredContent.deletedLayerId, tempLayerId);
@@ -293,20 +295,20 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // 6. compose_layers: duplicate -> transform -> merge -> clear
       const dup = await pair.client.callTool({
         name: 'compose_layers',
-        arguments: { action: 'duplicate', layerId: svgLayerId, name: 'Badge Copy' },
+        arguments: { workspace: workspaceDir, action: 'duplicate', layerId: svgLayerId, name: 'Badge Copy' },
       });
       assert.ok(!dup.isError);
       const dupId = dup.structuredContent.layer.id;
 
       const xform = await pair.client.callTool({
         name: 'compose_layers',
-        arguments: { action: 'transform', layerId: dupId, dx: 20, dy: 10, flipX: true },
+        arguments: { workspace: workspaceDir, action: 'transform', layerId: dupId, dx: 20, dy: 10, flipX: true },
       });
       assert.ok(!xform.isError);
 
       const merged = await pair.client.callTool({
         name: 'compose_layers',
-        arguments: { action: 'merge', layerIds: [svgLayerId, dupId], name: 'Merged Badge' },
+        arguments: { workspace: workspaceDir, action: 'merge', layerIds: [svgLayerId, dupId], name: 'Merged Badge' },
       });
       assert.ok(!merged.isError);
       const mergedId = merged.structuredContent.layer.id;
@@ -315,6 +317,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       const copied = await pair.client.callTool({
         name: 'edit_region',
         arguments: {
+          workspace: workspaceDir,
           action: 'copy_to_layer',
           layerId: mergedId,
           region: { x: 10, y: 10, w: 60, h: 60 },
@@ -329,6 +332,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       const erased = await pair.client.callTool({
         name: 'edit_region',
         arguments: {
+          workspace: workspaceDir,
           action: 'erase',
           layerId: copiedLayerId,
           region: { x: 200, y: 140, w: 30, h: 30 },
@@ -364,11 +368,13 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       assert.equal(getSettingsRes.structuredContent.settings.refineModel, 'gemini-nano-banana-2.1');
 
       // 9. refine_layer: uses workspace refineModel and writes to a NEW top layer
-      const layersBeforeRefine = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
-        .structuredContent.layers.length;
+      const layersBeforeRefine = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: workspaceDir } })
+      ).structuredContent.layers.length;
       const refineRes = await pair.client.callTool({
         name: 'refine_layer',
         arguments: {
+          workspace: workspaceDir,
           preset: 'watercolor',
           prompt: 'soft pastel strokes',
           faithfulness: 'balanced',
@@ -386,6 +392,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
         const exp = await pair.client.callTool({
           name: 'export_image',
           arguments: {
+            workspace: workspaceDir,
             format: fmt,
             ...(fmt !== 'psd' ? { region: { x: 0, y: 0, w: 120, h: 90 } } : {}),
           },
@@ -401,11 +408,12 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       }
 
       // 11. undo_redo: undo 2 steps, then redo 1 step
-      const countBeforeUndo = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
-        .structuredContent.layers.length;
+      const countBeforeUndo = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: workspaceDir } })
+      ).structuredContent.layers.length;
       const undoRes = await pair.client.callTool({
         name: 'undo_redo',
-        arguments: { action: 'undo', steps: 2 },
+        arguments: { workspace: workspaceDir, action: 'undo', steps: 2 },
       });
       assert.ok(!undoRes.isError);
       assert.equal(undoRes.structuredContent.stepsApplied, 2);
@@ -413,7 +421,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
 
       const redoRes = await pair.client.callTool({
         name: 'undo_redo',
-        arguments: { action: 'redo', steps: 1 },
+        arguments: { workspace: workspaceDir, action: 'redo', steps: 1 },
       });
       assert.ok(!redoRes.isError);
       assert.equal(redoRes.structuredContent.stepsApplied, 1);
@@ -421,7 +429,7 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // 12. resize_canvas (crop + scale)
       const resized = await pair.client.callTool({
         name: 'resize_canvas',
-        arguments: { width: 400, height: 300, mode: 'crop', anchor: 'center' },
+        arguments: { workspace: workspaceDir, width: 400, height: 300, mode: 'crop', anchor: 'center' },
       });
       assert.ok(!resized.isError);
       assert.equal(resized.structuredContent.width, 400);
@@ -430,13 +438,13 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // 13. save_document: workspace-contained PSD + clears dirty + rejects outside escape
       const escapeSave = await pair.client.callTool({
         name: 'save_document',
-        arguments: { path: path.join(outsideDir, 'escape.psd') },
+        arguments: { workspace: workspaceDir, path: path.join(outsideDir, 'escape.psd') },
       });
       assert.equal(escapeSave.isError, true, 'save_document must reject paths outside workspace');
 
       const savedPsd = await pair.client.callTool({
         name: 'save_document',
-        arguments: { directory: 'out', filename: 'hero-cat.psd', format: 'psd' },
+        arguments: { workspace: workspaceDir, directory: 'out', filename: 'hero-cat.psd', format: 'psd' },
       });
       assert.ok(!savedPsd.isError, savedPsd.content?.[0]?.text);
       assert.ok(fs.existsSync(savedPsd.structuredContent.path));
@@ -449,10 +457,11 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
       // Unsaved-draft guard on open_paint_studio: edit -> re-call open_paint_studio on same target -> keeps dirty edits
       await pair.client.callTool({
         name: 'add_layer',
-        arguments: { name: 'Unsaved Top Layer' },
+        arguments: { workspace: workspaceDir, name: 'Unsaved Top Layer' },
       });
-      const countDirty = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
-        .structuredContent.layers.length;
+      const countDirty = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: workspaceDir } })
+      ).structuredContent.layers.length;
       const reopenSame = await pair.client.callTool({
         name: 'open_paint_studio',
         arguments: { workspace: workspaceDir, target: 'out/hero-cat.psd' },
@@ -462,6 +471,149 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
         reopenSame.structuredContent.document.layers.length,
         countDirty,
         'open_paint_studio must not clobber dirty unsaved edits to the same active file'
+      );
+    } finally {
+      await pair.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('isolates concurrent workspaces (primary repo, linked worktree, and unbound) on one MCP server with bounded LRU eviction', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-ws-isolation-'));
+    const dataDir = path.join(tempRoot, 'data');
+    const primaryRepo = path.join(tempRoot, 'repo-main');
+    const linkedWorktree = path.join(tempRoot, 'repo-wt-feat');
+    const thirdWorkspace = path.join(tempRoot, 'repo-third');
+    const primaryGitDir = path.join(primaryRepo, '.git');
+    const wtGitDir = path.join(primaryGitDir, 'worktrees', 'feat-isolation');
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.mkdirSync(linkedWorktree, { recursive: true });
+    fs.mkdirSync(thirdWorkspace, { recursive: true });
+    fs.writeFileSync(path.join(primaryGitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf-8');
+    fs.writeFileSync(path.join(wtGitDir, 'HEAD'), 'ref: refs/heads/feat/isolation\n', 'utf-8');
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n', 'utf-8');
+    fs.writeFileSync(path.join(linkedWorktree, '.git'), `gitdir: ${wtGitDir}\n`, 'utf-8');
+
+    // Bounded registry cap of 3 (unbound + 2 workspaces) to also test LRU eviction
+    const pair = await connectPair({ dataDir, maxDocumentStores: 3 }, UI_CLIENT_CAPABILITIES);
+    try {
+      // 1. Open unbound with explicit 1024x1024 dimensions
+      const openUnbound = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: { width: 1024, height: 1024 },
+      });
+      assert.ok(!openUnbound.isError);
+      assert.equal(openUnbound.structuredContent.document.width, 1024);
+      assert.equal(openUnbound.structuredContent.document.height, 1024);
+
+      // 2. Create distinct canvases in primary repo and linked Git worktree
+      const openPrimary = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: { workspace: primaryRepo },
+      });
+      assert.ok(!openPrimary.isError);
+      assert.equal(openPrimary.structuredContent.worktree?.kind, 'primary');
+
+      const openWt = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: { workspace: linkedWorktree },
+      });
+      assert.ok(!openWt.isError);
+      assert.equal(openWt.structuredContent.worktree?.kind, 'linked');
+      assert.equal(openWt.structuredContent.worktree?.branch, 'feat/isolation');
+
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { workspace: primaryRepo, width: 400, height: 300, name: 'primary-doc' },
+      });
+      await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: primaryRepo, name: 'Primary Layer A' },
+      });
+      await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: primaryRepo, name: 'Primary Layer B' },
+      });
+
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { workspace: linkedWorktree, width: 640, height: 480, name: 'worktree-doc' },
+      });
+      await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: linkedWorktree, name: 'Worktree Only Layer' },
+      });
+
+      // Undo inside linked worktree must NOT touch primary repo or unbound
+      const wtUndo = await pair.client.callTool({
+        name: 'undo_redo',
+        arguments: { workspace: linkedWorktree, action: 'undo', steps: 1 },
+      });
+      assert.ok(!wtUndo.isError);
+      assert.equal(wtUndo.structuredContent.document.layers.length, 1);
+
+      // Verify all 3 scopes remain 100% isolated via get_canvas
+      const primaryMeta = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: primaryRepo } })
+      ).structuredContent;
+      const wtMeta = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: linkedWorktree } })
+      ).structuredContent;
+      const unboundMeta = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: {} })
+      ).structuredContent;
+
+      assert.equal(primaryMeta.name, 'primary-doc');
+      assert.equal(primaryMeta.width, 400);
+      assert.equal(primaryMeta.height, 300);
+      assert.equal(primaryMeta.layers.length, 3);
+      assert.equal(primaryMeta.undoDepth, 2);
+
+      assert.equal(wtMeta.name, 'worktree-doc');
+      assert.equal(wtMeta.width, 640);
+      assert.equal(wtMeta.height, 480);
+      assert.equal(wtMeta.layers.length, 1);
+      assert.equal(wtMeta.redoDepth, 1);
+
+      assert.equal(unboundMeta.width, 1024);
+      assert.equal(unboundMeta.height, 1024);
+      assert.equal(unboundMeta.layers.length, 1);
+
+      // Verify loopback /api/doc/snapshot scopes by workspace query/header too
+      const { origin, token } = pair.serverCtx.loopback;
+      const snapPrimary = await fetch(
+        `${origin}/api/doc/snapshot?workspace=${encodeURIComponent(primaryRepo)}`,
+        { headers: { 'X-Paint-Studio-Token': token } }
+      );
+      assert.equal(snapPrimary.status, 200);
+      assert.equal(decodeURIComponent(snapPrimary.headers.get('X-Doc-Name') || ''), 'primary-doc');
+
+      const snapWt = await fetch(
+        `${origin}/api/doc/snapshot?workspace=${encodeURIComponent(linkedWorktree)}`,
+        { headers: { 'X-Paint-Studio-Token': token } }
+      );
+      assert.equal(snapWt.status, 200);
+      assert.equal(decodeURIComponent(snapWt.headers.get('X-Doc-Name') || ''), 'worktree-doc');
+
+      const snapUnbound = await fetch(`${origin}/api/doc/snapshot`, {
+        headers: { 'X-Paint-Studio-Token': token },
+      });
+      assert.equal(snapUnbound.status, 200);
+      assert.equal(decodeURIComponent(snapUnbound.headers.get('X-Doc-Name') || ''), 'Untitled');
+
+      // Touching a 3rd workspace evicts the oldest non-unbound store (primaryRepo) while keeping registry bounded at 3
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { workspace: thirdWorkspace, width: 200, height: 200, name: 'third-doc' },
+      });
+      assert.equal(pair.serverCtx.documentRegistry.size, 3);
+      assert.equal(pair.serverCtx.documentRegistry.has(''), true, 'unbound store should be retained');
+      assert.equal(
+        pair.serverCtx.documentRegistry.has(fs.realpathSync(primaryRepo)),
+        false,
+        'oldest workspace store should be evicted when registry exceeds maxDocumentStores'
       );
     } finally {
       await pair.close();

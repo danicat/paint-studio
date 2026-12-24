@@ -157,10 +157,22 @@ export async function startLoopbackServer({
   dataDir = null,
   stagedStore,
   draftStore = null,
+  documentRegistry = null,
   documentStore = null,
   logger,
   onStaged,
 }) {
+  const resolveDocStore = (req, url) => {
+    if (documentRegistry) {
+      const rawWorkspace = extractWorkspaceParam(req, url);
+      if (!rawWorkspace) {
+        return documentRegistry.get('');
+      }
+      const { workspaceDir } = validateWorkspacePath(rawWorkspace);
+      return documentRegistry.get(workspaceDir);
+    }
+    return documentStore;
+  };
   const token = crypto.randomBytes(32).toString('hex');
   const resolvedDataDir = dataDir
     ? path.resolve(dataDir)
@@ -418,13 +430,14 @@ export async function startLoopbackServer({
         }
       }
 
-      // 5. Canonical Document Live Bidirectional Sync endpoints (/api/doc/*)
-      if (documentStore && url.pathname === '/api/doc/wait' && req.method === 'GET') {
+      // 5. Canonical Document Live Bidirectional Sync endpoints (/api/doc/*, scoped per workspace or unbound)
+      if ((documentRegistry || documentStore) && url.pathname === '/api/doc/wait' && req.method === 'GET') {
+        const docStore = resolveDocStore(req, url);
         const since = Number(url.searchParams.get('since') ?? -1);
         const timeout = Number(url.searchParams.get('timeout') ?? 15000);
         const abortController = new AbortController();
         req.once('close', () => abortController.abort());
-        const result = await documentStore.waitForRevision(
+        const result = await docStore.waitForRevision(
           Number.isFinite(since) ? since : -1,
           Number.isFinite(timeout) ? timeout : 15000,
           abortController.signal
@@ -435,9 +448,10 @@ export async function startLoopbackServer({
         return;
       }
 
-      if (documentStore && url.pathname === '/api/doc/snapshot' && req.method === 'GET') {
-        const meta = documentStore.getMetadata();
-        const psdBuffer = documentStore.serializeToPsd();
+      if ((documentRegistry || documentStore) && url.pathname === '/api/doc/snapshot' && req.method === 'GET') {
+        const docStore = resolveDocStore(req, url);
+        const meta = docStore.getMetadata();
+        const psdBuffer = docStore.serializeToPsd();
         res.writeHead(200, {
           'Content-Type': 'image/vnd.adobe.photoshop',
           'Cache-Control': 'no-store',
@@ -455,7 +469,8 @@ export async function startLoopbackServer({
         return;
       }
 
-      if (documentStore && url.pathname === '/api/doc/sync' && req.method === 'POST') {
+      if ((documentRegistry || documentStore) && url.pathname === '/api/doc/sync' && req.method === 'POST') {
+        const docStore = resolveDocStore(req, url);
         const body = await readRawBody(req, MAX_STAGE_BYTES);
         const rawName =
           typeof req.headers['x-document-name'] === 'string'
@@ -484,7 +499,7 @@ export async function startLoopbackServer({
             : '';
         const dirtyHeader = req.headers['x-doc-dirty'];
         const dirty = dirtyHeader === '0' || dirtyHeader === 'false' ? false : true;
-        const updated = documentStore.syncFromUiPsd(body, {
+        const updated = docStore.syncFromUiPsd(body, {
           name: rawName,
           activeFilePath: rawActiveFile === '' ? null : rawActiveFile,
           dirty,

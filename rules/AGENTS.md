@@ -10,7 +10,7 @@ This workspace uses the **Paint Studio** plugin (`paint-studio`), a side-pane (`
 
 ## 2. Headless-First & Live Co-Editing Tool Surface (17 Model-Visible Tools)
 
-The Paint Studio MCP server owns the canonical multi-layer document (PSD + layer pixels + undo/redo history). All canvas tools work headlessly even when the side pane is closed, and broadcast live updates immediately when the side pane is open (human edits in the side pane also sync back to the server document):
+The Paint Studio MCP server owns a per-workspace canonical multi-layer document store (PSD + layer pixels + undo/redo history, isolated per workspace/worktree or `"unbound"` when omitted). Pass the active `workspace` path on canvas tools when bound so concurrent chats and linked Git worktrees stay isolated. All canvas tools work headlessly even when the side pane is closed, and broadcast live updates immediately when the side pane is open (human edits in the side pane also sync back to the server document):
 
 - **Lifecycle & Inspect**: `open_paint_studio`, `get_canvas`, `export_image` (returns a staged `filePath` and `paint-studio://staged/...` URI so you can visually inspect your work with `read_file`).
 - **Document**: `create_canvas`, `resize_canvas`, `save_document` (confined to bound workspace, or `$HOME` when unbound; clears dirty state and unsaved draft).

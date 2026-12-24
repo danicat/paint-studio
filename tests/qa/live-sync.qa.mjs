@@ -167,14 +167,15 @@ window.addEventListener('message', (event) => {
 
       await page.waitForTimeout(250);
 
-      // 1. Agent calls create_canvas + draw_shapes -> side pane MUST update LIVE!
+      // 1. Agent calls create_canvas + draw_shapes scoped to workspaceDir -> side pane MUST update LIVE!
       await pair.client.callTool({
         name: 'create_canvas',
-        arguments: { width: 320, height: 240, background: 'white', name: 'live-coop' },
+        arguments: { workspace: workspaceDir, width: 320, height: 240, background: 'white', name: 'live-coop' },
       });
       await pair.client.callTool({
         name: 'draw_shapes',
         arguments: {
+          workspace: workspaceDir,
           layerName: 'Agent Red Box',
           ops: [{ type: 'rect', x: 20, y: 20, width: 120, height: 120, fill: '#FF0000' }],
         },
@@ -194,8 +195,9 @@ window.addEventListener('message', (event) => {
       assert.equal(await appFrame.locator('#active-file-pill').textContent(), 'live-coop');
 
       // 2. Human adds a layer via UI + draws a stroke -> server canonical DocumentStore MUST reflect it!
-      const revBeforeHuman = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
-        .structuredContent.revision;
+      const revBeforeHuman = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: workspaceDir } })
+      ).structuredContent.revision;
       await appFrame.locator('#layers-toggle-btn').click();
       await appFrame.locator('#btn-add-layer').click();
       await appFrame.locator('#layers-toggle-btn').click();
@@ -211,7 +213,7 @@ window.addEventListener('message', (event) => {
 
       let syncedDoc = null;
       for (let i = 0; i < 30; i++) {
-        const res = await pair.client.callTool({ name: 'get_canvas', arguments: {} });
+        const res = await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: workspaceDir } });
         if (res.structuredContent.revision > revBeforeHuman && res.structuredContent.layers.length >= 3) {
           syncedDoc = res.structuredContent;
           break;
@@ -224,7 +226,7 @@ window.addEventListener('message', (event) => {
       // 3. Agent calls undo_redo({ action: 'undo' }) -> side pane reflects undo LIVE!
       await pair.client.callTool({
         name: 'undo_redo',
-        arguments: { action: 'undo', steps: 1 },
+        arguments: { workspace: workspaceDir, action: 'undo', steps: 1 },
       });
       await appFrame.waitForFunction(
         () => {

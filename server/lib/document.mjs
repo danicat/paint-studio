@@ -66,6 +66,8 @@ function ensureAgPsd() {
 
 const MAX_HISTORY_ENTRIES = 30;
 const MAX_LAYERS = 64;
+export const UNBOUND_STORE_KEY = 'unbound';
+export const DEFAULT_MAX_DOCUMENT_STORES = 16;
 
 function makeId(prefix = 'layer') {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -217,6 +219,10 @@ export class DocumentStore {
           cleanup();
           resolve({ changed: true, document: doc });
         },
+        cancel: () => {
+          cleanup();
+          resolve({ changed: false, document: this.getMetadata() });
+        },
       };
       const onAbort = () => {
         cleanup();
@@ -250,6 +256,13 @@ export class DocumentStore {
 
   setWorkspace(workspaceDir) {
     this.workspace = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
+  }
+
+  dispose() {
+    for (const waiter of [...this.waiters]) {
+      this.waiters.delete(waiter);
+      waiter.cancel?.();
+    }
   }
 
   getMetadata() {
@@ -1152,5 +1165,81 @@ export class DocumentStore {
       this.name = filename;
     }
     return this._notify('mcp');
+  }
+}
+
+/**
+ * Bounded per-workspace registry of canonical DocumentStore instances keyed by
+ * validated canonical workspace path (or "unbound" when no workspace is bound).
+ */
+export class DocumentStoreRegistry {
+  constructor({ maxStores = DEFAULT_MAX_DOCUMENT_STORES, initialUnboundStore = null } = {}) {
+    this.maxStores = Math.max(2, Math.floor(Number(maxStores) || DEFAULT_MAX_DOCUMENT_STORES));
+    this.stores = new Map();
+    if (initialUnboundStore) {
+      this.stores.set(UNBOUND_STORE_KEY, initialUnboundStore);
+    }
+  }
+
+  normalizeKey(workspaceDir = '') {
+    const trimmed = typeof workspaceDir === 'string' ? workspaceDir.trim() : '';
+    return trimmed || UNBOUND_STORE_KEY;
+  }
+
+  has(workspaceDir = '') {
+    return this.stores.has(this.normalizeKey(workspaceDir));
+  }
+
+  get(workspaceDir = '') {
+    const key = this.normalizeKey(workspaceDir);
+    const existing = this.stores.get(key);
+    if (existing) {
+      // Refresh LRU recency
+      this.stores.delete(key);
+      this.stores.set(key, existing);
+      return existing;
+    }
+
+    const store = new DocumentStore();
+    if (key !== UNBOUND_STORE_KEY) {
+      store.setWorkspace(key);
+    }
+    this.stores.set(key, store);
+    this._evictIfNeeded();
+    return store;
+  }
+
+  _evictIfNeeded() {
+    while (this.stores.size > this.maxStores) {
+      let victimKey = null;
+      for (const candidateKey of this.stores.keys()) {
+        if (candidateKey !== UNBOUND_STORE_KEY) {
+          victimKey = candidateKey;
+          break;
+        }
+      }
+      if (victimKey === null) {
+        victimKey = this.stores.keys().next().value;
+      }
+      if (victimKey === undefined) break;
+      const victim = this.stores.get(victimKey);
+      this.stores.delete(victimKey);
+      victim?.dispose();
+    }
+  }
+
+  keys() {
+    return Array.from(this.stores.keys());
+  }
+
+  get size() {
+    return this.stores.size;
+  }
+
+  disposeAll() {
+    for (const store of this.stores.values()) {
+      store.dispose();
+    }
+    this.stores.clear();
   }
 }

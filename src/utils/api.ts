@@ -1387,12 +1387,20 @@ export async function discardUnsavedDraft(): Promise<void> {
 
 export async function fetchCanonicalDocumentSnapshot(): Promise<CanonicalDocumentSnapshot> {
   const transfer = await resolveTransferConfig();
-  const res = await fetchLoopback(transfer.docSnapshotUrl, {
+  const workspace = appStore.workspace.trim();
+  const url = workspace
+    ? appendWorkspaceQuery(transfer.docSnapshotUrl, workspace)
+    : transfer.docSnapshotUrl;
+  const headers: Record<string, string> = {
+    'X-Paint-Studio-Token': transfer.token,
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
+  const res = await fetchLoopback(url, {
     method: 'GET',
     token: transfer.token,
-    headers: {
-      'X-Paint-Studio-Token': transfer.token,
-    },
+    headers,
     timeoutMs: 20_000,
     action: 'Load canonical canvas snapshot',
   });
@@ -1430,13 +1438,19 @@ export async function waitForCanonicalDocumentChange(
   signal?: AbortSignal
 ): Promise<CanonicalDocumentWaitResult> {
   const transfer = await resolveTransferConfig();
-  const url = `${transfer.docWaitUrl}?since=${encodeURIComponent(String(sinceRevision))}&timeout=${encodeURIComponent(String(timeoutMs))}`;
+  const workspace = appStore.workspace.trim();
+  const baseUrl = `${transfer.docWaitUrl}?since=${encodeURIComponent(String(sinceRevision))}&timeout=${encodeURIComponent(String(timeoutMs))}`;
+  const url = workspace ? appendWorkspaceQuery(baseUrl, workspace) : baseUrl;
+  const headers: Record<string, string> = {
+    'X-Paint-Studio-Token': transfer.token,
+  };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
   const res = await fetchLoopback(url, {
     method: 'GET',
     token: transfer.token,
-    headers: {
-      'X-Paint-Studio-Token': transfer.token,
-    },
+    headers,
     signal,
     timeoutMs: timeoutMs + 5_000,
     action: 'Wait for live canvas updates',
@@ -1455,6 +1469,10 @@ export async function syncCanvasToCanonicalDocument(
   }
 ): Promise<{ revision: number; documentId: string }> {
   const transfer = await resolveTransferConfig();
+  const workspace = appStore.workspace.trim();
+  const url = workspace
+    ? appendWorkspaceQuery(transfer.docSyncUrl, workspace)
+    : transfer.docSyncUrl;
   const headers: Record<string, string> = {
     'Content-Type': 'image/vnd.adobe.photoshop',
     'X-Paint-Studio-Token': transfer.token,
@@ -1462,6 +1480,9 @@ export async function syncCanvasToCanonicalDocument(
     'X-Doc-Dirty': meta.dirty === false ? '0' : '1',
     'X-Doc-Layer-Ids': encodeURIComponent(JSON.stringify(meta.layerIds)),
   };
+  if (workspace) {
+    headers['X-Paint-Studio-Workspace'] = encodeURIComponent(workspace);
+  }
   if (meta.activeLayerId) {
     headers['X-Doc-Active-Layer'] = meta.activeLayerId;
   }
@@ -1472,7 +1493,7 @@ export async function syncCanvasToCanonicalDocument(
   }
   const body: BodyInit =
     psdBytes instanceof Uint8Array ? new Uint8Array(psdBytes).buffer : psdBytes;
-  const res = await fetchLoopback(transfer.docSyncUrl, {
+  const res = await fetchLoopback(url, {
     method: 'POST',
     token: transfer.token,
     headers,

@@ -802,6 +802,7 @@ async function initStudio(): Promise<void> {
         }
         header.refreshWorkspaceHeader();
       } else if (incomingWorkspace) {
+        const previousWorkspace = getActiveWorkspace();
         handlingExternalBind = true;
         try {
           workspaceBindControl.notifyExternalBound(payload);
@@ -825,6 +826,19 @@ async function initStudio(): Promise<void> {
             showDraftRecoveryBanner(refreshed.unsavedDraft);
           } else {
             hideDraftRecoveryBanner();
+          }
+          if (incomingWorkspace !== previousWorkspace) {
+            if (liveSyncAbort) {
+              liveSyncAbort.abort();
+              liveSyncAbort = null;
+            }
+            syncedRevision = -1;
+            if (!payload.initialFile && !userHasEdited) {
+              await applyRemoteDocumentSnapshot(false, true).catch(() => {
+                liveSyncAvailable = false;
+              });
+            }
+            startLiveDocSyncLoop();
           }
         }
         header.refreshWorkspaceHeader();

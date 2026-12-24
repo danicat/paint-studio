@@ -279,6 +279,11 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const { tools } = await pair.client.listTools();
       const openTool = tools.find((t) => t.name === 'open_paint_studio');
       assert.ok(openTool, 'open_paint_studio must be registered');
+      assert.equal(
+        /Connect Workspace mode/i.test(openTool.description || ''),
+        false,
+        'open_paint_studio description must not mention retired "Connect Workspace mode"'
+      );
       const openPropKeys = Object.keys(openTool.inputSchema?.properties || {}).sort();
       assert.deepEqual(
         openPropKeys,
@@ -297,13 +302,19 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         { type: 'aux_pane', title: 'Paint Studio', hideFloatingComposer: true },
       ]);
 
-      // Call with {} -> must stay unbound (no cwd/lastWorkspace fallback)
+      // Call with {} -> must stay unbound (no cwd/lastWorkspace fallback) and return document metadata
       const res = await pair.client.callTool({ name: 'open_paint_studio', arguments: {} });
       assert.ok(!res.isError);
+      assert.equal(
+        /Connect Workspace mode/i.test(res.content?.[0]?.text || ''),
+        false,
+        'open_paint_studio({}) reply must not mention retired "Connect Workspace mode"'
+      );
       const sc = res.structuredContent;
       assert.deepEqual(Object.keys(sc).sort(), [
         'asLayer',
         'bindError',
+        'document',
         'hasExplicitCanvasDims',
         'height',
         'initialFile',
@@ -322,11 +333,33 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.equal(sc.initialFile, null);
       assert.equal(sc.initialFileError, null);
       assert.equal(sc.uiSupported, true);
+      assert.equal(sc.document.width, 800);
+      assert.equal(sc.document.height, 600);
       assert.equal(sc.transfer, undefined, 'must never leak loopback token in open_paint_studio');
       assert.ok(
         !JSON.stringify(res).includes(pair.serverCtx.loopback.token),
         'loopback token must never appear in open_paint_studio response'
       );
+
+      // Calling open_paint_studio({ width: 1024, height: 1024 }) without a workspace resizes unbound store
+      const sizedRes = await pair.client.callTool({
+        name: 'open_paint_studio',
+        arguments: { width: 1024, height: 1024 },
+      });
+      assert.ok(!sizedRes.isError);
+      assert.equal(sizedRes.structuredContent.workspace, '');
+      assert.equal(sizedRes.structuredContent.width, 1024);
+      assert.equal(sizedRes.structuredContent.height, 1024);
+      assert.equal(sizedRes.structuredContent.document.width, 1024);
+      assert.equal(sizedRes.structuredContent.document.height, 1024);
+
+      const unboundCanvas = await pair.client.callTool({
+        name: 'get_canvas',
+        arguments: {},
+      });
+      assert.ok(!unboundCanvas.isError);
+      assert.equal(unboundCanvas.structuredContent.width, 1024);
+      assert.equal(unboundCanvas.structuredContent.height, 1024);
 
       // Relative target/file without workspace must fail fast (zero process.cwd() fallback)
       const relErr = await pair.client.callTool({

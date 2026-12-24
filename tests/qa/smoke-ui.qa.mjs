@@ -34,6 +34,12 @@ async function startMockHostServer(options = {}) {
   const configured = options.configured ?? true;
   const theme = options.theme ?? 'light';
   const workspace = options.workspace ?? '';
+  const worktree =
+    options.worktree !== undefined
+      ? options.worktree
+      : workspace
+        ? { kind: 'primary', repo: 'demo-repo', branch: 'main' }
+        : null;
   const rejectBindReason = options.rejectBindReason ?? '';
   const unsavedDraft = options.unsavedDraft ?? null;
   const appHtml = fs.readFileSync(DIST_HTML, 'utf-8');
@@ -91,7 +97,7 @@ async function startMockHostServer(options = {}) {
             transfer: { origin: ${JSON.stringify(boundOrigin)}, token: 'smoke-test-token-0123456789abcdef' },
             workspace: ${JSON.stringify(workspace)},
             homeDir: '/Users/smoke-user',
-            worktree: ${JSON.stringify(workspace ? { kind: 'primary', repo: 'demo-repo', branch: 'main' } : null)},
+            worktree: ${JSON.stringify(worktree)},
             preferences: {
               lastSaveBasename: null,
               lastFormat: 'psd',
@@ -878,6 +884,89 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         },
         { timeout: 5000 }
       );
+    } finally {
+      await browser.close();
+      await hostServer.close();
+    }
+  });
+
+  test('linked Git worktree Zone 1 layout at 380px width: bare document name + branch icon with repo · branch tooltip and zero duplicate workspace pill', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const hostServer = await startMockHostServer({
+      configured: true,
+      theme: 'dark',
+      workspace: '/Users/smoke-user/.gemini/antigravity/worktrees/paint-studio/feat-isolation',
+      worktree: {
+        kind: 'linked',
+        repo: 'paint-studio',
+        branch: 'feat/isolation',
+      },
+    });
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 380, height: 760 } });
+      await page.goto(hostServer.url, { waitUntil: 'load' });
+      const frameHandle = await page.locator('#app-frame').elementHandle();
+      const appFrame = await frameHandle.contentFrame();
+      assert.ok(appFrame);
+
+      await appFrame.waitForFunction(
+        () => {
+          const btn = document.getElementById('worktree-branch-btn');
+          return Boolean(btn && !btn.hidden);
+        },
+        undefined,
+        { timeout: 5000 }
+      );
+
+      const layout = await appFrame.evaluate(() => {
+        const header = document.getElementById('header-bar');
+        const pill = document.getElementById('active-file-pill');
+        const bindSlot = document.getElementById('workspace-bind-slot');
+        const kitPill = document.querySelector('.kit-bind-pill');
+        const wtBtn = document.getElementById('worktree-branch-btn');
+        const settingsBtn = document.getElementById('settings-btn');
+        const headerRect = header?.getBoundingClientRect();
+        const wtRect = wtBtn?.getBoundingClientRect();
+        const settingsRect = settingsBtn?.getBoundingClientRect();
+        const bindSlotStyle = bindSlot ? getComputedStyle(bindSlot) : null;
+        const kitPillRect = kitPill ? kitPill.getBoundingClientRect() : null;
+        return {
+          docName: pill?.textContent?.trim() || '',
+          bindSlotHidden: Boolean(bindSlot?.hidden),
+          bindSlotDisplay: bindSlotStyle?.display || '',
+          kitPillVisible: Boolean(kitPillRect && kitPillRect.width > 0 && kitPillRect.height > 0),
+          wtVisible: Boolean(wtRect && wtRect.width > 0 && wtRect.height > 0),
+          wtTooltip: wtBtn?.getAttribute('data-kit-tooltip') || '',
+          wtHasSvg: Boolean(wtBtn?.querySelector('svg')),
+          headerOverflowX: header ? header.scrollWidth > header.clientWidth : true,
+          settingsClipped: Boolean(headerRect && settingsRect && settingsRect.right > headerRect.right + 1),
+        };
+      });
+
+      assert.equal(layout.docName, 'Untitled');
+      assert.equal(layout.bindSlotHidden, true, 'Bound Zone 1 header must hide #workspace-bind-slot');
+      assert.equal(layout.bindSlotDisplay, 'none', '#workspace-bind-slot[hidden] must compute to display: none');
+      assert.equal(layout.kitPillVisible, false, 'Duplicate .kit-bind-pill must NOT be visible on linked worktrees');
+      assert.equal(layout.wtVisible, true, '#worktree-branch-btn must be visible on linked worktrees');
+      assert.equal(layout.wtTooltip, 'paint-studio · feat/isolation');
+      assert.equal(layout.wtHasSvg, true, '#worktree-branch-btn must render monochrome branch SVG');
+      assert.equal(layout.headerOverflowX, false, 'Zone 1 header must not overflow horizontally at 380px');
+      assert.equal(layout.settingsClipped, false, 'Settings button must not clip past right edge at 380px');
     } finally {
       await browser.close();
       await hostServer.close();
