@@ -1781,4 +1781,607 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await hostServer.close();
     }
   });
+
+  test('TB-0145: interactive drawers, File Picker & Settings dialogs, Wave 8 AiRefineBar/toasts WCAG AA contrast, Shadow-DOM opacity, and elementFromPoint occlusion across Light, Dark, and Dark-on-Light-host modes', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    const helperFnsSource = `
+      function parseRgba(cssColor) {
+        const m = String(cssColor || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+        if (!m) return null;
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] !== undefined ? Number(m[4]) : 1 };
+      }
+      function blendOver(fg, bg) {
+        const a = fg.a;
+        return {
+          r: fg.r * a + bg.r * (1 - a),
+          g: fg.g * a + bg.g * (1 - a),
+          b: fg.b * a + bg.b * (1 - a),
+          a: 1,
+        };
+      }
+      function relLuminance(c) {
+        const ch = [c.r, c.g, c.b].map((v) => {
+          const s = v / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+      }
+      function contrastRatio(c1, c2) {
+        const l1 = relLuminance(c1);
+        const l2 = relLuminance(c2);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      }
+      function effectiveBg(el, fallbackRgb) {
+        const layers = [];
+        let cur = el;
+        while (cur) {
+          if (cur.nodeType === 1) {
+            const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a > 0) {
+              layers.push(bg);
+              if (bg.a >= 0.999) break;
+            }
+          }
+          cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+        }
+        let acc = fallbackRgb || { r: 255, g: 255, b: 255, a: 1 };
+        for (let i = layers.length - 1; i >= 0; i--) {
+          acc = blendOver(layers[i], acc);
+        }
+        return acc;
+      }
+      function measureContrast(el, fallbackRgb) {
+        if (!el) return { found: false, ratio: 0, bgAlpha: 0 };
+        const cs = getComputedStyle(el);
+        const fg = parseRgba(cs.color);
+        const ownBg = parseRgba(cs.backgroundColor);
+        const effBg = effectiveBg(el, fallbackRgb);
+        const effectiveFg = fg ? blendOver({ ...fg, a: fg.a * Number(cs.opacity || 1) }, effBg) : null;
+        return {
+          found: true,
+          ratio: effectiveFg ? contrastRatio(effectiveFg, effBg) : 0,
+          bgAlpha: ownBg ? ownBg.a : 0,
+        };
+      }
+      function hitTestCenter(el, rootDocOrShadow) {
+        if (!el) return { ok: false, reason: 'missing element' };
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return { ok: false, reason: 'zero rect' };
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const topHit = document.elementFromPoint(cx, cy);
+        const shadowHit =
+          rootDocOrShadow && rootDocOrShadow !== document && typeof rootDocOrShadow.elementFromPoint === 'function'
+            ? rootDocOrShadow.elementFromPoint(cx, cy)
+            : null;
+        return {
+          ok: true,
+          cx: Math.round(cx),
+          cy: Math.round(cy),
+          topHitTag: topHit ? topHit.tagName.toLowerCase() : null,
+          topHitId: topHit?.id || '',
+          topHitClass: typeof topHit?.className === 'string' ? topHit.className : '',
+          topHitInsideEl: Boolean(topHit && (topHit === el || el.contains(topHit))),
+          shadowHitInsideEl: Boolean(shadowHit && (shadowHit === el || el.contains(shadowHit))),
+        };
+      }
+    `;
+
+    const modeScenarios = [
+      {
+        name: 'Light',
+        hostTheme: 'light',
+        hostStyles: null,
+        switchTo: 'light',
+        expectedTheme: 'light',
+        fallbackBg: { r: 255, g: 255, b: 255, a: 1 },
+      },
+      {
+        name: 'Dark',
+        hostTheme: 'dark',
+        hostStyles: null,
+        switchTo: 'dark',
+        expectedTheme: 'dark',
+        fallbackBg: { r: 24, g: 26, b: 32, a: 1 },
+      },
+      {
+        name: 'Dark-on-Light-host',
+        hostTheme: 'light',
+        hostStyles: {
+          variables: {
+            '--color-background-primary': '#ffffff',
+            '--color-text-primary': '#0f172a',
+            '--color-border-primary': '#cbd5e1',
+          },
+          css: {
+            fonts: 'body { --tb0145-host-font-probe: 1; }',
+          },
+        },
+        switchTo: 'dark',
+        expectedTheme: 'dark',
+        fallbackBg: { r: 24, g: 26, b: 32, a: 1 },
+      },
+    ];
+
+    const summaryLines = [];
+
+    try {
+      for (const scenario of modeScenarios) {
+        const hostServer = await startMockHostServer({
+          configured: true,
+          theme: scenario.hostTheme,
+          hostStyles: scenario.hostStyles,
+        });
+
+        try {
+          const page = await browser.newPage({ viewport: { width: 520, height: 800 } });
+          const consoleErrors = [];
+          page.on('pageerror', (e) => consoleErrors.push(`pageerror: ${e.message}`));
+          page.on('console', (m) => {
+            if (m.type() === 'error') {
+              const text = m.text();
+              if (text.includes(`[NotificationManager Error] Paint Studio Error ${scenario.name} error `)) {
+                return;
+              }
+              consoleErrors.push(`console.error: ${text}`);
+            }
+          });
+
+          await page.goto(hostServer.url, { waitUntil: 'load' });
+          const frame = page.frameLocator('#app-frame');
+          const frameHandle = await page.locator('#app-frame').elementHandle();
+          const appFrame = await frameHandle.contentFrame();
+          assert.ok(appFrame);
+
+          await appFrame.waitForFunction(
+            () => {
+              const bindBtn = document.querySelector('.kit-bind-btn');
+              const dock = document.getElementById('agent-dock');
+              return Boolean(bindBtn && !bindBtn.disabled && dock && !dock.hidden);
+            },
+            undefined,
+            { timeout: 5000 }
+          );
+
+          // Apply explicit theme via Settings dialog AND verify Settings dialog contrast, opacity, & elementFromPoint occlusion!
+          await frame.locator('#settings-btn').click();
+          await appFrame.waitForFunction(() =>
+            Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]'))
+          );
+          await frame.locator(`[data-theme-pref="${scenario.switchTo}"]`).click();
+          await appFrame.waitForFunction(
+            (expected) => document.documentElement.getAttribute('data-theme') === expected,
+            scenario.expectedTheme,
+            { timeout: 5000 }
+          );
+          // Allow 140ms button color transition to settle after theme switch inside open Settings dialog
+          await page.waitForTimeout(220);
+
+          // 1. Settings Dialog audit (Shadow-DOM opacity, WCAG AA contrast, elementFromPoint occlusion)
+          const settingsAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const host = document.querySelector('.kit-settings-host');
+              const sr = host?.shadowRoot;
+              const dialog = sr?.querySelector('dialog[open]');
+              const dialogBg = dialog ? parseRgba(getComputedStyle(dialog).backgroundColor) : null;
+              const title = sr?.querySelector('.kit-settings-title') || document.querySelector('.kit-settings-title');
+              const cardTitle = sr?.querySelector('.kit-settings-card-title') || document.querySelector('.kit-settings-card-title');
+              const allSettingsBtns = [
+                ...Array.from(sr?.querySelectorAll('button') || []),
+                ...Array.from(document.querySelectorAll('button')),
+              ];
+              const configureBtn = allSettingsBtns.find((b) => b.textContent?.trim() === 'Configure App AI');
+              const doneBtn = sr?.getElementById('settings-done-btn') || document.getElementById('settings-done-btn');
+              const closeBtn = sr?.querySelector('button[aria-label="Close settings"]');
+              const activeThemeBtn =
+                sr?.querySelector('[data-theme-pref][aria-pressed="true"]') ||
+                document.querySelector('[data-theme-pref][aria-pressed="true"]');
+              const doneHit = hitTestCenter(doneBtn, sr);
+              const cfgHit = hitTestCenter(configureBtn, sr);
+              // Confirm underlying canvas center is blocked by top-layer settings host (never leaks through)
+              const canvas = document.querySelector('.canvas-main');
+              const canvasRect = canvas?.getBoundingClientRect();
+              const behindHit = canvasRect
+                ? document.elementFromPoint(canvasRect.left + canvasRect.width / 2, canvasRect.top + canvasRect.height / 2)
+                : null;
+              return {
+                hostTheme: host?.getAttribute('data-theme'),
+                dialogAlpha: dialogBg ? dialogBg.a : 0,
+                titleContrast: measureContrast(title, fallbackBg).ratio,
+                cardTitleContrast: measureContrast(cardTitle, fallbackBg).ratio,
+                configureContrast: measureContrast(configureBtn, fallbackBg).ratio,
+                doneContrast: measureContrast(doneBtn, fallbackBg).ratio,
+                activeThemeContrast: measureContrast(activeThemeBtn, fallbackBg).ratio,
+                closeIconContrast: measureContrast(closeBtn, fallbackBg).ratio,
+                doneHitOnSettings: Boolean(doneHit.ok && (doneHit.topHitClass.includes('kit-settings-host') || doneHit.topHitInsideEl || doneHit.shadowHitInsideEl)),
+                cfgHitOnSettings: Boolean(cfgHit.ok && (cfgHit.topHitClass.includes('kit-settings-host') || cfgHit.topHitInsideEl || cfgHit.shadowHitInsideEl)),
+                behindBlockedByModal: Boolean(behindHit && behindHit !== canvas && (behindHit === host || behindHit.closest?.('.kit-settings-host'))),
+                hostFontsPresent: Boolean(document.head.querySelector('style[data-kit-host-fonts]')),
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+
+          assert.equal(settingsAudit.hostTheme, scenario.expectedTheme, `${scenario.name}: Settings host data-theme`);
+          assert.equal(settingsAudit.dialogAlpha, 1, `${scenario.name}: Settings dialog must be strictly opaque`);
+          assert.ok(settingsAudit.titleContrast >= 4.5, `${scenario.name}: Settings title contrast ${settingsAudit.titleContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.cardTitleContrast >= 4.5, `${scenario.name}: Settings card title contrast ${settingsAudit.cardTitleContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.configureContrast >= 4.5, `${scenario.name}: Configure App AI button contrast ${settingsAudit.configureContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.doneContrast >= 4.5, `${scenario.name}: Settings Done button contrast ${settingsAudit.doneContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.activeThemeContrast >= 4.5, `${scenario.name}: Settings active theme button contrast ${settingsAudit.activeThemeContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.closeIconContrast >= 3.0, `${scenario.name}: Settings close icon contrast ${settingsAudit.closeIconContrast.toFixed(2)}:1 < 3.0`);
+          assert.equal(settingsAudit.doneHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Settings Done button unoccluded`);
+          assert.equal(settingsAudit.cfgHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Configure App AI button unoccluded`);
+          assert.equal(settingsAudit.behindBlockedByModal, true, `${scenario.name}: open Settings modal must intercept clicks over underlying canvas`);
+          if (scenario.name === 'Dark-on-Light-host') {
+            assert.equal(settingsAudit.hostFontsPresent, false, 'Dark-on-Light-host must strip style[data-kit-host-fonts]');
+          }
+
+          await page.keyboard.press('Escape');
+          await appFrame.waitForFunction(
+            () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')
+          );
+
+          // 2. New Canvas Drawer audit (#canvas-drawer in new mode)
+          await frame.locator('#new-canvas-btn').click();
+          await frame.locator('#canvas-new-btn').waitFor({ state: 'visible' });
+          const newDrawerAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const drawer = document.getElementById('canvas-drawer');
+              const drawerBg = drawer ? parseRgba(getComputedStyle(drawer).backgroundColor) : null;
+              const title = drawer?.querySelector('.drawer-title-wrap span');
+              const preset = drawer?.querySelector('.canvas-preset-btn');
+              const widthInput = document.getElementById('canvas-width-input');
+              const bgWhite = document.getElementById('canvas-bg-white');
+              const newBtn = document.getElementById('canvas-new-btn');
+              const closeBtn = document.getElementById('canvas-drawer-close');
+              return {
+                drawerAlpha: drawerBg ? drawerBg.a : 0,
+                titleContrast: measureContrast(title, fallbackBg).ratio,
+                presetContrast: measureContrast(preset, fallbackBg).ratio,
+                inputContrast: measureContrast(widthInput, fallbackBg).ratio,
+                bgBtnContrast: measureContrast(bgWhite, fallbackBg).ratio,
+                primaryBtnContrast: measureContrast(newBtn, fallbackBg).ratio,
+                closeIconContrast: measureContrast(closeBtn, fallbackBg).ratio,
+                newBtnHit: hitTestCenter(newBtn, document).topHitInsideEl,
+                widthInputHit: hitTestCenter(widthInput, document).topHitInsideEl,
+                closeBtnHit: hitTestCenter(closeBtn, document).topHitInsideEl,
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.equal(newDrawerAudit.drawerAlpha, 1, `${scenario.name}: New Canvas drawer must be strictly opaque`);
+          assert.ok(newDrawerAudit.titleContrast >= 4.5, `${scenario.name}: New Canvas title contrast ${newDrawerAudit.titleContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(newDrawerAudit.presetContrast >= 4.5, `${scenario.name}: New Canvas preset contrast ${newDrawerAudit.presetContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(newDrawerAudit.inputContrast >= 4.5, `${scenario.name}: New Canvas input contrast ${newDrawerAudit.inputContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(newDrawerAudit.bgBtnContrast >= 4.5, `${scenario.name}: New Canvas bg pill contrast ${newDrawerAudit.bgBtnContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(newDrawerAudit.primaryBtnContrast >= 4.5, `${scenario.name}: New Canvas primary button contrast ${newDrawerAudit.primaryBtnContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(newDrawerAudit.closeIconContrast >= 3.0, `${scenario.name}: New Canvas close icon contrast ${newDrawerAudit.closeIconContrast.toFixed(2)}:1 < 3.0`);
+          assert.equal(newDrawerAudit.newBtnHit, true, `${scenario.name}: elementFromPoint must hit #canvas-new-btn unoccluded`);
+          assert.equal(newDrawerAudit.widthInputHit, true, `${scenario.name}: elementFromPoint must hit #canvas-width-input unoccluded`);
+          assert.equal(newDrawerAudit.closeBtnHit, true, `${scenario.name}: elementFromPoint must hit #canvas-drawer-close unoccluded`);
+          await frame.locator('#canvas-drawer-close').click();
+          await frame.locator('#canvas-drawer').waitFor({ state: 'hidden' });
+
+          // 3. Resize Canvas Drawer audit (#canvas-drawer in resize mode)
+          await frame.locator('#tool-resize-canvas').click();
+          await frame.locator('#canvas-resize-btn').waitFor({ state: 'visible' });
+          const resizeDrawerAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const drawer = document.getElementById('canvas-drawer');
+              const drawerBg = drawer ? parseRgba(getComputedStyle(drawer).backgroundColor) : null;
+              const resizeBtn = document.getElementById('canvas-resize-btn');
+              const flattenBtn = document.getElementById('canvas-flatten-btn');
+              const clearBtn = document.getElementById('canvas-clear-layer-btn');
+              const closeBtn = document.getElementById('canvas-drawer-close');
+              return {
+                drawerAlpha: drawerBg ? drawerBg.a : 0,
+                resizeContrast: measureContrast(resizeBtn, fallbackBg).ratio,
+                flattenContrast: measureContrast(flattenBtn, fallbackBg).ratio,
+                clearContrast: measureContrast(clearBtn, fallbackBg).ratio,
+                closeIconContrast: measureContrast(closeBtn, fallbackBg).ratio,
+                resizeBtnHit: hitTestCenter(resizeBtn, document).topHitInsideEl,
+                flattenBtnHit: hitTestCenter(flattenBtn, document).topHitInsideEl,
+                clearBtnHit: hitTestCenter(clearBtn, document).topHitInsideEl,
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.equal(resizeDrawerAudit.drawerAlpha, 1, `${scenario.name}: Resize Canvas drawer must be strictly opaque`);
+          assert.ok(resizeDrawerAudit.resizeContrast >= 4.5, `${scenario.name}: Resize primary btn contrast ${resizeDrawerAudit.resizeContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(resizeDrawerAudit.flattenContrast >= 4.5, `${scenario.name}: Flatten btn contrast ${resizeDrawerAudit.flattenContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(resizeDrawerAudit.clearContrast >= 4.5, `${scenario.name}: Clear Layer btn contrast ${resizeDrawerAudit.clearContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(resizeDrawerAudit.closeIconContrast >= 3.0, `${scenario.name}: Resize close icon contrast ${resizeDrawerAudit.closeIconContrast.toFixed(2)}:1 < 3.0`);
+          assert.equal(resizeDrawerAudit.resizeBtnHit, true, `${scenario.name}: elementFromPoint must hit #canvas-resize-btn`);
+          assert.equal(resizeDrawerAudit.flattenBtnHit, true, `${scenario.name}: elementFromPoint must hit #canvas-flatten-btn`);
+          assert.equal(resizeDrawerAudit.clearBtnHit, true, `${scenario.name}: elementFromPoint must hit #canvas-clear-layer-btn`);
+          await frame.locator('#canvas-drawer-close').click();
+          await frame.locator('#canvas-drawer').waitFor({ state: 'hidden' });
+
+          // 4. File Picker Dialog audit (Save mode — tests primary Save, Cancel, filename input, scope pill, Shadow-DOM opacity & occlusion)
+          await frame.locator('#save-psd-btn').click();
+          await appFrame.waitForFunction(() => {
+            const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+            const d = sr?.querySelector('dialog');
+            const saveBtn = sr?.querySelector('[data-kit-file-picker-confirm="true"]');
+            return Boolean(d && d.open && sr?.textContent?.includes('sketch.png') && saveBtn && !saveBtn.disabled);
+          });
+          // Allow 140ms button enabled-state CSS transition to settle before sampling computed contrast
+          await page.waitForTimeout(220);
+          const filePickerAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const host = document.querySelector('.kit-file-picker-host');
+              const sr = host?.shadowRoot;
+              const dialog = sr?.querySelector('dialog[open]');
+              const dialogBg = dialog ? parseRgba(getComputedStyle(dialog).backgroundColor) : null;
+              const title = sr?.querySelector('.kit-file-picker-title') || sr?.querySelector('h2');
+              const scopeBadge = sr?.querySelector('[data-kit-file-picker-scope]');
+              const entryBtn = Array.from(sr?.querySelectorAll('button') || []).find((b) => b.textContent?.includes('sketch.png'));
+              const cancelBtn = sr?.querySelector('[data-kit-file-picker-cancel="true"]');
+              const saveBtn = sr?.querySelector('[data-kit-file-picker-confirm="true"]');
+              const closeBtn = sr?.querySelector('button[aria-label*="Close"]');
+              const saveStyle = saveBtn ? getComputedStyle(saveBtn) : null;
+              const cancelHit = hitTestCenter(cancelBtn, sr);
+              const saveHit = hitTestCenter(saveBtn, sr);
+              return {
+                hostTheme: host?.getAttribute('data-theme'),
+                dialogAlpha: dialogBg ? dialogBg.a : 0,
+                titleContrast: measureContrast(title, fallbackBg).ratio,
+                scopeContrast: measureContrast(scopeBadge, fallbackBg).ratio,
+                entryContrast: measureContrast(entryBtn, fallbackBg).ratio,
+                cancelContrast: measureContrast(cancelBtn, fallbackBg).ratio,
+                saveContrast: measureContrast(saveBtn, fallbackBg).ratio,
+                saveDebug: saveStyle ? { color: saveStyle.color, bg: saveStyle.backgroundColor, opacity: saveStyle.opacity, disabled: saveBtn.disabled, text: saveBtn.textContent } : null,
+                closeIconContrast: measureContrast(closeBtn, fallbackBg).ratio,
+                cancelHitOk: Boolean(cancelHit.ok && cancelHit.topHitClass.includes('kit-file-picker-host') && cancelHit.shadowHitInsideEl),
+                saveHitOk: Boolean(saveHit.ok && saveHit.topHitClass.includes('kit-file-picker-host') && saveHit.shadowHitInsideEl),
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.equal(filePickerAudit.hostTheme, scenario.expectedTheme, `${scenario.name}: File Picker host data-theme`);
+          assert.equal(filePickerAudit.dialogAlpha, 1, `${scenario.name}: File Picker dialog must be strictly opaque`);
+          assert.ok(filePickerAudit.titleContrast >= 4.5, `${scenario.name}: File Picker title contrast ${filePickerAudit.titleContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(filePickerAudit.scopeContrast >= 4.5, `${scenario.name}: File Picker scope contrast ${filePickerAudit.scopeContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(filePickerAudit.entryContrast >= 4.5, `${scenario.name}: File Picker file row contrast ${filePickerAudit.entryContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(filePickerAudit.cancelContrast >= 4.5, `${scenario.name}: File Picker Cancel contrast ${filePickerAudit.cancelContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(filePickerAudit.saveContrast >= 4.5, `${scenario.name}: File Picker Save contrast ${filePickerAudit.saveContrast.toFixed(2)}:1 < 4.5 (${JSON.stringify(filePickerAudit.saveDebug)})`);
+          assert.ok(filePickerAudit.closeIconContrast >= 3.0, `${scenario.name}: File Picker close icon contrast ${filePickerAudit.closeIconContrast.toFixed(2)}:1 < 3.0`);
+          assert.equal(filePickerAudit.cancelHitOk, true, `${scenario.name}: elementFromPoint must hit File Picker Cancel inside Shadow DOM`);
+          assert.equal(filePickerAudit.saveHitOk, true, `${scenario.name}: elementFromPoint must hit File Picker Save inside Shadow DOM`);
+
+          await appFrame.evaluate(() => {
+            const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+            Array.from(sr?.querySelectorAll('button') || []).find((b) => b.textContent?.trim() === 'Cancel')?.click();
+          });
+          await appFrame.waitForFunction(
+            () => !document.querySelector('.kit-file-picker-host')?.shadowRoot?.querySelector('dialog[open]')
+          );
+
+          // 4b. Open File Picker dialog occlusion & opacity check
+          await frame.locator('#open-file-btn').click();
+          await appFrame.waitForFunction(() => {
+            const sr = document.querySelector('.kit-file-picker-host')?.shadowRoot;
+            const d = sr?.querySelector('dialog');
+            return Boolean(d && d.open && sr?.textContent?.includes('sketch.png'));
+          });
+          const openPickerAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const host = document.querySelector('.kit-file-picker-host');
+              const sr = host?.shadowRoot;
+              const dialog = sr?.querySelector('dialog[open]');
+              const dialogBg = dialog ? parseRgba(getComputedStyle(dialog).backgroundColor) : null;
+              const cancelBtn = sr?.querySelector('[data-kit-file-picker-cancel="true"]');
+              const cancelHit = hitTestCenter(cancelBtn, sr);
+              return {
+                hostTheme: host?.getAttribute('data-theme'),
+                dialogAlpha: dialogBg ? dialogBg.a : 0,
+                cancelContrast: measureContrast(cancelBtn, fallbackBg).ratio,
+                cancelHitOk: Boolean(cancelHit.ok && cancelHit.topHitClass.includes('kit-file-picker-host') && cancelHit.shadowHitInsideEl),
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.equal(openPickerAudit.hostTheme, scenario.expectedTheme, `${scenario.name}: Open File Picker data-theme`);
+          assert.equal(openPickerAudit.dialogAlpha, 1, `${scenario.name}: Open File Picker must be strictly opaque`);
+          assert.ok(openPickerAudit.cancelContrast >= 4.5, `${scenario.name}: Open File Picker Cancel contrast < 4.5`);
+          assert.equal(openPickerAudit.cancelHitOk, true, `${scenario.name}: elementFromPoint must hit Open File Picker Cancel`);
+          await page.keyboard.press('Escape');
+          await appFrame.waitForFunction(
+            () => !document.querySelector('.kit-file-picker-host')?.shadowRoot?.querySelector('dialog[open]')
+          );
+
+          // 5. Wave 8 AiRefineBar (faithfulness, Cancel, Accept/Reject preview bar contrast + elementFromPoint occlusion)
+          await frame.locator('#ai-refine-toggle-btn').click();
+          await frame.locator('#ai-refine-bar').waitFor({ state: 'visible' });
+          await frame.locator('#ai-refine-faithfulness').selectOption('creative');
+          await frame.locator('#ai-refine-prompt').fill('__slow_cancel__');
+          await frame.locator('#btn-ai-refine-generate').click();
+          await frame.locator('#btn-ai-refine-cancel').waitFor({ state: 'visible' });
+
+          const cancelAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const cancelBtn = document.getElementById('btn-ai-refine-cancel');
+              const faithSel = document.getElementById('ai-refine-faithfulness');
+              return {
+                cancelContrast: measureContrast(cancelBtn, fallbackBg).ratio,
+                faithContrast: measureContrast(faithSel, fallbackBg).ratio,
+                cancelHitOk: hitTestCenter(cancelBtn, document).topHitInsideEl,
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.ok(cancelAudit.cancelContrast >= 4.5, `${scenario.name}: AiRefine Cancel contrast ${cancelAudit.cancelContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(cancelAudit.faithContrast >= 4.5, `${scenario.name}: AiRefine faithfulness contrast ${cancelAudit.faithContrast.toFixed(2)}:1 < 4.5`);
+          assert.equal(cancelAudit.cancelHitOk, true, `${scenario.name}: elementFromPoint must hit #btn-ai-refine-cancel unoccluded`);
+
+          await frame.locator('#btn-ai-refine-cancel').click();
+          await frame.locator('#btn-ai-refine-cancel').waitFor({ state: 'hidden' });
+
+          // Trigger completed refine -> inline Accept/Reject preview bar
+          await frame.locator('#ai-refine-faithfulness').selectOption('strict');
+          await frame.locator('#ai-refine-prompt').fill('Crisp cel shading');
+          await frame.locator('#btn-ai-refine-generate').click();
+          await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'visible' });
+
+          // Park mouse away from Refine button so its hover tooltip dismisses cleanly before hit-testing Accept/Reject
+          await page.mouse.move(10, 400);
+          await page.waitForTimeout(80);
+
+          const previewAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const label = document.getElementById('ai-refine-preview-label');
+              const acceptBtn = document.getElementById('btn-ai-refine-accept');
+              const rejectBtn = document.getElementById('btn-ai-refine-reject');
+              return {
+                labelContrast: measureContrast(label, fallbackBg).ratio,
+                acceptContrast: measureContrast(acceptBtn, fallbackBg).ratio,
+                rejectContrast: measureContrast(rejectBtn, fallbackBg).ratio,
+                acceptHitOk: hitTestCenter(acceptBtn, document).topHitInsideEl,
+                rejectHitOk: hitTestCenter(rejectBtn, document).topHitInsideEl,
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+          assert.ok(previewAudit.labelContrast >= 4.5, `${scenario.name}: Preview label contrast ${previewAudit.labelContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(previewAudit.acceptContrast >= 4.5, `${scenario.name}: Preview Accept contrast ${previewAudit.acceptContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(previewAudit.rejectContrast >= 4.5, `${scenario.name}: Preview Reject contrast ${previewAudit.rejectContrast.toFixed(2)}:1 < 4.5`);
+          assert.equal(previewAudit.acceptHitOk, true, `${scenario.name}: elementFromPoint must hit #btn-ai-refine-accept unoccluded`);
+          assert.equal(previewAudit.rejectHitOk, true, `${scenario.name}: elementFromPoint must hit #btn-ai-refine-reject unoccluded`);
+          await frame.locator('#btn-ai-refine-reject').click();
+          await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'hidden' });
+
+          // 6. Three stacked error toasts above Zone 4 #agent-dock + bidirectional elementFromPoint occlusion guard
+          for (let i = 1; i <= 3; i++) {
+            await page.evaluate((msg) => {
+              document.getElementById('app-frame').contentWindow.postMessage(
+                {
+                  jsonrpc: '2.0',
+                  method: 'ui/notifications/tool-result',
+                  params: { isError: true, content: [{ type: 'text', text: msg }] },
+                },
+                '*'
+              );
+            }, `${scenario.name} error ${i}: Action failed. Open Configure App AI in Settings (⌘,) and try again.`);
+          }
+          await appFrame.waitForFunction(
+            () => (document.querySelector('.kit-toast-host')?.shadowRoot?.querySelectorAll('.kit-toast-danger')?.length ?? 0) === 3,
+            undefined,
+            { timeout: 5000 }
+          );
+
+          const toastOcclusionAudit = await appFrame.evaluate(
+            new Function(
+              'fallbackBg',
+              `
+              ${helperFnsSource}
+              const host = document.querySelector('.kit-toast-host');
+              const sr = host?.shadowRoot;
+              const cards = Array.from(sr?.querySelectorAll('.kit-toast-danger') || []);
+              const dock = document.getElementById('agent-dock');
+              const dockRect = dock.getBoundingClientRect();
+              const attachBtn = document.getElementById('dock-attach-btn');
+              const sendBtn = document.getElementById('dock-send-btn');
+              const inputEl = document.getElementById('agent-dock-input');
+              const cardStats = cards.map((card) => {
+                const bg = parseRgba(getComputedStyle(card).backgroundColor);
+                const dismissBtn = card.querySelector('.kit-toast-dismiss');
+                const dismissHit = hitTestCenter(dismissBtn, sr);
+                return {
+                  bottom: card.getBoundingClientRect().bottom,
+                  bgAlpha: bg ? bg.a : 0,
+                  textContrast: measureContrast(card, fallbackBg).ratio,
+                  dismissContrast: measureContrast(dismissBtn, fallbackBg).ratio,
+                  dismissHitOk: Boolean(dismissHit.ok && dismissHit.topHitClass.includes('kit-toast-host') && dismissHit.shadowHitInsideEl),
+                };
+              });
+              return {
+                hostTheme: host?.getAttribute('data-theme'),
+                count: cards.length,
+                dockTop: dockRect.top,
+                maxToastBottom: Math.max(...cardStats.map((s) => s.bottom)),
+                minAlpha: Math.min(...cardStats.map((s) => s.bgAlpha)),
+                minTextContrast: Math.min(...cardStats.map((s) => s.textContrast)),
+                minDismissContrast: Math.min(...cardStats.map((s) => s.dismissContrast)),
+                allDismissHitsOk: cardStats.every((s) => s.dismissHitOk),
+                dockAttachHitOk: hitTestCenter(attachBtn, document).topHitInsideEl,
+                dockSendHitOk: hitTestCenter(sendBtn, document).topHitInsideEl,
+                dockInputHitOk: hitTestCenter(inputEl, document).topHitInsideEl,
+              };
+            `
+            ),
+            scenario.fallbackBg
+          );
+
+          assert.equal(toastOcclusionAudit.hostTheme, scenario.expectedTheme, `${scenario.name}: Toast host data-theme`);
+          assert.equal(toastOcclusionAudit.count, 3);
+          assert.equal(toastOcclusionAudit.minAlpha, 1, `${scenario.name}: Error toasts must be strictly opaque`);
+          assert.ok(toastOcclusionAudit.minTextContrast >= 4.5, `${scenario.name}: Toast text contrast ${toastOcclusionAudit.minTextContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(toastOcclusionAudit.minDismissContrast >= 3.0, `${scenario.name}: Toast dismiss icon contrast ${toastOcclusionAudit.minDismissContrast.toFixed(2)}:1 < 3.0`);
+          assert.ok(
+            toastOcclusionAudit.maxToastBottom <= toastOcclusionAudit.dockTop + 1,
+            `${scenario.name}: Stacked toasts overlapped #agent-dock (${toastOcclusionAudit.maxToastBottom} > ${toastOcclusionAudit.dockTop})`
+          );
+          assert.equal(toastOcclusionAudit.allDismissHitsOk, true, `${scenario.name}: elementFromPoint must hit every stacked toast dismiss button`);
+          assert.equal(toastOcclusionAudit.dockAttachHitOk, true, `${scenario.name}: elementFromPoint must hit Zone 4 #dock-attach-btn unoccluded by toasts`);
+          assert.equal(toastOcclusionAudit.dockSendHitOk, true, `${scenario.name}: elementFromPoint must hit Zone 4 #dock-send-btn unoccluded by toasts`);
+          assert.equal(toastOcclusionAudit.dockInputHitOk, true, `${scenario.name}: elementFromPoint must hit Zone 4 #agent-dock-input unoccluded by toasts`);
+          assert.deepEqual(consoleErrors, [], `${scenario.name}: unexpected console/page errors: ${consoleErrors.join('; ')}`);
+
+          summaryLines.push(
+            `${scenario.name}: Settings(Done=${settingsAudit.doneContrast.toFixed(1)}:1,a=${settingsAudit.dialogAlpha}) NewDrawer(Btn=${newDrawerAudit.primaryBtnContrast.toFixed(1)}:1) ResizeDrawer(Btn=${resizeDrawerAudit.resizeContrast.toFixed(1)}:1) FilePicker(Save=${filePickerAudit.saveContrast.toFixed(1)}:1,a=${filePickerAudit.dialogAlpha}) AiRefine(Cancel=${cancelAudit.cancelContrast.toFixed(1)}:1,Accept=${previewAudit.acceptContrast.toFixed(1)}:1) Toasts(3x=${toastOcclusionAudit.minTextContrast.toFixed(1)}:1,bottom=${Math.round(toastOcclusionAudit.maxToastBottom)}<=dock=${Math.round(toastOcclusionAudit.dockTop)},hitTest=PASS)`
+          );
+        } finally {
+          await hostServer.close();
+        }
+      }
+
+      console.log(`[TB-0145 Interactive QA Matrix]\n  ${summaryLines.join('\n  ')}`);
+    } finally {
+      await browser.close();
+    }
+  });
 });
