@@ -45,6 +45,7 @@ const EXPECTED_MODEL_VISIBLE_TOOLS = [
   'export_image',
   'get_canvas',
   'get_settings',
+  'manage_document',
   'open_paint_studio',
   'refine_layer',
   'resize_canvas',
@@ -109,8 +110,8 @@ async function connectPair(serverOptions = {}, clientCapabilities = {}) {
   }
 }
 
-describe('Phase 2 Host Agent 18-Tool Surface: Headless Multi-Step Workflows', () => {
-  test('exposes exact 18 model-visible tools and excludes UI-only tools', async () => {
+describe('Phase 2 Host Agent 19-Tool Surface: Headless Multi-Step Workflows', () => {
+  test('exposes exact 19 model-visible tools and excludes UI-only tools', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-p2-list-'));
     const pair = await connectPair({ dataDir: tempDir }, {});
     try {
@@ -1058,6 +1059,216 @@ describe('Phase 2 Host Agent 18-Tool Surface: Headless Multi-Step Workflows', ()
         arguments: { workspace: wsDir, action: 'undo', steps: 1 },
       });
       assert.equal(undoActivate.structuredContent.document.activeLayerId, prevActiveId);
+    } finally {
+      await pair.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('TB-0119: manage_document (open .gif/.png, rename, list_files, restore_draft, discard_draft), secret-free readiness/test_model, .env MODEL sync, and settings.json isolation', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0119-'));
+    const dataDir = path.join(tempRoot, 'data');
+    const wsDir = path.join(tempRoot, 'ws');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    // Seed a legacy preferences.json that MUST be strictly ignored (zero legacy fallback!)
+    fs.writeFileSync(
+      path.join(dataDir, 'preferences.json'),
+      JSON.stringify({ theme: 'light', refineModel: 'legacy-should-be-ignored' }),
+      'utf-8'
+    );
+
+    // Seed .env with a MODEL override + API key (secret must NEVER leak in tool responses)
+    fs.writeFileSync(
+      path.join(dataDir, '.env'),
+      'GEMINI_API_KEY=AIzaSyTB0119SuperSecretKeyValue123456\nMODEL=gemini-3.1-flash-lite-image\n',
+      { mode: 0o600 }
+    );
+
+    // Create a valid 2x2 GIF89a image:
+    // Palette: [0]=red (#FF0000), [1]=green (#00FF00), [2]=blue (#0000FF), [3]=transparent
+    // Pixels: (0,0)=red, (1,0)=green, (0,1)=blue, (1,1)=transparent
+    const sampleGif = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+      0x02, 0x00, 0x02, 0x00,             // width=2, height=2
+      0x91, 0x00, 0x00,                   // GCT flag=1, size=4 colors
+      0xff, 0x00, 0x00,                   // color 0: red
+      0x00, 0xff, 0x00,                   // color 1: green
+      0x00, 0x00, 0xff,                   // color 2: blue
+      0x00, 0x00, 0x00,                   // color 3: transparent
+      0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x03, 0x00, // GCE: transparent index = 3
+      0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // Image Descriptor 2x2
+      0x02,                               // LZW min code size = 2
+      0x03,                               // 3 data bytes
+      // Codes (LSB-first): clear(4,3b), 0(3b), 1(3b->next=7), 2(3b->next=8,codeSize=4), 3(4b), eoi(5,4b)
+      // byte0=0b01_000_100=0x44, byte1=0b0011_010_0=0x34, byte2=0b0000_0101=0x05
+      0x44, 0x34, 0x05,
+      0x00,                               // block terminator
+      0x3b,                               // GIF trailer
+    ]);
+    fs.writeFileSync(path.join(wsDir, 'sprite.gif'), sampleGif);
+    fs.writeFileSync(path.join(wsDir, 'banner.png'), makeSolidPng(32, 16, 12, 34, 56, 255));
+
+    const probedModels = [];
+    const pair = await connectPair(
+      {
+        dataDir,
+        modelProbe: async (modelId) => {
+          probedModels.push(modelId);
+          if (modelId === 'bad-model') {
+            const err = new Error('Model not found');
+            err.status = 404;
+            throw err;
+          }
+          return { name: `models/${modelId}` };
+        },
+      },
+      {}
+    );
+
+    try {
+      // 1. Verify legacy preferences.json is IGNORED and .env MODEL is reconciled in get_settings & get_canvas
+      const initialSettings = await pair.client.callTool({
+        name: 'get_settings',
+        arguments: { workspace: wsDir },
+      });
+      assert.ok(!initialSettings.isError);
+      assert.equal(initialSettings.structuredContent.effective.theme, 'host', 'must ignore legacy preferences.json');
+      assert.equal(
+        initialSettings.structuredContent.effective.refineModel,
+        'gemini-3.1-flash-lite-image',
+        'must reflect .env MODEL override consistently with refine_layer'
+      );
+      assert.equal(initialSettings.structuredContent.envModel, 'gemini-3.1-flash-lite-image');
+      assert.equal(initialSettings.structuredContent.auth.configured, true);
+      assert.equal(initialSettings.structuredContent.auth.backend, 'gemini_api');
+      assert.equal(initialSettings.structuredContent.globalPath, path.join(dataDir, 'settings.json'));
+      assert.equal(
+        JSON.stringify(initialSettings.structuredContent).includes('AIzaSyTB0119SuperSecretKeyValue123456'),
+        false,
+        'API secret must NEVER appear in get_settings output'
+      );
+
+      // Updating theme must persist ONLY to settings.json and MUST NOT shadow .env MODEL!
+      const updateThemeRes = await pair.client.callTool({
+        name: 'update_settings',
+        arguments: { scope: 'global', workspace: wsDir, theme: 'dark', toolbarLayout: 'scroll' },
+      });
+      assert.ok(!updateThemeRes.isError);
+      assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
+      assert.equal(
+        updateThemeRes.structuredContent.effective.refineModel,
+        'gemini-3.1-flash-lite-image',
+        'updating theme must NOT stamp default refineModel and mask .env MODEL'
+      );
+      assert.ok(updateThemeRes.structuredContent.settingsRevision >= 1);
+
+      // 2. Secret-free test_model probe on get_settings
+      const probeOk = await pair.client.callTool({
+        name: 'get_settings',
+        arguments: { action: 'test_model', workspace: wsDir },
+      });
+      assert.ok(!probeOk.isError);
+      assert.equal(probeOk.structuredContent.ok, true);
+      assert.equal(probeOk.structuredContent.model, 'gemini-3.1-flash-lite-image');
+      assert.deepEqual(probedModels, ['gemini-3.1-flash-lite-image']);
+      assert.equal(
+        JSON.stringify(probeOk.structuredContent).includes('AIzaSyTB0119SuperSecretKeyValue123456'),
+        false
+      );
+
+      const probeBad = await pair.client.callTool({
+        name: 'get_settings',
+        arguments: { action: 'test_model', workspace: wsDir, model: 'bad-model' },
+      });
+      assert.equal(probeBad.isError, true);
+
+      // 3. manage_document: list_files inside workspace
+      const listRes = await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: wsDir, action: 'list_files' },
+      });
+      assert.ok(!listRes.isError);
+      const listedNames = listRes.structuredContent.entries.map((e) => e.name).sort();
+      assert.deepEqual(listedNames, ['banner.png', 'sprite.gif']);
+
+      // 4. manage_document: open .gif -> exact 2x2 RGBA pixels decoded natively!
+      const openGifRes = await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: wsDir, action: 'open', path: 'sprite.gif' },
+      });
+      assert.ok(!openGifRes.isError);
+      assert.equal(openGifRes.structuredContent.document.width, 2);
+      assert.equal(openGifRes.structuredContent.document.height, 2);
+      assert.equal(openGifRes.structuredContent.document.name, 'sprite.gif');
+
+      const gifPixels = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: {
+            workspace: wsDir,
+            points: [
+              { x: 0, y: 0 },
+              { x: 1, y: 0 },
+              { x: 0, y: 1 },
+              { x: 1, y: 1 },
+            ],
+          },
+        })
+      ).structuredContent.samples;
+      assert.equal(gifPixels[0].hex, '#FF0000');
+      assert.equal(gifPixels[1].hex, '#00FF00');
+      assert.equal(gifPixels[2].hex, '#0000FF');
+      assert.equal(gifPixels[3].alpha, 0, 'GIF transparent color index must decode to alpha=0');
+
+      // 5. manage_document: rename active document
+      const renameRes = await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: wsDir, action: 'rename', name: 'Hero Sprite' },
+      });
+      assert.ok(!renameRes.isError);
+      assert.equal(renameRes.structuredContent.document.name, 'Hero Sprite');
+
+      // 6. Seed a scoped workspace unsaved draft -> verify get_canvas reports unsavedDraft + auth + uiDefaults
+      const draftStore = pair.serverCtx.draftStore;
+      const psdBuf = pair.serverCtx.documentRegistry.get(fs.realpathSync(wsDir)).serializeToPsd();
+      draftStore.write(psdBuf, { documentName: 'Recovered Sketch', width: 2, height: 2, layerCount: 1 }, wsDir);
+
+      const canvasMeta = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: wsDir } })
+      ).structuredContent;
+      assert.equal(canvasMeta.auth.configured, true);
+      assert.equal(canvasMeta.auth.backend, 'gemini_api');
+      assert.equal(canvasMeta.unsavedDraft?.documentName, 'Recovered Sketch');
+      assert.equal(canvasMeta.uiDefaults.theme, 'dark');
+      assert.equal(canvasMeta.uiDefaults.toolbarLayout, 'scroll');
+      assert.equal(canvasMeta.uiDefaults.refineModel, 'gemini-3.1-flash-lite-image');
+
+      // 7. manage_document: restore_draft -> loads draft into canonical document; then discard_draft clears it
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { workspace: wsDir, width: 64, height: 64, name: 'Blank' },
+      });
+      const restoreRes = await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: wsDir, action: 'restore_draft' },
+      });
+      assert.ok(!restoreRes.isError);
+      assert.equal(restoreRes.structuredContent.document.name, 'Recovered Sketch');
+      assert.equal(restoreRes.structuredContent.document.width, 2);
+      assert.equal(restoreRes.structuredContent.document.dirty, true);
+
+      const discardRes = await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: wsDir, action: 'discard_draft' },
+      });
+      assert.ok(!discardRes.isError);
+      assert.equal(discardRes.structuredContent.removed, true);
+      const afterDiscardCanvas = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: wsDir } })
+      ).structuredContent;
+      assert.equal(afterDiscardCanvas.unsavedDraft, null);
     } finally {
       await pair.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });

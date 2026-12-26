@@ -222,6 +222,8 @@ export async function startLoopbackServer({
   dataDir = null,
   stagedStore,
   draftStore = null,
+  prefsStore = null,
+  getEnvModel = null,
   documentRegistry = null,
   documentStore = null,
   logger,
@@ -505,11 +507,16 @@ export async function startLoopbackServer({
         }
       }
 
-      // 5. Canonical Document Live Bidirectional Sync endpoints (/api/doc/*, scoped per workspace or unbound)
+      // 5. Canonical Document + Live Settings Bidirectional Sync endpoints (/api/doc/*, scoped per workspace or unbound)
       if ((documentRegistry || documentStore) && url.pathname === '/api/doc/wait' && req.method === 'GET') {
         const docStore = resolveDocStore(req, url);
+        const rawWorkspace = extractWorkspaceParam(req, url);
+        const validatedWorkspace = rawWorkspace ? validateWorkspacePath(rawWorkspace).workspaceDir : '';
         const since = Number(url.searchParams.get('since') ?? -1);
+        const hasSettingsSince = url.searchParams.has('settingsSince');
+        const settingsSince = hasSettingsSince ? Number(url.searchParams.get('settingsSince')) : NaN;
         const timeout = Number(url.searchParams.get('timeout') ?? 15000);
+        const clampedTimeout = Number.isFinite(timeout) ? timeout : 15000;
         const abortController = new AbortController();
         activeWaiters.add(abortController);
         const onSocketClose = () => {
@@ -519,13 +526,59 @@ export async function startLoopbackServer({
         };
         res.once('close', onSocketClose);
         try {
-          const result = await docStore.waitForRevision(
-            Number.isFinite(since) ? since : -1,
-            Number.isFinite(timeout) ? timeout : 15000,
-            abortController.signal
-          );
+          let payload;
+          if (prefsStore && Number.isFinite(settingsSince)) {
+            const raceAbort = new AbortController();
+            const onOuterAbort = () => raceAbort.abort();
+            abortController.signal.addEventListener('abort', onOuterAbort, { once: true });
+            try {
+              const docPromise = docStore
+                .waitForRevision(Number.isFinite(since) ? since : -1, clampedTimeout, raceAbort.signal)
+                .then((docRes) => ({ kind: 'doc', docRes }));
+              const settingsPromise = prefsStore
+                .waitForSettingsRevision(settingsSince, clampedTimeout, raceAbort.signal)
+                .then((setRes) => ({ kind: 'settings', setRes }));
+              const winner = await Promise.race([docPromise, settingsPromise]);
+              raceAbort.abort();
+              const docMeta = docStore.getMetadata();
+              const docChanged =
+                winner.kind === 'doc'
+                  ? Boolean(winner.docRes.changed)
+                  : docMeta.revision > (Number.isFinite(since) ? since : -1);
+              const settingsChanged =
+                winner.kind === 'settings'
+                  ? Boolean(winner.setRes.settingsChanged)
+                  : prefsStore.revision > settingsSince;
+              payload = {
+                changed: docChanged,
+                document: winner.kind === 'doc' ? winner.docRes.document : docMeta,
+                settingsChanged,
+                settingsRevision: prefsStore.revision,
+              };
+              if (settingsChanged) {
+                const envModel = typeof getEnvModel === 'function' ? getEnvModel() : '';
+                const twoTier = prefsStore.readTwoTier(validatedWorkspace, { envModel });
+                payload.preferences = twoTier.effective;
+                payload.preferencesState = twoTier;
+              }
+            } finally {
+              abortController.signal.removeEventListener('abort', onOuterAbort);
+            }
+          } else {
+            const result = await docStore.waitForRevision(
+              Number.isFinite(since) ? since : -1,
+              clampedTimeout,
+              abortController.signal
+            );
+            payload = {
+              ...result,
+              settingsChanged: false,
+              settingsRevision: prefsStore?.revision ?? 0,
+            };
+          }
+
           if (!abortController.signal.aborted && !res.writableEnded && !res.destroyed) {
-            sendJson(res, 200, result);
+            sendJson(res, 200, payload);
           } else if (!res.writableEnded && !res.destroyed) {
             try {
               res.end();

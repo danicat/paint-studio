@@ -78,7 +78,7 @@ const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
   { value: '1920x1080', label: '1920 × 1080' },
 ];
 
-type TieredSettingKey = 'canvasPreset' | 'theme' | 'toolbarLayout' | 'aiModel';
+type TieredSettingKey = 'canvasPreset' | 'theme' | 'toolbarLayout' | 'refineModel';
 type ManualOverrideKey = 'canvasPreset' | 'theme';
 
 function workspaceDisplayLabel(workspacePath: string): string {
@@ -103,6 +103,7 @@ export class SettingsDialog {
   private readonly presetSelect: HTMLSelectElement;
   private readonly themeButtons: HTMLButtonElement[];
   private readonly overrideSlots: Record<ManualOverrideKey, HTMLElement>;
+  private readonly statusContainer: HTMLElement;
   private readonly statusText: HTMLElement;
   private readonly shortcutHandler: (e: KeyboardEvent) => void;
   private snapshot: TwoTierSettingsSnapshot<PaintStudioPreferences>;
@@ -187,6 +188,9 @@ export class SettingsDialog {
           height: 14px;
           flex-shrink: 0;
         }
+        #settings-done-btn {
+          margin-left: auto;
+        }
       `;
       this.handle.shadowRoot.appendChild(shadowStyle);
     }
@@ -245,13 +249,13 @@ export class SettingsDialog {
       scope: this.handle.getScope(),
       snapshot: this.buildModelSnapshot(),
       onSave: async (modelId, scope) => {
-        await this.updateTieredSetting('aiModel', modelId, scope);
+        await this.updateTieredSetting('refineModel', modelId, scope);
       },
       onTest: async (modelId): Promise<ModelTestResult> => {
         return await this.runLiveModelTest(modelId);
       },
       onResetWorkspaceOverride: async () => {
-        await this.resetWorkspaceKey('aiModel');
+        await this.resetWorkspaceKey('refineModel');
       },
     });
     this.handle.body.appendChild(this.modelSelector.element);
@@ -313,13 +317,13 @@ export class SettingsDialog {
     appearanceCard.appendChild(this.toolbarLayoutSetting.element);
     this.handle.body.appendChild(appearanceCard);
 
-    // Compact footer with save confirmation & Done button
+    // Compact footer with save confirmation (hidden until an edit occurs) & Done button
     const footer = document.createElement('footer');
     footer.className = 'settings-footer';
     footer.innerHTML = `
-      <span id="settings-save-status" class="settings-save-status">
+      <span id="settings-save-status" class="settings-save-status" hidden>
         ${ICONS.check}
-        <span id="settings-save-status-text">Saved</span>
+        <span id="settings-save-status-text"></span>
       </span>
       <button type="button" id="settings-done-btn" class="kit-btn kit-btn-primary">Done</button>
     `;
@@ -333,6 +337,7 @@ export class SettingsDialog {
       canvasPreset: canvasCard.querySelector('#settings-override-canvasPreset') as HTMLElement,
       theme: appearanceCard.querySelector('#settings-override-theme') as HTMLElement,
     };
+    this.statusContainer = footer.querySelector('#settings-save-status') as HTMLElement;
     this.statusText = footer.querySelector('#settings-save-status-text') as HTMLElement;
 
     this.presetSelect.addEventListener('change', () => {
@@ -353,19 +358,22 @@ export class SettingsDialog {
   }
 
   private buildModelSnapshot(): ModelSelectorSnapshot {
-    const defaultModel = getAuthSettings()?.model?.trim() || DEFAULT_AI_MODEL;
+    const defaultModel =
+      (typeof this.snapshot.defaults?.refineModel === 'string' &&
+        this.snapshot.defaults.refineModel.trim()) ||
+      getAuthSettings()?.model?.trim() ||
+      DEFAULT_AI_MODEL;
+    const rawGlobal = this.snapshot.global.refineModel ?? this.snapshot.global.aiModel;
+    const rawWorkspace = this.snapshot.workspace.refineModel ?? this.snapshot.workspace.aiModel;
     return {
       globalModel:
-        typeof this.snapshot.global.aiModel === 'string' && this.snapshot.global.aiModel.trim()
-          ? this.snapshot.global.aiModel.trim()
-          : undefined,
+        typeof rawGlobal === 'string' && rawGlobal.trim() ? rawGlobal.trim() : undefined,
       workspaceModel:
-        typeof this.snapshot.workspace.aiModel === 'string' &&
-        this.snapshot.workspace.aiModel.trim()
-          ? this.snapshot.workspace.aiModel.trim()
-          : undefined,
+        typeof rawWorkspace === 'string' && rawWorkspace.trim() ? rawWorkspace.trim() : undefined,
       workspaceOverridden:
-        this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, 'aiModel'),
+        this.snapshot.workspaceBound &&
+        (isWorkspaceOverridden(this.snapshot, 'refineModel') ||
+          isWorkspaceOverridden(this.snapshot, 'aiModel')),
       workspaceBound: this.snapshot.workspaceBound,
       defaultModel,
     };
@@ -413,6 +421,7 @@ export class SettingsDialog {
     const savedLabel = scope === 'workspace' ? 'Saved for workspace' : 'Saved';
     if (typeof window === 'undefined' || window.parent === window) {
       this.statusText.textContent = savedLabel;
+      this.statusContainer.hidden = false;
       return;
     }
 
@@ -428,6 +437,7 @@ export class SettingsDialog {
       this.applyEffectiveUiPreferences(this.snapshot.effective);
       this.renderForActiveScope();
       this.statusText.textContent = savedLabel;
+      this.statusContainer.hidden = false;
     } catch (err: unknown) {
       NotificationManager.error(
         'Failed to Save Setting',
@@ -446,6 +456,7 @@ export class SettingsDialog {
 
     if (typeof window === 'undefined' || window.parent === window) {
       this.statusText.textContent = 'Reset to General';
+      this.statusContainer.hidden = false;
       return;
     }
 
@@ -461,6 +472,7 @@ export class SettingsDialog {
       this.applyEffectiveUiPreferences(this.snapshot.effective);
       this.renderForActiveScope();
       this.statusText.textContent = 'Reset to General';
+      this.statusContainer.hidden = false;
     } catch (err: unknown) {
       NotificationManager.error(
         'Failed to Reset Setting',
@@ -524,7 +536,8 @@ export class SettingsDialog {
     );
 
     this.renderForActiveScope();
-    this.statusText.textContent = 'Saved';
+    this.statusText.textContent = '';
+    this.statusContainer.hidden = true;
     this.refreshAuthCard();
 
     // Refresh App AI authentication status live from ${PLUGIN_DATA}/.env when connected to an MCP host
@@ -553,6 +566,24 @@ export class SettingsDialog {
         workspaceBound: bound,
         globalPath: latestSnapshot.globalPath,
         workspacePath: bound ? latestSnapshot.workspacePath : '',
+      }
+    );
+    if (this.handle.dialog.open) {
+      this.renderForActiveScope();
+    }
+  }
+
+  public syncFromExternalUpdate(): void {
+    const ws = getActiveWorkspace();
+    const latestSnapshot = getPreferencesSnapshot();
+    this.snapshot = resolveEffectiveSettings<PaintStudioPreferences>(
+      latestSnapshot.defaults ?? DEFAULT_PAINT_STUDIO_PREFERENCES,
+      latestSnapshot.global,
+      ws ? latestSnapshot.workspace : {},
+      {
+        workspaceBound: Boolean(ws),
+        globalPath: latestSnapshot.globalPath,
+        workspacePath: ws ? latestSnapshot.workspacePath : '',
       }
     );
     if (this.handle.dialog.open) {

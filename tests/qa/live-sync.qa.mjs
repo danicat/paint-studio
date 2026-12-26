@@ -254,6 +254,60 @@ window.addEventListener('message', (event) => {
         { timeout: 5000 }
       );
 
+      // 5. TB-0119: manage_document(rename) updates Zone 1 pill LIVE, Settings has no static "Saved" badge before edit,
+      //    and update_settings pushes live theme/toolbarLayout changes over /api/doc/wait without manual reload!
+      await pair.client.callTool({
+        name: 'manage_document',
+        arguments: { workspace: workspaceDir, action: 'rename', name: 'Renamed Live Doc' },
+      });
+      await appFrame.waitForFunction(
+        () => document.getElementById('active-file-pill')?.textContent?.trim() === 'Renamed Live Doc',
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Open Settings and assert NO static "Saved" badge appears before any edit
+      await appFrame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(
+        () => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog')?.open),
+        undefined,
+        { timeout: 5000 }
+      );
+      const initialSaveStatusHidden = await appFrame.evaluate(() => {
+        const sr = document.querySelector('.kit-settings-host')?.shadowRoot;
+        const statusEl = sr?.querySelector('#settings-save-status');
+        return Boolean(statusEl && statusEl.hidden);
+      });
+      assert.equal(initialSaveStatusHidden, true, 'Settings must NOT show static "Saved" badge before any edit');
+
+      // Call update_settings while side pane & Settings modal are open -> theme + toolbarLayout update LIVE!
+      await pair.client.callTool({
+        name: 'update_settings',
+        arguments: {
+          scope: 'global',
+          workspace: workspaceDir,
+          theme: 'dark',
+          toolbarLayout: 'scroll',
+          canvasPreset: '1280x720',
+        },
+      });
+      await appFrame.waitForFunction(
+        () =>
+          document.documentElement.dataset.theme === 'dark' &&
+          document.getElementById('app-root')?.dataset.toolbarLayout === 'scroll',
+        undefined,
+        { timeout: 5000 }
+      );
+      // Updating canvasPreset default must NEVER wipe an already-open document's dimensions/pixels
+      assert.equal(
+        await appFrame.evaluate(() => {
+          const c = document.querySelector('.canvas-main');
+          return c ? `${c.width}x${c.height}` : '';
+        }),
+        '320x240',
+        'Live canvasPreset update must NOT wipe or resize an already-loaded document'
+      );
+
       await context.close();
     } finally {
       await browser.close();

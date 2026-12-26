@@ -54,7 +54,7 @@ Paint Studio keeps credentials outside the browser iframe and binds each tab to 
 | :--- | :--- | :--- |
 | **AI Authentication** | `${PLUGIN_DATA}/.env` (`0600`) | Gemini backend (`Enterprise / ADC` or `API Key`), GCP project, location, and optional `MODEL` override. Managed through **Configure AI support** or the `setup auth` CLI. |
 | **Workspace binding** | Active conversation (`open_paint_studio`) | Scopes file browsing and saving strictly to the bound repository or linked Git worktree (`workspace` and optional `target`). Closing the side pane opens a clean blank canvas next time. |
-| **Local UI** | `${PLUGIN_DATA}/preferences.json` | Theme (`Follow Host`, `Light`, `Dark`), default new canvas size, brush size, opacity, foreground and background colors, and recent files. |
+| **General Settings** | `${PLUGIN_DATA}/settings.json` | Theme (`System`, `Light`, `Dark`), toolbar layout, default new canvas size, App AI model (`refineModel`), brush size, opacity, foreground and background colors, and recent files. |
 
 ### Connect Workspace handshake
 

@@ -1238,6 +1238,245 @@ export async function encodeImage(rgba, width, height, rawFormat = 'png', qualit
   throw createAppError(`Unsupported raster export format "${rawFormat}". Expected png, jpeg, or webp.`, 400);
 }
 
+export function decodeGif(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 13) {
+    throw createAppError('Invalid GIF: file is too short.', 400);
+  }
+  const header = buf.toString('ascii', 0, 6);
+  if (header !== 'GIF87a' && header !== 'GIF89a') {
+    throw createAppError('Invalid GIF: missing GIF87a/GIF89a header.', 400);
+  }
+  const width = buf.readUInt16LE(6);
+  const height = buf.readUInt16LE(8);
+  if (width < 1 || height < 1 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM) {
+    throw createAppError(`Invalid GIF dimensions ${width}x${height}.`, 400);
+  }
+
+  const packed = buf[10];
+  const hasGct = (packed & 0x80) !== 0;
+  const gctSize = 1 << ((packed & 0x07) + 1);
+  let pos = 13;
+  let globalColorTable = null;
+  if (hasGct) {
+    const byteLen = gctSize * 3;
+    if (pos + byteLen > buf.length) {
+      throw createAppError('Invalid GIF: truncated global color table.', 400);
+    }
+    globalColorTable = buf.subarray(pos, pos + byteLen);
+    pos += byteLen;
+  }
+
+  const skipSubBlocks = () => {
+    while (pos < buf.length) {
+      const len = buf[pos++];
+      if (len === 0) break;
+      pos = Math.min(buf.length, pos + len);
+    }
+  };
+
+  let transparentIndex = -1;
+  while (pos < buf.length) {
+    const intro = buf[pos++];
+    if (intro === 0x3b) {
+      break; // Trailer
+    }
+    if (intro === 0x21) {
+      if (pos >= buf.length) break;
+      const label = buf[pos++];
+      if (label === 0xf9 && pos < buf.length) {
+        const blockSize = buf[pos++];
+        if (blockSize >= 4 && pos + blockSize <= buf.length) {
+          const gcePacked = buf[pos];
+          const hasTransparency = (gcePacked & 0x01) !== 0;
+          transparentIndex = hasTransparency ? buf[pos + 3] : -1;
+          pos += blockSize;
+          if (pos < buf.length && buf[pos] === 0) pos++;
+        } else {
+          pos += Math.min(blockSize, buf.length - pos);
+          skipSubBlocks();
+        }
+      } else {
+        skipSubBlocks();
+      }
+      continue;
+    }
+
+    if (intro === 0x2c) {
+      if (pos + 9 > buf.length) {
+        throw createAppError('Invalid GIF: truncated image descriptor.', 400);
+      }
+      const left = buf.readUInt16LE(pos);
+      const top = buf.readUInt16LE(pos + 2);
+      const frameW = buf.readUInt16LE(pos + 4);
+      const frameH = buf.readUInt16LE(pos + 6);
+      const imgPacked = buf[pos + 8];
+      pos += 9;
+
+      const hasLct = (imgPacked & 0x80) !== 0;
+      const interlaced = (imgPacked & 0x40) !== 0;
+      const lctSize = 1 << ((imgPacked & 0x07) + 1);
+      let colorTable = globalColorTable;
+      if (hasLct) {
+        const byteLen = lctSize * 3;
+        if (pos + byteLen > buf.length) {
+          throw createAppError('Invalid GIF: truncated local color table.', 400);
+        }
+        colorTable = buf.subarray(pos, pos + byteLen);
+        pos += byteLen;
+      }
+      if (!colorTable) {
+        throw createAppError('Invalid GIF: missing color table for image frame.', 400);
+      }
+      if (pos >= buf.length) {
+        throw createAppError('Invalid GIF: missing LZW minimum code size.', 400);
+      }
+      const minCodeSize = buf[pos++];
+      if (minCodeSize < 2 || minCodeSize > 11) {
+        throw createAppError(`Invalid GIF: unsupported LZW minimum code size ${minCodeSize}.`, 400);
+      }
+
+      // Concatenate LZW sub-blocks
+      const lzwChunks = [];
+      let totalLzw = 0;
+      while (pos < buf.length) {
+        const blockLen = buf[pos++];
+        if (blockLen === 0) break;
+        const end = Math.min(buf.length, pos + blockLen);
+        lzwChunks.push(buf.subarray(pos, end));
+        totalLzw += end - pos;
+        pos = end;
+      }
+      const lzwData = Buffer.concat(lzwChunks, totalLzw);
+
+      // LZW decompress
+      const clearCode = 1 << minCodeSize;
+      const eoiCode = clearCode + 1;
+      const pixelCount = frameW * frameH;
+      const indices = new Uint8Array(pixelCount);
+      let outPos = 0;
+
+      const prefix = new Int32Array(4096);
+      const suffix = new Uint8Array(4096);
+      const stack = new Uint8Array(4096);
+
+      let codeSize = minCodeSize + 1;
+      let nextCode = eoiCode + 1;
+      let codeMask = (1 << codeSize) - 1;
+      let oldCode = -1;
+      let firstChar = 0;
+      let bitBuf = 0;
+      let bitCount = 0;
+      let bytePos = 0;
+
+      const readCode = () => {
+        while (bitCount < codeSize && bytePos < lzwData.length) {
+          bitBuf |= lzwData[bytePos++] << bitCount;
+          bitCount += 8;
+        }
+        if (bitCount < codeSize) return -1;
+        const code = bitBuf & codeMask;
+        bitBuf >>= codeSize;
+        bitCount -= codeSize;
+        return code;
+      };
+
+      while (outPos < pixelCount) {
+        const code = readCode();
+        if (code < 0 || code === eoiCode) break;
+        if (code === clearCode) {
+          codeSize = minCodeSize + 1;
+          nextCode = eoiCode + 1;
+          codeMask = (1 << codeSize) - 1;
+          oldCode = -1;
+          continue;
+        }
+        if (oldCode === -1) {
+          if (code < clearCode) {
+            indices[outPos++] = code;
+            firstChar = code;
+            oldCode = code;
+          }
+          continue;
+        }
+
+        let inCode = code;
+        let stackPos = 0;
+        if (code >= nextCode) {
+          if (code > nextCode) break;
+          stack[stackPos++] = firstChar;
+          inCode = oldCode;
+        }
+        while (inCode >= clearCode && stackPos < 4096) {
+          stack[stackPos++] = suffix[inCode];
+          inCode = prefix[inCode];
+        }
+        firstChar = inCode & 0xff;
+        if (stackPos < 4096) {
+          stack[stackPos++] = firstChar;
+        }
+        while (stackPos > 0 && outPos < pixelCount) {
+          indices[outPos++] = stack[--stackPos];
+        }
+
+        if (nextCode < 4096) {
+          prefix[nextCode] = oldCode;
+          suffix[nextCode] = firstChar;
+          nextCode++;
+          if (nextCode > codeMask && codeSize < 12) {
+            codeSize++;
+            codeMask = (1 << codeSize) - 1;
+          }
+        }
+        oldCode = code;
+      }
+
+      // Render first frame onto full logical canvas RGBA
+      const rgba = createSolidRgba(width, height, 0, 0, 0, 0);
+      const passes = interlaced
+        ? [
+            [0, 8],
+            [4, 8],
+            [2, 4],
+            [1, 2],
+          ]
+        : [[0, 1]];
+
+      let srcRow = 0;
+      for (const [startY, stepY] of passes) {
+        for (let fy = startY; fy < frameH; fy += stepY) {
+          const ty = top + fy;
+          if (ty >= 0 && ty < height) {
+            for (let fx = 0; fx < frameW; fx++) {
+              const tx = left + fx;
+              if (tx < 0 || tx >= width) continue;
+              const ci = indices[srcRow * frameW + fx];
+              if (ci === transparentIndex) continue;
+              const cOff = ci * 3;
+              if (cOff + 2 >= colorTable.length) continue;
+              const dOff = (ty * width + tx) * 4;
+              rgba[dOff] = colorTable[cOff];
+              rgba[dOff + 1] = colorTable[cOff + 1];
+              rgba[dOff + 2] = colorTable[cOff + 2];
+              rgba[dOff + 3] = 255;
+            }
+          }
+          srcRow++;
+        }
+      }
+
+      return {
+        rgba,
+        width,
+        height,
+        mimeType: 'image/gif',
+        format: 'gif',
+      };
+    }
+  }
+
+  throw createAppError('Invalid GIF: no image frame found.', 400);
+}
+
 export function detectBufferFormat(buf, hintExt = '') {
   if (!Buffer.isBuffer(buf) || buf.length < 4) {
     throw createAppError('Invalid or empty image buffer.', 400);
@@ -1261,6 +1500,12 @@ export function detectBufferFormat(buf, hintExt = '') {
   ) {
     return 'webp';
   }
+  if (buf.length >= 6) {
+    const gifSig = buf.toString('ascii', 0, 6);
+    if (gifSig === 'GIF87a' || gifSig === 'GIF89a') {
+      return 'gif';
+    }
+  }
   if (buf.toString('ascii', 0, 4) === '8BPS') {
     return 'psd';
   }
@@ -1268,7 +1513,7 @@ export function detectBufferFormat(buf, hintExt = '') {
   if (hintExt === '.svg' || head.startsWith('<svg') || head.startsWith('<?xml')) {
     return 'svg';
   }
-  throw createAppError('Unsupported image format. Supported formats: PNG, JPEG, WebP, PSD, SVG.', 400);
+  throw createAppError('Unsupported image format. Supported formats: PNG, JPEG, WebP, GIF, PSD, SVG.', 400);
 }
 
 export async function decodeImage(buf, hintExt = '', targetSize = null) {
@@ -1304,6 +1549,9 @@ export async function decodeImage(buf, hintExt = '', targetSize = null) {
       mimeType: 'image/webp',
       format: 'webp',
     };
+  }
+  if (fmt === 'gif') {
+    return decodeGif(buf);
   }
   if (fmt === 'svg') {
     const w = targetSize?.width || 800;

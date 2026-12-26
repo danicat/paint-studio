@@ -1361,6 +1361,18 @@ export class DocumentStore {
     };
   }
 
+  renameDocument(rawName) {
+    if (typeof rawName !== 'string' || !rawName.trim()) {
+      throw createAppError('Document name must be a non-empty string.', 400);
+    }
+    const cleaned = rawName.trim().slice(0, 128);
+    if (cleaned === this.name) {
+      return this.getMetadata();
+    }
+    this.name = cleaned;
+    return this._notify('mcp');
+  }
+
   markSaved(filePath, filename) {
     this.dirty = false;
     this.activeFilePath = filePath;

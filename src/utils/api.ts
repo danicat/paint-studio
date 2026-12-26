@@ -174,6 +174,10 @@ export interface CanonicalDocumentWaitResult {
     activeFilePath: string | null;
     activeLayerId: string;
   };
+  settingsChanged?: boolean;
+  settingsRevision?: number;
+  preferences?: PaintStudioPreferences;
+  preferencesState?: TwoTierSettingsSnapshot<PaintStudioPreferences>;
 }
 
 export interface UnsavedDraftInfo {
@@ -200,6 +204,7 @@ export interface PaintStudioPreferences {
   theme?: ThemePreference;
   canvasPreset?: CanvasPreset;
   toolbarLayout?: ToolbarLayoutMode;
+  refineModel?: string;
   aiModel?: string;
   recentFiles: string[];
   [key: string]: unknown;
@@ -215,7 +220,7 @@ export const DEFAULT_PAINT_STUDIO_PREFERENCES: PaintStudioPreferences = {
   theme: 'host',
   canvasPreset: '800x600',
   toolbarLayout: 'wrap',
-  aiModel: DEFAULT_AI_MODEL,
+  refineModel: DEFAULT_AI_MODEL,
   recentFiles: [],
 };
 
@@ -292,6 +297,7 @@ export interface PaintStudioStatePayload {
   worktree: WorktreeInfo | null;
   preferences?: PaintStudioPreferences;
   preferencesState?: TwoTierSettingsSnapshot<PaintStudioPreferences>;
+  settingsRevision?: number;
   staged: StagedFileInfo[];
   unsavedDraft?: UnsavedDraftInfo | null;
   settings: AuthSettingsState | null;
@@ -1449,11 +1455,16 @@ export async function fetchCanonicalDocumentSnapshot(): Promise<CanonicalDocumen
 export async function waitForCanonicalDocumentChange(
   sinceRevision: number,
   timeoutMs = 15_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  settingsSince?: number
 ): Promise<CanonicalDocumentWaitResult> {
   const transfer = await resolveTransferConfig();
   const workspace = appStore.workspace.trim();
-  const baseUrl = `${transfer.docWaitUrl}?since=${encodeURIComponent(String(sinceRevision))}&timeout=${encodeURIComponent(String(timeoutMs))}`;
+  const settingsParam =
+    typeof settingsSince === 'number' && Number.isFinite(settingsSince)
+      ? `&settingsSince=${encodeURIComponent(String(settingsSince))}`
+      : '';
+  const baseUrl = `${transfer.docWaitUrl}?since=${encodeURIComponent(String(sinceRevision))}&timeout=${encodeURIComponent(String(timeoutMs))}${settingsParam}`;
   const url = workspace ? appendWorkspaceQuery(baseUrl, workspace) : baseUrl;
   const headers: Record<string, string> = {
     'X-Paint-Studio-Token': transfer.token,

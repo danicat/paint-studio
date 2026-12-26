@@ -214,10 +214,49 @@ export async function createPaintStudioMcpServer(options = {}) {
     logger.info(`MCP client initialized (mcpAppsUi=${hasUiCapability()})`);
   };
 
+  function getGeminiSettingsSafe() {
+    try {
+      return typeof geminiService.getSettings === 'function' ? geminiService.getSettings() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getEnvModelSafe() {
+    const settings = getGeminiSettingsSafe();
+    const m = typeof settings?.model === 'string' ? settings.model.trim() : '';
+    return m || geminiService.model || DEFAULT_MODEL;
+  }
+
+  function buildSecretFreeAuthReadiness(geminiSettings = getGeminiSettingsSafe()) {
+    const auth = geminiSettings?.auth;
+    return {
+      configured: Boolean(auth?.configured),
+      backend: typeof auth?.backend === 'string' && auth.backend ? auth.backend : 'none',
+      detail: typeof auth?.detail === 'string' ? auth.detail : '',
+    };
+  }
+
+  function buildUiDefaultsSummary(twoTier) {
+    const eff = twoTier?.effective || {};
+    return {
+      theme: eff.theme ?? 'host',
+      canvasPreset: eff.canvasPreset ?? '800x600',
+      toolbarLayout: eff.toolbarLayout ?? 'wrap',
+      refineModel: eff.refineModel ?? getEnvModelSafe(),
+      primaryColor: eff.primaryColor ?? null,
+      secondaryColor: eff.secondaryColor ?? null,
+      brushSize: eff.brushSize ?? null,
+      brushOpacity: eff.brushOpacity ?? null,
+    };
+  }
+
   const loopback = await startLoopbackServer({
     dataDir,
     stagedStore,
     draftStore,
+    prefsStore,
+    getEnvModel: getEnvModelSafe,
     documentRegistry,
     logger,
     onStaged: () => {
@@ -542,7 +581,7 @@ export async function createPaintStudioMcpServer(options = {}) {
 
         const docStore = documentRegistry.get(workspaceDir);
 
-        if (initialFile && initialFile.ext !== '.gif') {
+        if (initialFile) {
           const isSameDirtyFile =
             !asLayer &&
             docStore.dirty &&
@@ -697,9 +736,8 @@ export async function createPaintStudioMcpServer(options = {}) {
           worktree = validated.worktree;
         }
 
-        const settings =
-          typeof geminiService.getSettings === 'function' ? geminiService.getSettings() : null;
-        const twoTierPrefs = prefsStore.readTwoTier(workspace);
+        const settings = getGeminiSettingsSafe();
+        const twoTierPrefs = prefsStore.readTwoTier(workspace, { envModel: getEnvModelSafe() });
         const unsavedDraft = draftStore.inspect(workspace);
 
         return {
@@ -753,6 +791,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           .nullable()
           .optional(),
         toolbarLayout: z.enum(['wrap', 'scroll']).nullable().optional(),
+        refineModel: z.string().max(256).nullable().optional(),
         aiModel: z.string().max(256).nullable().optional(),
         addRecentFile: z.string().optional(),
       }),
@@ -770,6 +809,10 @@ export async function createPaintStudioMcpServer(options = {}) {
         const patch = { ...args };
         delete patch.scope;
         delete patch.workspace;
+        if ('aiModel' in patch && !('refineModel' in patch)) {
+          patch.refineModel = patch.aiModel;
+        }
+        delete patch.aiModel;
 
         let validatedWorkspace = '';
         if (rawWorkspace) {
@@ -788,12 +831,15 @@ export async function createPaintStudioMcpServer(options = {}) {
           prefsStore.update(patch);
         }
 
-        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace);
+        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace, {
+          envModel: getEnvModelSafe(),
+        });
         return {
           content: [{ type: 'text', text: 'Preferences saved.' }],
           structuredContent: {
             preferences: twoTierPrefs.effective,
             preferencesState: twoTierPrefs,
+            settingsRevision: prefsStore.revision,
           },
         };
       } catch (err) {
@@ -933,15 +979,12 @@ export async function createPaintStudioMcpServer(options = {}) {
           validatedWorkspace = validateWorkspacePath(args.workspace).workspaceDir;
         }
 
-        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace);
+        const envModel = getEnvModelSafe();
+        const twoTierPrefs = prefsStore.readTwoTier(validatedWorkspace, { envModel });
         const preferredModel =
           (typeof args.model === 'string' && args.model.trim()) ||
-          (validatedWorkspace && typeof twoTierPrefs.workspace.aiModel === 'string'
-            ? twoTierPrefs.workspace.aiModel.trim()
-            : '') ||
-          (typeof twoTierPrefs.global.aiModel === 'string' ? twoTierPrefs.global.aiModel.trim() : '') ||
-          (typeof geminiService.getSettings === 'function' ? geminiService.getSettings()?.model : '') ||
-          geminiService.model ||
+          twoTierPrefs.effective.refineModel ||
+          envModel ||
           DEFAULT_MODEL;
 
         const activePreset = args.preset ?? '';
@@ -1200,7 +1243,7 @@ export async function createPaintStudioMcpServer(options = {}) {
   );
 
   // =========================================================================
-  // Phase 2 Model-Visible Host Agent Tool Surface (17 additional tools -> 18 total)
+  // Phase 2 Model-Visible Host Agent Tool Surface (18 additional tools -> 19 total)
   // Headless-first on canonical DocumentStore + live bidirectional side-pane sync
   // =========================================================================
 
@@ -1222,33 +1265,30 @@ export async function createPaintStudioMcpServer(options = {}) {
     .describe('Active workspace or linked Git worktree directory path. Omit to target the unbound scratch canvas.');
 
   function resolvePreferredAiModel(explicitModel, workspaceDir) {
-    const twoTierPrefs = prefsStore.readTwoTier(workspaceDir || '');
+    const envModel = getEnvModelSafe();
+    const twoTierPrefs = prefsStore.readTwoTier(workspaceDir || '', { envModel });
     return (
       (typeof explicitModel === 'string' && explicitModel.trim()) ||
-      (workspaceDir && typeof twoTierPrefs.workspace.aiModel === 'string'
-        ? twoTierPrefs.workspace.aiModel.trim()
-        : '') ||
-      (typeof twoTierPrefs.global.aiModel === 'string' ? twoTierPrefs.global.aiModel.trim() : '') ||
-      (typeof geminiService.getSettings === 'function' ? geminiService.getSettings()?.model : '') ||
-      geminiService.model ||
+      twoTierPrefs.effective.refineModel ||
+      envModel ||
       DEFAULT_MODEL
     );
   }
 
-  function formatNonSecretSettings(twoTier, scope = 'effective') {
+  function formatNonSecretSettings(twoTier, scope = 'effective', extra = {}) {
     const pickNonSecret = (obj) => {
       const out = {};
       if (obj.theme !== undefined) out.theme = obj.theme;
       if (obj.canvasPreset !== undefined) out.canvasPreset = obj.canvasPreset;
       if (obj.toolbarLayout !== undefined) out.toolbarLayout = obj.toolbarLayout;
-      if (obj.aiModel !== undefined) out.refineModel = obj.aiModel;
+      if (obj.refineModel !== undefined) out.refineModel = obj.refineModel;
       return out;
     };
     const effective = pickNonSecret(twoTier.effective);
     const globalTier = pickNonSecret(twoTier.global);
     const workspaceTier = pickNonSecret(twoTier.workspace);
     const defaults = pickNonSecret(twoTier.defaults);
-    const overrides = (twoTier.overrides || []).map((k) => (k === 'aiModel' ? 'refineModel' : k));
+    const overrides = [...(twoTier.overrides || [])];
     const selected =
       scope === 'global' ? globalTier : scope === 'workspace' ? workspaceTier : effective;
     return {
@@ -1260,6 +1300,11 @@ export async function createPaintStudioMcpServer(options = {}) {
       workspace: workspaceTier,
       defaults,
       overrides,
+      uiDefaults: buildUiDefaultsSummary(twoTier),
+      globalPath: twoTier.globalPath || prefsStore.filePath,
+      workspacePath: twoTier.workspacePath || '',
+      settingsRevision: prefsStore.revision,
+      ...extra,
     };
   }
 
@@ -1279,23 +1324,35 @@ export async function createPaintStudioMcpServer(options = {}) {
     {
       title: 'Get Canvas State',
       description:
-        'Inspect the canonical Paint Studio document: dimensions, active file, dirty state, undo/redo depth, and full layer stack.',
+        'Inspect the canonical Paint Studio document: dimensions, active file, dirty state, undo/redo depth, full layer stack, secret-free App AI readiness, scoped unsavedDraft metadata, and active UI defaults.',
       inputSchema: z.object({
         workspace: optionalWorkspaceSchema,
       }),
     },
     async (args = {}) => {
       try {
-        const { store } = resolveScopedDocument(args.workspace);
+        const { workspaceDir, store } = resolveScopedDocument(args.workspace);
         const meta = store.getMetadata();
+        const geminiSettings = getGeminiSettingsSafe();
+        const envModel = getEnvModelSafe();
+        const twoTier = prefsStore.readTwoTier(workspaceDir, { envModel });
+        const auth = buildSecretFreeAuthReadiness(geminiSettings);
+        const unsavedDraft = draftStore.inspect(workspaceDir);
+        const uiDefaults = buildUiDefaultsSummary(twoTier);
+        const enriched = {
+          ...meta,
+          auth,
+          unsavedDraft,
+          uiDefaults,
+        };
         return {
           content: [
             {
               type: 'text',
-              text: `Canvas "${meta.name}" (${meta.width}x${meta.height}, ${meta.layers.length} layer(s), rev ${meta.revision}, dirty=${meta.dirty}).`,
+              text: `Canvas "${meta.name}" (${meta.width}x${meta.height}, ${meta.layers.length} layer(s), rev ${meta.revision}, dirty=${meta.dirty}, ai=${auth.configured ? auth.backend : 'unconfigured'}).`,
             },
           ],
-          structuredContent: meta,
+          structuredContent: enriched,
         };
       } catch (err) {
         logger.error('get_canvas failed', err);
@@ -2120,30 +2177,66 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  // Tool 16: get_settings (strictly non-secret UI & model settings only)
+  // Tool 16: get_settings (strictly non-secret UI & model settings, App AI readiness, and secret-free test_model probe)
   mcpServer.registerTool(
     'get_settings',
     {
-      title: 'Get Non-Secret Paint Studio Settings',
+      title: 'Get Non-Secret Paint Studio Settings & App AI Readiness',
       description:
-        'Read non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) for effective, global, or workspace scope. Never exposes API keys, tokens, or credentials.',
+        'Read non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) reconciled with any .env MODEL override, secret-free App AI readiness (auth: { configured, backend }), unsavedDraft metadata, and active UI brush/color defaults. Pass action="test_model" (with optional model) to run a secret-free live model availability probe before calling refine_layer.',
+      annotations: {
+        readOnlyHint: true,
+      },
       inputSchema: z.object({
+        action: z.enum(['get', 'test_model']).optional(),
         scope: z.enum(['effective', 'global', 'workspace']).optional(),
         workspace: z.string().optional(),
+        model: z.string().max(256).optional(),
       }),
     },
-    async (args = {}) => {
+    async (args = {}, extra) => {
       try {
-        const scope = args.scope ?? 'effective';
+        const action = args.action ?? 'get';
         const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : '';
         const validatedWs = rawWs ? validateWorkspacePath(rawWs).workspaceDir : '';
-        const twoTier = prefsStore.readTwoTier(validatedWs);
-        const result = formatNonSecretSettings(twoTier, scope);
+        const geminiSettings = getGeminiSettingsSafe();
+        const envModel = getEnvModelSafe();
+        const auth = buildSecretFreeAuthReadiness(geminiSettings);
+
+        if (action === 'test_model') {
+          const targetModel = resolvePreferredAiModel(args.model, validatedWs);
+          if (typeof geminiService.testModel !== 'function') {
+            throw createAppError('Model probing is not available in this server configuration.', 500);
+          }
+          const probe = await geminiService.testModel(targetModel, { signal: extra?.signal });
+          const probePayload = {
+            action: 'test_model',
+            ok: Boolean(probe?.ok),
+            model: probe?.model || targetModel,
+            backend: probe?.backend || auth.backend,
+            latencyMs: probe?.latencyMs ?? null,
+            message: probe?.message || `Verified model "${targetModel}".`,
+            auth,
+          };
+          return {
+            content: [{ type: 'text', text: probePayload.message }],
+            structuredContent: probePayload,
+          };
+        }
+
+        const scope = args.scope ?? 'effective';
+        const twoTier = prefsStore.readTwoTier(validatedWs, { envModel });
+        const unsavedDraft = draftStore.inspect(validatedWs);
+        const result = formatNonSecretSettings(twoTier, scope, {
+          auth,
+          envModel: envModel !== DEFAULT_MODEL ? envModel : null,
+          unsavedDraft,
+        });
         return {
           content: [
             {
               type: 'text',
-              text: `Loaded ${scope} Paint Studio settings (refineModel=${result.effective.refineModel}, theme=${result.effective.theme}, toolbarLayout=${result.effective.toolbarLayout}).`,
+              text: `Loaded ${scope} Paint Studio settings (refineModel=${result.effective.refineModel}, theme=${result.effective.theme}, toolbarLayout=${result.effective.toolbarLayout}, ai=${auth.configured ? auth.backend : 'unconfigured'}).`,
             },
           ],
           structuredContent: result,
@@ -2158,13 +2251,13 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  // Tool 17: update_settings (strictly non-secret UI & model settings only)
+  // Tool 17: update_settings (strictly non-secret UI & model settings only, broadcasts live to open side pane)
   mcpServer.registerTool(
     'update_settings',
     {
       title: 'Update Non-Secret Paint Studio Settings',
       description:
-        'Update non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) at the global or workspace tier. Pass null to reset a workspace override. Never accepts or writes credentials.',
+        'Update non-secret Paint Studio preferences (theme, canvasPreset, toolbarLayout, refineModel) at the global (${PLUGIN_DATA}/settings.json) or workspace (.paint-studio/settings.json) tier and broadcast live to any open Paint Studio side pane. Pass null to reset an override. Never accepts or writes credentials.',
       inputSchema: z.object({
         scope: z.enum(['global', 'workspace']),
         workspace: z.string().optional(),
@@ -2187,7 +2280,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         if ('theme' in args) patch.theme = args.theme;
         if ('canvasPreset' in args) patch.canvasPreset = args.canvasPreset;
         if ('toolbarLayout' in args) patch.toolbarLayout = args.toolbarLayout;
-        if ('refineModel' in args) patch.aiModel = args.refineModel;
+        if ('refineModel' in args) patch.refineModel = args.refineModel;
 
         if (scope === 'workspace') {
           if (!validatedWs) {
@@ -2201,13 +2294,19 @@ export async function createPaintStudioMcpServer(options = {}) {
           prefsStore.update(patch);
         }
 
-        const twoTier = prefsStore.readTwoTier(validatedWs);
-        const result = formatNonSecretSettings(twoTier, scope);
+        const geminiSettings = getGeminiSettingsSafe();
+        const envModel = getEnvModelSafe();
+        const auth = buildSecretFreeAuthReadiness(geminiSettings);
+        const twoTier = prefsStore.readTwoTier(validatedWs, { envModel });
+        const result = formatNonSecretSettings(twoTier, scope, {
+          auth,
+          envModel: envModel !== DEFAULT_MODEL ? envModel : null,
+        });
         return {
           content: [
             {
               type: 'text',
-              text: `Updated ${scope} Paint Studio settings (effective refineModel=${result.effective.refineModel}).`,
+              text: `Updated ${scope} Paint Studio settings (effective refineModel=${result.effective.refineModel}, settingsRevision=${prefsStore.revision}).`,
             },
           ],
           structuredContent: result,
@@ -2274,6 +2373,173 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
+  // Tool 19: manage_document (Tabby-style document lifecycle: open, rename, list_files, restore_draft, discard_draft)
+  mcpServer.registerTool(
+    'manage_document',
+    {
+      title: 'Manage Paint Studio Document & Drafts',
+      description:
+        'Open an image/PSD/GIF file into the canonical canvas (action: "open"), rename the active document live in the header pill ("rename"), browse allowed image/PSD files inside the workspace or $HOME ("list_files"), or restore/discard a scoped unsaved draft ("restore_draft", "discard_draft").',
+      inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
+        action: z.enum(['open', 'rename', 'list_files', 'restore_draft', 'discard_draft']),
+        path: z.string().optional(),
+        asLayer: z.boolean().optional(),
+        name: z.string().max(128).optional(),
+        dir: z.string().optional(),
+      }),
+    },
+    async (args) => {
+      try {
+        const { workspaceDir, store } = resolveScopedDocument(args.workspace);
+        const hasWorkspace = Boolean(workspaceDir);
+        const rootDir = hasWorkspace ? workspaceDir : resolveHomeRoot();
+
+        if (args.action === 'open') {
+          if (typeof args.path !== 'string' || !args.path.trim()) {
+            throw createAppError('manage_document(action: "open") requires a non-empty "path".', 400);
+          }
+          const rawTarget = args.path.trim();
+          let resolvedCandidate;
+          if (isExplicitAbsoluteOrUri(rawTarget)) {
+            resolvedCandidate = path.resolve(expandInputPath(rawTarget));
+          } else {
+            const safeRel = validateRelativeTarget(rawTarget);
+            resolvedCandidate = path.resolve(rootDir, safeRel);
+          }
+          const readable = resolveReadableFile(resolvedCandidate, {
+            workspaceDir: rootDir,
+            extraAllowedDirs: [dataDir, stagedStore.stagedDir],
+            allowHomeRoot: !hasWorkspace,
+          });
+          const doc = await store.loadFromFilePath(readable.path, {
+            asLayer: Boolean(args.asLayer),
+          });
+          prefsStore.update({ addRecentFile: readable.path }, { notify: false });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Opened "${readable.name}" (${doc.width}x${doc.height}, ${doc.layers.length} layer(s))${args.asLayer ? ' as a new layer' : ''}.`,
+              },
+            ],
+            structuredContent: {
+              action: 'open',
+              path: readable.path,
+              filename: readable.name,
+              ext: readable.ext,
+              asLayer: Boolean(args.asLayer),
+              document: doc,
+            },
+          };
+        }
+
+        if (args.action === 'rename') {
+          if (typeof args.name !== 'string' || !args.name.trim()) {
+            throw createAppError('manage_document(action: "rename") requires a non-empty "name".', 400);
+          }
+          const doc = store.renameDocument(args.name);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Renamed active document to "${doc.name}" (rev ${doc.revision}).`,
+              },
+            ],
+            structuredContent: {
+              action: 'rename',
+              name: doc.name,
+              document: doc,
+            },
+          };
+        }
+
+        if (args.action === 'list_files') {
+          let targetDir = rootDir;
+          if (typeof args.dir === 'string' && args.dir.trim()) {
+            const rawDir = args.dir.trim();
+            if (rawDir === '.') {
+              targetDir = rootDir;
+            } else if (isExplicitAbsoluteOrUri(rawDir)) {
+              targetDir = path.resolve(expandInputPath(rawDir));
+            } else {
+              const safeRel = validateRelativeTarget(rawDir);
+              targetDir = path.resolve(rootDir, safeRel);
+            }
+          }
+          const listing = listBrowseDirectory(targetDir, rootDir, {
+            allowHomeRoot: !hasWorkspace,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Listed ${listing.entries.length} item(s) in ${listing.currentDir}.`,
+              },
+            ],
+            structuredContent: {
+              action: 'list_files',
+              scope: hasWorkspace ? 'workspace' : 'home',
+              workspace: rootDir,
+              currentDir: listing.currentDir,
+              parentDir: listing.parentDir,
+              entries: listing.entries,
+              staged: stagedStore.list(),
+            },
+          };
+        }
+
+        if (args.action === 'restore_draft') {
+          const draft = draftStore.read(workspaceDir);
+          const doc = store.loadFromPsdBuffer(draft.buffer, {
+            name: draft.meta?.documentName || 'Untitled',
+            activeFilePath: null,
+            dirty: true,
+            source: 'mcp',
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Restored unsaved draft "${doc.name}" (${doc.width}x${doc.height}, ${doc.layers.length} layer(s)).`,
+              },
+            ],
+            structuredContent: {
+              action: 'restore_draft',
+              scope: hasWorkspace ? 'workspace' : 'unbound',
+              draft: draft.meta,
+              document: doc,
+            },
+          };
+        }
+
+        // action === 'discard_draft'
+        const cleared = draftStore.clear(workspaceDir);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: cleared.removed
+                ? `Discarded unsaved draft for ${hasWorkspace ? workspaceDir : 'unbound scope'}.`
+                : `No unsaved draft existed for ${hasWorkspace ? workspaceDir : 'unbound scope'}.`,
+            },
+          ],
+          structuredContent: {
+            action: 'discard_draft',
+            scope: hasWorkspace ? 'workspace' : 'unbound',
+            ...cleared,
+          },
+        };
+      } catch (err) {
+        logger.error('manage_document failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to manage document.' }],
+        };
+      }
+    }
+  );
+
   return {
     mcpServer,
     loopback,
@@ -2288,6 +2554,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     logger,
     async close() {
       bindStore.clear();
+      prefsStore.dispose();
       documentRegistry.disposeAll();
       await loopback.close();
       if (mcpServer.isConnected()) {

@@ -924,7 +924,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   theme: 'host',
   canvasPreset: '800x600',
   toolbarLayout: 'wrap',
-  aiModel: DEFAULT_AI_MODEL,
+  refineModel: DEFAULT_AI_MODEL,
   recentFiles: [],
 });
 
@@ -938,8 +938,18 @@ const TIERED_PREF_KEYS = new Set([
   'theme',
   'canvasPreset',
   'toolbarLayout',
-  'aiModel',
+  'refineModel',
 ]);
+
+function normalizePatchKeys(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return patch;
+  if ('aiModel' in patch && !('refineModel' in patch)) {
+    const cloned = { ...patch, refineModel: patch.aiModel };
+    delete cloned.aiModel;
+    return cloned;
+  }
+  return patch;
+}
 
 function sanitizePartialPreferences(parsed) {
   const out = {};
@@ -991,8 +1001,14 @@ function sanitizePartialPreferences(parsed) {
   if ('toolbarLayout' in parsed && ['wrap', 'scroll'].includes(parsed.toolbarLayout)) {
     out.toolbarLayout = parsed.toolbarLayout;
   }
-  if ('aiModel' in parsed && isValidModelId(parsed.aiModel)) {
-    out.aiModel = parsed.aiModel.trim();
+  const rawModel =
+    'refineModel' in parsed
+      ? parsed.refineModel
+      : 'aiModel' in parsed
+        ? parsed.aiModel
+        : undefined;
+  if (rawModel !== undefined && isValidModelId(rawModel)) {
+    out.refineModel = rawModel.trim();
   }
   return out;
 }
@@ -1037,10 +1053,10 @@ function validatePreferenceValue(key, value) {
         `Invalid toolbarLayout "${value}": expected wrap or scroll.`,
         400
       );
-    case 'aiModel':
+    case 'refineModel':
       if (isValidModelId(value)) return value.trim();
       throw createAppError(
-        `Invalid aiModel "${String(value)}": model ID must be 1 to 256 characters with no whitespace, control characters, "?", "#", or "..".`,
+        `Invalid refineModel "${String(value)}": model ID must be 1 to 256 characters with no whitespace, control characters, "?", "#", or "..".`,
         400
       );
     default:
@@ -1051,7 +1067,77 @@ function validatePreferenceValue(key, value) {
 export class PreferencesStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = path.join(dataDir, 'preferences.json');
+    this.filePath = path.join(dataDir, 'settings.json');
+    this.revision = 0;
+    this.waiters = new Set();
+  }
+
+  _notifySettings() {
+    this.revision++;
+    const rev = this.revision;
+    for (const waiter of [...this.waiters]) {
+      if (rev > waiter.since) {
+        this.waiters.delete(waiter);
+        waiter.resolve(rev);
+      }
+    }
+    return rev;
+  }
+
+  waitForSettingsRevision(sinceRevision, timeoutMs = 15000, signal = null) {
+    const since = Number.isFinite(Number(sinceRevision)) ? Number(sinceRevision) : 0;
+    if (this.revision > since) {
+      return Promise.resolve({ settingsChanged: true, settingsRevision: this.revision });
+    }
+    const clampedTimeout = Math.max(200, Math.min(25000, Math.round(timeoutMs)));
+    return new Promise((resolve) => {
+      let timer = null;
+      const waiter = {
+        since,
+        resolve: (rev) => {
+          cleanup();
+          resolve({ settingsChanged: true, settingsRevision: rev });
+        },
+        cancel: () => {
+          cleanup();
+          resolve({ settingsChanged: false, settingsRevision: this.revision });
+        },
+      };
+      const onAbort = () => {
+        cleanup();
+        resolve({ settingsChanged: false, settingsRevision: this.revision });
+      };
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.waiters.delete(waiter);
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      this.waiters.add(waiter);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      timer = setTimeout(() => {
+        cleanup();
+        resolve({ settingsChanged: false, settingsRevision: this.revision });
+      }, clampedTimeout);
+      timer.unref?.();
+    });
+  }
+
+  dispose() {
+    for (const waiter of [...this.waiters]) {
+      this.waiters.delete(waiter);
+      waiter.cancel?.();
+    }
   }
 
   resolveWorkspaceSettingsPath(workspaceDir) {
@@ -1069,9 +1155,9 @@ export class PreferencesStore {
     return { settingsDir, settingsPath };
   }
 
-  readGlobal() {
+  _readGlobalRaw() {
     if (!fs.existsSync(this.filePath)) {
-      return {};
+      return { partial: {}, recentFiles: [] };
     }
     const raw = fs.readFileSync(this.filePath, 'utf-8');
     let parsed;
@@ -1079,17 +1165,26 @@ export class PreferencesStore {
       parsed = JSON.parse(raw);
     } catch (err) {
       throw createAppError(
-        `Corrupted preferences file at "${this.filePath}": ${err.message}`,
+        `Corrupted settings file at "${this.filePath}": ${err.message}`,
         500
       );
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw createAppError(
-        `Invalid preferences format at "${this.filePath}": expected JSON object.`,
+        `Invalid settings format at "${this.filePath}": expected JSON object.`,
         500
       );
     }
-    return sanitizePartialPreferences(parsed);
+    return {
+      partial: sanitizePartialPreferences(parsed),
+      recentFiles: Array.isArray(parsed.recentFiles)
+        ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
+        : [],
+    };
+  }
+
+  readGlobal() {
+    return this._readGlobalRaw().partial;
   }
 
   readWorkspace(workspaceDir) {
@@ -1119,10 +1214,9 @@ export class PreferencesStore {
     return sanitizePartialPreferences(parsed);
   }
 
-  readTwoTier(workspaceDir = '') {
+  readTwoTier(workspaceDir = '', { envModel = '' } = {}) {
     const hasWorkspace = typeof workspaceDir === 'string' && workspaceDir.trim().length > 0;
-    const globalFull = this.read();
-    const globalPartial = this.readGlobal();
+    const { partial: globalPartial, recentFiles } = this._readGlobalRaw();
     let workspacePartial = {};
     let workspacePath = '';
 
@@ -1132,11 +1226,22 @@ export class PreferencesStore {
       workspacePartial = this.readWorkspace(workspaceDir);
     }
 
-    const effective = {
+    const effectiveDefaultModel =
+      typeof envModel === 'string' && isValidModelId(envModel)
+        ? envModel.trim()
+        : DEFAULT_AI_MODEL;
+
+    const defaults = {
       ...DEFAULT_PREFERENCES,
-      ...globalFull,
+      refineModel: effectiveDefaultModel,
+      recentFiles: [],
+    };
+
+    const effective = {
+      ...defaults,
+      ...globalPartial,
       ...(hasWorkspace ? workspacePartial : {}),
-      recentFiles: globalFull.recentFiles,
+      recentFiles,
     };
 
     const overrides = hasWorkspace
@@ -1146,7 +1251,7 @@ export class PreferencesStore {
       : [];
 
     return {
-      defaults: { ...DEFAULT_PREFERENCES, recentFiles: [] },
+      defaults,
       global: globalPartial,
       workspace: workspacePartial,
       effective,
@@ -1154,67 +1259,68 @@ export class PreferencesStore {
       workspaceBound: hasWorkspace,
       globalPath: this.filePath,
       workspacePath,
+      settingsRevision: this.revision,
     };
   }
 
-  read() {
-    if (!fs.existsSync(this.filePath)) {
-      return { ...DEFAULT_PREFERENCES, recentFiles: [] };
-    }
-    const raw = fs.readFileSync(this.filePath, 'utf-8');
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (err) {
-      throw createAppError(
-        `Corrupted preferences file at "${this.filePath}": ${err.message}`,
-        500
-      );
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw createAppError(
-        `Invalid preferences format at "${this.filePath}": expected JSON object.`,
-        500
-      );
-    }
-    const clean = sanitizePartialPreferences(parsed);
+  read({ envModel = '' } = {}) {
+    const { partial, recentFiles } = this._readGlobalRaw();
+    const effectiveDefaultModel =
+      typeof envModel === 'string' && isValidModelId(envModel)
+        ? envModel.trim()
+        : DEFAULT_AI_MODEL;
     return {
       ...DEFAULT_PREFERENCES,
-      ...clean,
-      recentFiles: Array.isArray(parsed.recentFiles)
-        ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
-        : [],
+      refineModel: effectiveDefaultModel,
+      ...partial,
+      recentFiles,
     };
   }
 
-  update(patch) {
+  update(rawPatch, { notify = true } = {}) {
+    const patch = normalizePatchKeys(rawPatch);
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      throw createAppError('Preferences update must be a JSON object.', 400);
+      throw createAppError('Settings update must be a JSON object.', 400);
     }
-    const current = this.read();
-    const next = { ...current };
+    const { partial: currentPartial, recentFiles: currentRecent } = this._readGlobalRaw();
+    const nextStored = { ...currentPartial };
+    let nextRecent = [...currentRecent];
+    let hasVisualSettingChange = false;
 
     for (const key of TIERED_PREF_KEYS) {
       if (key in patch) {
         const validated = validatePreferenceValue(key, patch[key]);
         if (validated === null) {
-          next[key] = DEFAULT_PREFERENCES[key];
+          delete nextStored[key];
         } else if (validated !== undefined) {
-          next[key] = validated;
+          nextStored[key] = validated;
         }
+        hasVisualSettingChange = true;
       }
     }
 
     if ('addRecentFile' in patch && typeof patch.addRecentFile === 'string' && patch.addRecentFile.trim()) {
       const file = path.resolve(patch.addRecentFile.trim());
-      next.recentFiles = [file, ...current.recentFiles.filter((f) => f !== file)].slice(0, 10);
+      nextRecent = [file, ...currentRecent.filter((f) => f !== file)].slice(0, 10);
     }
 
-    writeAtomicSecureFile(this.filePath, JSON.stringify(next, null, 2), 'utf-8');
-    return next;
+    const toPersist = {
+      ...nextStored,
+      ...(nextRecent.length > 0 ? { recentFiles: nextRecent } : {}),
+    };
+    writeAtomicSecureFile(this.filePath, JSON.stringify(toPersist, null, 2), 'utf-8');
+    if (notify && hasVisualSettingChange) {
+      this._notifySettings();
+    }
+    return {
+      ...DEFAULT_PREFERENCES,
+      ...nextStored,
+      recentFiles: nextRecent,
+    };
   }
 
-  updateWorkspace(workspaceDir, patch) {
+  updateWorkspace(workspaceDir, rawPatch, { notify = true } = {}) {
+    const patch = normalizePatchKeys(rawPatch);
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw createAppError('Workspace settings update must be a JSON object.', 400);
     }
@@ -1234,6 +1340,9 @@ export class PreferencesStore {
     }
 
     writeAtomicSecureFile(settingsPath, JSON.stringify(next, null, 2), 'utf-8');
+    if (notify) {
+      this._notifySettings();
+    }
     return next;
   }
 }

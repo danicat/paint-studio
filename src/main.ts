@@ -72,6 +72,7 @@ import {
   persistUnsavedDraft,
   sendChatMessage,
   setActiveWorkspaceState,
+  setPreferencesSnapshot,
   setToolbarLayoutMode,
   setUserThemePreference,
   syncCanvasToCanonicalDocument,
@@ -206,6 +207,7 @@ async function initStudio(): Promise<void> {
     let restoringDraft = false;
     let applyingRemoteDoc = false;
     let syncedRevision = -1;
+    let syncedSettingsRevision = 0;
     let liveSyncAbort: AbortController | null = null;
     let liveSyncAvailable = false;
 
@@ -684,8 +686,27 @@ async function initStudio(): Promise<void> {
       void (async () => {
         while (!signal.aborted && connected && liveSyncAvailable) {
           try {
-            const res = await waitForCanonicalDocumentChange(syncedRevision, 15_000, signal);
+            const res = await waitForCanonicalDocumentChange(
+              syncedRevision,
+              15_000,
+              signal,
+              syncedSettingsRevision
+            );
             if (signal.aborted) break;
+            if (res.settingsChanged && res.preferencesState) {
+              syncedSettingsRevision =
+                typeof res.settingsRevision === 'number'
+                  ? res.settingsRevision
+                  : syncedSettingsRevision + 1;
+              setPreferencesSnapshot(res.preferencesState);
+              applyPreferences(res.preferences ?? res.preferencesState.effective);
+              settingsDialog?.syncFromExternalUpdate();
+            } else if (
+              typeof res.settingsRevision === 'number' &&
+              res.settingsRevision > syncedSettingsRevision
+            ) {
+              syncedSettingsRevision = res.settingsRevision;
+            }
             if (res.changed && res.document && res.document.revision > syncedRevision) {
               if (res.document.source === 'ui') {
                 syncedRevision = res.document.revision;
@@ -775,7 +796,13 @@ async function initStudio(): Promise<void> {
             engine.secondaryColor = prefs.secondaryColor;
           }
           const presetDims = parseCanvasPreset(prefs.canvasPreset);
+          const isUntouchedBlank =
+            !currentFilePath &&
+            !header.getCurrentDocumentName() &&
+            syncedRevision <= 0 &&
+            engine.layers.length === 1;
           if (
+            isUntouchedBlank &&
             presetDims &&
             (presetDims.width !== engine.width || presetDims.height !== engine.height)
           ) {
@@ -1006,6 +1033,12 @@ async function initStudio(): Promise<void> {
 
     // Single startup RPC bootstrapping transfer, settings, preferences, and staged state
     const appState = await callGetState();
+    const initialSettingsRev = (
+      appState.preferencesState as { settingsRevision?: number } | undefined
+    )?.settingsRevision;
+    if (typeof initialSettingsRev === 'number') {
+      syncedSettingsRevision = initialSettingsRev;
+    }
     if (appState.workspace) {
       workspaceBindControl.setState({
         bound: true,

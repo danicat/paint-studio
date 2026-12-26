@@ -791,25 +791,25 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.equal(probeFail.isError, true);
       assert.match(probeFail.content[0].text, /missing-model/);
 
-      // Save General + This Workspace aiModel overrides
+      // Save General + This Workspace refineModel overrides (also verifying aiModel alias normalizes to refineModel)
       const saveGlobal = await pair.client.callTool({
         name: 'paint_studio_save_preferences',
-        arguments: { scope: 'global', aiModel: 'gemini-nano-banana-2.1' },
+        arguments: { scope: 'global', refineModel: 'gemini-nano-banana-2.1' },
       });
       assert.ok(!saveGlobal.isError);
-      assert.equal(saveGlobal.structuredContent.preferences.aiModel, 'gemini-nano-banana-2.1');
+      assert.equal(saveGlobal.structuredContent.preferences.refineModel, 'gemini-nano-banana-2.1');
 
       const saveWs = await pair.client.callTool({
         name: 'paint_studio_save_preferences',
         arguments: {
           scope: 'workspace',
           workspace: wsDir,
-          aiModel: 'gemini-3.1-flash-lite-image',
+          refineModel: 'gemini-3.1-flash-lite-image',
         },
       });
       assert.ok(!saveWs.isError);
-      assert.equal(saveWs.structuredContent.preferences.aiModel, 'gemini-3.1-flash-lite-image');
-      assert.deepEqual(saveWs.structuredContent.preferencesState.overrides, ['aiModel']);
+      assert.equal(saveWs.structuredContent.preferences.refineModel, 'gemini-3.1-flash-lite-image');
+      assert.deepEqual(saveWs.structuredContent.preferencesState.overrides, ['refineModel']);
 
       const staged = pair.serverCtx.stagedStore.stageBuffer(MINIMAL_PNG, 'input.png', 'image/png');
       const progressEvents = [];
@@ -938,7 +938,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     }
   });
 
-  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 18 model-visible tools', async () => {
+  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 19 model-visible tools', async () => {
     const { tools } = await client.listTools();
     const openTool = tools.find((t) => t.name === 'open_paint_studio');
     assert.ok(openTool, 'open_paint_studio must be registered');
@@ -1397,9 +1397,15 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.equal('lastWorkspace' in prefs, false);
     assert.equal('lastSaveDirectory' in prefs, false);
 
-    const prefsFile = path.join(dataDir, 'preferences.json');
+    const settingsFile = path.join(dataDir, 'settings.json');
+    assert.equal(fs.existsSync(settingsFile), true, 'General settings must persist to settings.json');
+    assert.equal(
+      fs.existsSync(path.join(dataDir, 'preferences.json')),
+      false,
+      'Legacy preferences.json must NEVER be created or dual-written'
+    );
     if (process.platform !== 'win32') {
-      assert.equal(fs.statSync(prefsFile).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(settingsFile).mode & 0o777, 0o600);
     }
 
     // Two-tier settings (#10): workspace override stays scoped to workspaceA and resets cleanly to General
