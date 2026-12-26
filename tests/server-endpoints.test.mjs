@@ -938,7 +938,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     }
   });
 
-  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 17 model-visible tools', async () => {
+  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 18 model-visible tools', async () => {
     const { tools } = await client.listTools();
     const openTool = tools.find((t) => t.name === 'open_paint_studio');
     assert.ok(openTool, 'open_paint_studio must be registered');

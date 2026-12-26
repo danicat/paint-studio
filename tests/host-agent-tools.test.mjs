@@ -48,6 +48,7 @@ const EXPECTED_MODEL_VISIBLE_TOOLS = [
   'open_paint_studio',
   'refine_layer',
   'resize_canvas',
+  'sample_pixels',
   'save_document',
   'undo_redo',
   'update_layer',
@@ -108,8 +109,8 @@ async function connectPair(serverOptions = {}, clientCapabilities = {}) {
   }
 }
 
-describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', () => {
-  test('exposes exact 17 model-visible tools and excludes UI-only tools', async () => {
+describe('Phase 2 Host Agent 18-Tool Surface: Headless Multi-Step Workflows', () => {
+  test('exposes exact 18 model-visible tools and excludes UI-only tools', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-p2-list-'));
     const pair = await connectPair({ dataDir: tempDir }, {});
     try {
@@ -615,6 +616,448 @@ describe('Phase 2 Host Agent 17-Tool Surface: Headless Multi-Step Workflows', ()
         false,
         'oldest workspace store should be evicted when registry exceeds maxDocumentStores'
       );
+    } finally {
+      await pair.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('TB-0118: draw_shapes brush, pencil, erase_stroke, and opacity-aware fill in one atomic undo step', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0118-draw-'));
+    const pair = await connectPair({ dataDir: tempDir }, {});
+    try {
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { width: 120, height: 100, background: 'white', name: 'stroke-test' },
+      });
+
+      // Test opacity-aware fill over white background (red @ 0.5 -> #FF8080, alpha 255)
+      const baseLayerId = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
+        .structuredContent.layers[0].id;
+      const fillRes = await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          layerId: baseLayerId,
+          ops: [{ type: 'fill', x: 5, y: 5, color: '#FF0000', opacity: 0.5, tolerance: 10 }],
+        },
+      });
+      assert.ok(!fillRes.isError);
+      const fillSample = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: { points: [{ x: 10, y: 10 }] },
+        })
+      ).structuredContent.samples[0];
+      assert.equal(fillSample.rgba[0], 255);
+      assert.ok(fillSample.rgba[1] >= 126 && fillSample.rgba[1] <= 129, `expected ~128 G, got ${fillSample.rgba[1]}`);
+      assert.ok(fillSample.rgba[2] >= 126 && fillSample.rgba[2] <= 129, `expected ~128 B, got ${fillSample.rgba[2]}`);
+      assert.equal(fillSample.rgba[3], 255);
+
+      // Single atomic draw_shapes call with brush + pencil + erase_stroke on a fresh layer
+      const undoBefore = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
+        .structuredContent.undoDepth;
+      const strokeRes = await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          layerName: 'Strokes',
+          ops: [
+            // Smooth quadratic midpoint brush curve (blue, semi-transparent 0.5)
+            {
+              type: 'brush',
+              color: '#0000FF',
+              size: 10,
+              opacity: 0.5,
+              points: [
+                { x: 15, y: 20 },
+                { x: 55, y: 60 },
+                { x: 95, y: 20 },
+              ],
+            },
+            // Hard-edged integer-snapped Bresenham 1px green diagonal pencil line
+            {
+              type: 'pencil',
+              color: '#00FF00',
+              size: 1,
+              opacity: 1,
+              points: [
+                { x: 10.7, y: 80.3 },
+                { x: 30.2, y: 90.9 },
+              ],
+            },
+            // Solid orange block then round destination-out erase_stroke cutting through its center
+            { type: 'rect', x: 70, y: 60, width: 40, height: 30, fill: '#FF8800' },
+            {
+              type: 'erase_stroke',
+              size: 10,
+              opacity: 1,
+              points: [
+                { x: 78, y: 75 },
+                { x: 102, y: 75 },
+              ],
+            },
+          ],
+        },
+      });
+      assert.ok(!strokeRes.isError);
+      const strokesLayerId = strokeRes.structuredContent.layer.id;
+      assert.equal(strokeRes.structuredContent.document.undoDepth, undoBefore + 1);
+
+      // Verify single-layer samples on Strokes layer
+      const layerSamples = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: {
+            layerId: strokesLayerId,
+            points: [
+              { x: 15, y: 20 }, // brush start: blue with ~0.5 alpha (no double-blending!)
+              { x: 10, y: 80 }, // pencil start (integer snapped from 10.7, 80.3): pure #00FF00 alpha=255
+              { x: 30, y: 90 }, // pencil end: pure #00FF00 alpha=255
+              { x: 90, y: 75 }, // inside erase_stroke path: erased to alpha=0
+              { x: 72, y: 62 }, // orange rect corner untouched by erase_stroke: opaque #FF8800
+            ],
+          },
+        })
+      ).structuredContent.samples;
+
+      assert.equal(layerSamples[0].hex, '#0000FF');
+      assert.ok(layerSamples[0].rgba[3] >= 125 && layerSamples[0].rgba[3] <= 130, `expected single-pass ~128 alpha, got ${layerSamples[0].rgba[3]}`);
+      assert.equal(layerSamples[1].hex, '#00FF00');
+      assert.equal(layerSamples[1].rgba[3], 255);
+      assert.equal(layerSamples[2].hex, '#00FF00');
+      assert.equal(layerSamples[2].rgba[3], 255);
+      assert.equal(layerSamples[3].rgba[3], 0, 'erase_stroke must clear pixels to transparent');
+      assert.equal(layerSamples[4].hex, '#FF8800');
+      assert.equal(layerSamples[4].rgba[3], 255);
+
+      // Verify anti-aliasing exists on brush edge (fractional alpha between 1..254)
+      const strokesBuf = pair.serverCtx.documentStore.layers.find((l) => l.id === strokesLayerId).rgba;
+      let hasAntiAliasedEdge = false;
+      for (let y = 10; y < 55; y++) {
+        for (let x = 10; x < 105; x++) {
+          const a = strokesBuf[(y * 120 + x) * 4 + 3];
+          if (a > 0 && a < 120) {
+            hasAntiAliasedEdge = true;
+            break;
+          }
+        }
+        if (hasAntiAliasedEdge) break;
+      }
+      assert.equal(hasAntiAliasedEdge, true, 'brush stroke must produce smooth anti-aliased edge coverage');
+
+      // Verify pencil stroke has strictly hard-edged binary alpha (only 0 or 255 around y=78..93, x=8..33)
+      for (let y = 78; y <= 93; y++) {
+        for (let x = 8; x <= 33; x++) {
+          const a = strokesBuf[(y * 120 + x) * 4 + 3];
+          assert.ok(a === 0 || a === 255, `pencil pixel (${x},${y}) must be hard-edged, got alpha=${a}`);
+        }
+      }
+
+      // One atomic undo removes the entire batched draw_shapes call
+      const undoRes = await pair.client.callTool({
+        name: 'undo_redo',
+        arguments: { action: 'undo', steps: 1 },
+      });
+      assert.ok(!undoRes.isError);
+      assert.equal(undoRes.structuredContent.document.layers.length, 1);
+    } finally {
+      await pair.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('TB-0118: sample_pixels composite, single-layer, region bounding box & dominant/average hex without staging files', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0118-sample-'));
+    const pair = await connectPair({ dataDir: tempDir }, {});
+    try {
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { width: 100, height: 80, background: 'transparent', name: 'sample-doc' },
+      });
+      const baseId = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
+        .structuredContent.layers[0].id;
+      await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          layerId: baseId,
+          ops: [{ type: 'rect', x: 0, y: 0, width: 100, height: 80, fill: '#102030' }],
+        },
+      });
+      const topLayerRes = await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          layerName: 'Sprite',
+          ops: [
+            { type: 'rect', x: 20, y: 15, width: 20, height: 10, fill: '#E11D48' },
+            { type: 'rect', x: 40, y: 15, width: 5, height: 10, fill: '#3B82F6' },
+          ],
+        },
+      });
+      const topId = topLayerRes.structuredContent.layer.id;
+      const revBefore = topLayerRes.structuredContent.document.revision;
+      const stagedBefore = pair.serverCtx.stagedStore.list().length;
+
+      // Composite + region query
+      const compRes = await pair.client.callTool({
+        name: 'sample_pixels',
+        arguments: {
+          points: [
+            { x: 5, y: 5 },
+            { x: 25, y: 20 },
+          ],
+        },
+      });
+      assert.ok(!compRes.isError);
+      assert.equal(compRes.structuredContent.scope, 'composite');
+      assert.equal(compRes.structuredContent.samples[0].hex, '#102030');
+      assert.equal(compRes.structuredContent.samples[1].hex, '#E11D48');
+      assert.deepEqual(compRes.structuredContent.samples[1].rgba, [225, 29, 72, 255]);
+      assert.equal(compRes.structuredContent.samples[1].alpha, 1);
+
+      // Single-layer + region bounding box & dominant/average hex
+      const layerRes = await pair.client.callTool({
+        name: 'sample_pixels',
+        arguments: {
+          layerId: topId,
+          points: [
+            { x: 5, y: 5 },
+            { x: 42, y: 20 },
+          ],
+          region: { x: 10, y: 10, w: 50, h: 30 },
+        },
+      });
+      assert.ok(!layerRes.isError);
+      assert.equal(layerRes.structuredContent.scope, 'layer');
+      assert.equal(layerRes.structuredContent.samples[0].alpha, 0);
+      assert.equal(layerRes.structuredContent.samples[1].hex, '#3B82F6');
+      assert.deepEqual(layerRes.structuredContent.region.boundingBox, { x: 20, y: 15, w: 25, h: 10 });
+      assert.equal(layerRes.structuredContent.region.dominantHex, '#E11D48');
+      assert.ok(typeof layerRes.structuredContent.region.averageHex === 'string');
+
+      // Strictly read-only: zero revision bump, zero PNGs staged
+      const metaAfter = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
+        .structuredContent;
+      assert.equal(metaAfter.revision, revBefore);
+      assert.equal(pair.serverCtx.stagedStore.list().length, stagedBefore);
+
+      // Out-of-bounds point fails fast with error
+      const oobRes = await pair.client.callTool({
+        name: 'sample_pixels',
+        arguments: { points: [{ x: 150, y: 10 }] },
+      });
+      assert.equal(oobRes.isError, true);
+    } finally {
+      await pair.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('TB-0118: edit_region(action: "move") moves overlapping same-layer regions cleanly without wiping pixels', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0118-move-'));
+    const pair = await connectPair({ dataDir: tempDir }, {});
+    try {
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { width: 100, height: 100, background: 'transparent', name: 'move-doc' },
+      });
+      const layerId = (await pair.client.callTool({ name: 'get_canvas', arguments: {} }))
+        .structuredContent.layers[0].id;
+      await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          layerId,
+          ops: [
+            { type: 'rect', x: 10, y: 10, width: 20, height: 30, fill: '#EF4444' },
+            { type: 'rect', x: 30, y: 10, width: 20, height: 30, fill: '#10B981' },
+          ],
+        },
+      });
+
+      // Move 40x30 rect from (10,10) to (25,20) — heavily overlaps original (25..50, 20..40)!
+      const moveRes = await pair.client.callTool({
+        name: 'edit_region',
+        arguments: {
+          action: 'move',
+          layerId,
+          region: { x: 10, y: 10, w: 40, h: 30 },
+          destX: 25,
+          destY: 20,
+        },
+      });
+      assert.ok(!moveRes.isError);
+      assert.deepEqual(moveRes.structuredContent.dest, { x: 25, y: 20 });
+
+      const samples = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: {
+            layerId,
+            points: [
+              { x: 12, y: 12 }, // old non-overlapping source -> erased (alpha 0)
+              { x: 30, y: 25 }, // overlapping region: moved left half (red #EF4444) MUST NOT be wiped!
+              { x: 48, y: 25 }, // overlapping region: moved right half (green #10B981) MUST NOT be wiped!
+              { x: 60, y: 45 }, // new non-overlapping destination: moved right half (green #10B981)
+            ],
+          },
+        })
+      ).structuredContent.samples;
+
+      assert.equal(samples[0].alpha, 0, 'original non-overlapping area must be erased');
+      assert.equal(samples[1].hex, '#EF4444', 'overlapping moved left half must remain intact');
+      assert.equal(samples[1].alpha, 1);
+      assert.equal(samples[2].hex, '#10B981', 'overlapping moved right half must remain intact');
+      assert.equal(samples[2].alpha, 1);
+      assert.equal(samples[3].hex, '#10B981', 'non-overlapping destination must contain moved pixels');
+      assert.equal(samples[3].alpha, 1);
+
+      // Single undo restores exact pre-move pixels
+      await pair.client.callTool({ name: 'undo_redo', arguments: { action: 'undo', steps: 1 } });
+      const restored = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: { layerId, points: [{ x: 12, y: 12 }, { x: 60, y: 45 }] },
+        })
+      ).structuredContent.samples;
+      assert.equal(restored[0].hex, '#EF4444');
+      assert.equal(restored[1].alpha, 0);
+    } finally {
+      await pair.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('TB-0118: add_layer (x, y, fit modes including expand_canvas anchored at 0,0) and update_layer(active: true)', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0118-place-'));
+    const dataDir = path.join(tempRoot, 'data');
+    const wsDir = path.join(tempRoot, 'ws');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    const smallPngPath = path.join(wsDir, 'small-20x10.png');
+    const bigPngPath = path.join(wsDir, 'big-160x120.png');
+    fs.writeFileSync(smallPngPath, makeSolidPng(20, 10, 0, 128, 255, 255));
+    fs.writeFileSync(bigPngPath, makeSolidPng(160, 120, 240, 180, 20, 255));
+
+    const pair = await connectPair({ dataDir }, {});
+    try {
+      await pair.client.callTool({
+        name: 'create_canvas',
+        arguments: { workspace: wsDir, width: 100, height: 80, background: 'white', name: 'place-doc' },
+      });
+      const baseLayerId = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: wsDir } })
+      ).structuredContent.layers[0].id;
+      // Draw a red anchor marker at (4, 4, 12x12) on Layer 1 to verify expand_canvas never stretches/shifts it
+      await pair.client.callTool({
+        name: 'draw_shapes',
+        arguments: {
+          workspace: wsDir,
+          layerId: baseLayerId,
+          ops: [{ type: 'rect', x: 4, y: 4, width: 12, height: 12, fill: '#DC2626' }],
+        },
+      });
+
+      // 1. Explicit (x, y) placement with fit="crop"
+      const placedRes = await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: wsDir, name: 'Placed', imagePath: smallPngPath, x: 30, y: 25, fit: 'crop' },
+      });
+      assert.ok(!placedRes.isError);
+      const placedLayerId = placedRes.structuredContent.layer.id;
+      const placedSamples = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: {
+            workspace: wsDir,
+            layerId: placedLayerId,
+            points: [
+              { x: 29, y: 25 },
+              { x: 35, y: 30 },
+              { x: 50, y: 30 },
+            ],
+          },
+        })
+      ).structuredContent.samples;
+      assert.equal(placedSamples[0].alpha, 0);
+      assert.equal(placedSamples[1].hex, '#0080FF');
+      assert.equal(placedSamples[2].alpha, 0);
+
+      // 2. fit="center" centers 20x10 inside 100x80 -> x=40, y=35
+      const centerRes = await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: wsDir, name: 'Centered', imagePath: smallPngPath, fit: 'center' },
+      });
+      assert.ok(!centerRes.isError);
+      assert.deepEqual(centerRes.structuredContent.placement, { x: 40, y: 35, width: 20, height: 10, fit: 'center' });
+
+      // 3. fit="contain" scales 20x10 (2:1 aspect) into 100x80 -> 100x50 centered at (0, 15)
+      const containRes = await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: wsDir, name: 'Contained', imagePath: smallPngPath, fit: 'contain' },
+      });
+      assert.ok(!containRes.isError);
+      assert.deepEqual(containRes.structuredContent.placement, { x: 0, y: 15, width: 100, height: 50, fit: 'contain' });
+
+      // 4. fit="cover" scales 20x10 (2:1 aspect) to cover 100x80 -> 160x80 centered at (-30, 0)
+      const coverRes = await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: wsDir, name: 'Covered', imagePath: smallPngPath, fit: 'cover' },
+      });
+      assert.ok(!coverRes.isError);
+      assert.deepEqual(coverRes.structuredContent.placement, { x: -30, y: 0, width: 160, height: 80, fit: 'cover' });
+
+      // 5. fit="expand_canvas" expands 100x80 -> 160x120 while keeping Layer 1 marker anchored at (4,4,12x12)!
+      const expandRes = await pair.client.callTool({
+        name: 'add_layer',
+        arguments: { workspace: wsDir, name: 'Expanded', imagePath: bigPngPath, fit: 'expand_canvas' },
+      });
+      assert.ok(!expandRes.isError);
+      assert.equal(expandRes.structuredContent.document.width, 160);
+      assert.equal(expandRes.structuredContent.document.height, 120);
+
+      const baseAfterExpand = (
+        await pair.client.callTool({
+          name: 'sample_pixels',
+          arguments: {
+            workspace: wsDir,
+            layerId: baseLayerId,
+            points: [
+              { x: 10, y: 10 }, // red anchor still at (4..15, 4..15)
+              { x: 17, y: 10 }, // NOT stretched past x=16 -> still white background
+              { x: 140, y: 100 }, // expanded area on old layer -> transparent
+            ],
+          },
+        })
+      ).structuredContent.samples;
+      assert.equal(baseAfterExpand[0].hex, '#DC2626');
+      assert.equal(baseAfterExpand[1].hex, '#FFFFFF');
+      assert.equal(baseAfterExpand[2].alpha, 0);
+
+      // Single undo restores canvas back to 100x80!
+      const undoExpand = await pair.client.callTool({
+        name: 'undo_redo',
+        arguments: { workspace: wsDir, action: 'undo', steps: 1 },
+      });
+      assert.equal(undoExpand.structuredContent.document.width, 100);
+      assert.equal(undoExpand.structuredContent.document.height, 80);
+
+      // 6. update_layer(active: true) switches activeLayerId and undo restores previous activeLayerId
+      const prevActiveId = (
+        await pair.client.callTool({ name: 'get_canvas', arguments: { workspace: wsDir } })
+      ).structuredContent.activeLayerId;
+      assert.notEqual(prevActiveId, baseLayerId);
+
+      const activateRes = await pair.client.callTool({
+        name: 'update_layer',
+        arguments: { workspace: wsDir, layerId: baseLayerId, active: true },
+      });
+      assert.ok(!activateRes.isError);
+      assert.equal(activateRes.structuredContent.activeLayerId, baseLayerId);
+      assert.equal(activateRes.structuredContent.document.activeLayerId, baseLayerId);
+
+      const undoActivate = await pair.client.callTool({
+        name: 'undo_redo',
+        arguments: { workspace: wsDir, action: 'undo', steps: 1 },
+      });
+      assert.equal(undoActivate.structuredContent.document.activeLayerId, prevActiveId);
     } finally {
       await pair.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });

@@ -35,6 +35,7 @@ import {
   rasterizeSvg,
   renderShapeOpsOntoLayer,
   resizeRgba,
+  samplePixelsFromRgba,
   transformRgba,
 } from './raster.mjs';
 import { createAppError } from './storage.mjs';
@@ -364,10 +365,29 @@ export class DocumentStore {
     opacity = 1,
     blendMode = 'source-over',
     visible = true,
+    x,
+    y,
+    fit = 'crop',
   } = {}) {
     if (this.layers.length >= MAX_LAYERS) {
       throw createAppError(`Cannot add layer: maximum limit of ${MAX_LAYERS} layers reached.`, 400);
     }
+    const validFits = new Set(['crop', 'center', 'contain', 'cover', 'expand_canvas']);
+    const normFit = typeof fit === 'string' && fit.trim() ? fit.trim().toLowerCase() : 'crop';
+    if (!validFits.has(normFit)) {
+      throw createAppError(
+        `Invalid add_layer fit "${fit}". Expected crop, center, contain, cover, or expand_canvas.`,
+        400
+      );
+    }
+    const hasX = x !== undefined && x !== null;
+    const hasY = y !== undefined && y !== null;
+    const explicitX = hasX ? Math.round(Number(x)) : 0;
+    const explicitY = hasY ? Math.round(Number(y)) : 0;
+    if ((hasX && !Number.isFinite(explicitX)) || (hasY && !Number.isFinite(explicitY))) {
+      throw createAppError('add_layer x and y must be finite numbers.', 400);
+    }
+
     const normBlend = normalizeBlendMode(blendMode);
     const normOpacity = Math.max(0, Math.min(1, Number.isFinite(Number(opacity)) ? Number(opacity) : 1));
     const layerName =
@@ -375,23 +395,89 @@ export class DocumentStore {
         ? name.trim().slice(0, 128)
         : `Layer ${this.layers.length + 1}`;
 
-    const rgba = createSolidRgba(this.width, this.height, 0, 0, 0, 0);
+    let decoded = null;
+    let nextWidth = this.width;
+    let nextHeight = this.height;
+    let placeX = explicitX;
+    let placeY = explicitY;
+    let sourceRgba = null;
+    let sourceW = 0;
+    let sourceH = 0;
+
     if (imageBuffer) {
-      const decoded = await decodeImage(imageBuffer, imageExt, {
+      decoded = await decodeImage(imageBuffer, imageExt, {
         width: this.width,
         height: this.height,
       });
-      const fitted =
-        decoded.width === this.width && decoded.height === this.height
-          ? decoded.rgba
-          : resizeRgba(decoded.rgba, decoded.width, decoded.height, this.width, this.height, {
-              mode: 'crop',
-              anchor: 'top-left',
-            });
-      rgba.set(fitted);
+      const imgW = decoded.width;
+      const imgH = decoded.height;
+
+      if (normFit === 'expand_canvas') {
+        if (hasX || hasY) {
+          placeX = hasX ? explicitX : 0;
+          placeY = hasY ? explicitY : 0;
+          nextWidth = Math.max(this.width, placeX + imgW);
+          nextHeight = Math.max(this.height, placeY + imgH);
+        } else {
+          nextWidth = Math.max(this.width, imgW);
+          nextHeight = Math.max(this.height, imgH);
+          placeX = Math.max(0, Math.round((nextWidth - imgW) / 2));
+          placeY = Math.max(0, Math.round((nextHeight - imgH) / 2));
+        }
+        const validated = validateDims(nextWidth, nextHeight);
+        nextWidth = validated.width;
+        nextHeight = validated.height;
+        sourceRgba = decoded.rgba;
+        sourceW = imgW;
+        sourceH = imgH;
+      } else if (normFit === 'crop') {
+        placeX = hasX ? explicitX : 0;
+        placeY = hasY ? explicitY : 0;
+        sourceRgba = decoded.rgba;
+        sourceW = imgW;
+        sourceH = imgH;
+      } else if (normFit === 'center') {
+        placeX = hasX ? explicitX : Math.round((this.width - imgW) / 2);
+        placeY = hasY ? explicitY : Math.round((this.height - imgH) / 2);
+        sourceRgba = decoded.rgba;
+        sourceW = imgW;
+        sourceH = imgH;
+      } else if (normFit === 'contain' || normFit === 'cover') {
+        const scale =
+          normFit === 'contain'
+            ? Math.min(this.width / imgW, this.height / imgH)
+            : Math.max(this.width / imgW, this.height / imgH);
+        const scaledW = Math.max(1, Math.round(imgW * scale));
+        const scaledH = Math.max(1, Math.round(imgH * scale));
+        sourceRgba =
+          scaledW === imgW && scaledH === imgH
+            ? decoded.rgba
+            : resizeRgba(decoded.rgba, imgW, imgH, scaledW, scaledH, { mode: 'scale' });
+        sourceW = scaledW;
+        sourceH = scaledH;
+        placeX = hasX ? explicitX : Math.round((this.width - scaledW) / 2);
+        placeY = hasY ? explicitY : Math.round((this.height - scaledH) / 2);
+      }
     }
 
     this._pushUndo();
+    if (nextWidth !== this.width || nextHeight !== this.height) {
+      // Keep every existing layer anchored at (0, 0) without stretching
+      for (const existing of this.layers) {
+        existing.rgba = resizeRgba(existing.rgba, this.width, this.height, nextWidth, nextHeight, {
+          mode: 'crop',
+          anchor: 'top-left',
+        });
+      }
+      this.width = nextWidth;
+      this.height = nextHeight;
+    }
+
+    const rgba = createSolidRgba(this.width, this.height, 0, 0, 0, 0);
+    if (sourceRgba) {
+      blitOver(rgba, this.width, this.height, sourceRgba, sourceW, sourceH, placeX, placeY, 1, 'source-over');
+    }
+
     const newLayer = {
       id: makeId('layer'),
       name: layerName,
@@ -412,11 +498,14 @@ export class DocumentStore {
     const doc = this._notify('mcp');
     return {
       layer: doc.layers.find((l) => l.id === newLayer.id),
+      placement: decoded
+        ? { x: placeX, y: placeY, width: sourceW, height: sourceH, fit: normFit }
+        : null,
       document: doc,
     };
   }
 
-  updateLayer({ layerId, name, visible, opacity, blendMode, locked, orderIndex } = {}) {
+  updateLayer({ layerId, name, visible, opacity, blendMode, locked, orderIndex, active } = {}) {
     if (!layerId) {
       throw createAppError('update_layer requires "layerId".', 400);
     }
@@ -451,11 +540,15 @@ export class DocumentStore {
         this.layers.splice(targetIdx, 0, moved);
       }
     }
+    if (active === true) {
+      this.activeLayerId = layer.id;
+    }
 
     this.dirty = true;
     const doc = this._notify('mcp');
     return {
       layer: doc.layers.find((l) => l.id === layer.id),
+      activeLayerId: doc.activeLayerId,
       document: doc,
     };
   }
@@ -733,6 +826,34 @@ export class DocumentStore {
     };
   }
 
+  samplePixels({ points = null, layerId = null, region = null } = {}) {
+    let sourceRgba;
+    let resolvedLayerId = null;
+    if (typeof layerId === 'string' && layerId.trim()) {
+      const idx = this._findLayerIndex(layerId.trim());
+      sourceRgba = this.layers[idx].rgba;
+      resolvedLayerId = this.layers[idx].id;
+    } else {
+      sourceRgba = compositeLayers(this.layers, this.width, this.height).rgba;
+    }
+
+    const { samples, regionSummary } = samplePixelsFromRgba(sourceRgba, this.width, this.height, {
+      points,
+      region,
+    });
+    const out = {
+      width: this.width,
+      height: this.height,
+      scope: resolvedLayerId ? 'layer' : 'composite',
+      layerId: resolvedLayerId,
+      samples,
+    };
+    if (regionSummary) {
+      out.region = regionSummary;
+    }
+    return out;
+  }
+
   editRegion({
     action,
     layerId,
@@ -742,9 +863,9 @@ export class DocumentStore {
     destX,
     destY,
   } = {}) {
-    if (!['erase', 'copy_to_layer', 'cut_to_layer'].includes(action)) {
+    if (!['erase', 'copy_to_layer', 'cut_to_layer', 'move'].includes(action)) {
       throw createAppError(
-        `Invalid edit_region action "${action}". Expected erase, copy_to_layer, or cut_to_layer.`,
+        `Invalid edit_region action "${action}". Expected erase, copy_to_layer, cut_to_layer, or move.`,
         400
       );
     }
@@ -768,6 +889,43 @@ export class DocumentStore {
       return { region: r, layer: doc.layers.find((l) => l.id === srcLayer.id), document: doc };
     }
 
+    if (action === 'move') {
+      this._requireUnlockedLayer(srcLayer);
+      const placeX =
+        destX !== undefined && destX !== null && Number.isFinite(Number(destX))
+          ? Math.round(Number(destX))
+          : r.x;
+      const placeY =
+        destY !== undefined && destY !== null && Number.isFinite(Number(destY))
+          ? Math.round(Number(destY))
+          : r.y;
+      // Copy source rect first, erase source rect second, blit to (placeX, placeY) third
+      // so same-layer overlapping moves never wipe moved pixels.
+      const cropped = cropRgba(srcLayer.rgba, this.width, this.height, r);
+      this._pushUndo();
+      eraseRegionRgba(srcLayer.rgba, this.width, this.height, r);
+      blitOver(
+        srcLayer.rgba,
+        this.width,
+        this.height,
+        cropped.rgba,
+        cropped.width,
+        cropped.height,
+        placeX,
+        placeY,
+        1,
+        'source-over'
+      );
+      this.dirty = true;
+      const doc = this._notify('mcp');
+      return {
+        region: r,
+        dest: { x: placeX, y: placeY },
+        layer: doc.layers.find((l) => l.id === srcLayer.id),
+        document: doc,
+      };
+    }
+
     if (action === 'cut_to_layer') {
       this._requireUnlockedLayer(srcLayer);
     }
@@ -785,8 +943,14 @@ export class DocumentStore {
     }
 
     const cropped = cropRgba(srcLayer.rgba, this.width, this.height, r);
-    const placeX = Number.isFinite(Number(destX)) ? Math.round(Number(destX)) : r.x;
-    const placeY = Number.isFinite(Number(destY)) ? Math.round(Number(destY)) : r.y;
+    const placeX =
+      destX !== undefined && destX !== null && Number.isFinite(Number(destX))
+        ? Math.round(Number(destX))
+        : r.x;
+    const placeY =
+      destY !== undefined && destY !== null && Number.isFinite(Number(destY))
+        ? Math.round(Number(destY))
+        : r.y;
 
     this._pushUndo();
     let dstLayer;
@@ -809,6 +973,10 @@ export class DocumentStore {
       dstLayer = this.layers[dstIdx];
     }
 
+    if (action === 'cut_to_layer') {
+      eraseRegionRgba(srcLayer.rgba, this.width, this.height, r);
+    }
+
     blitOver(
       dstLayer.rgba,
       this.width,
@@ -821,10 +989,6 @@ export class DocumentStore {
       1,
       'source-over'
     );
-
-    if (action === 'cut_to_layer') {
-      eraseRegionRgba(srcLayer.rgba, this.width, this.height, r);
-    }
 
     this.dirty = true;
     const doc = this._notify('mcp');

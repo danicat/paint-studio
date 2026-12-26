@@ -530,19 +530,30 @@ export function transformRgba(
   return dst;
 }
 
-export function scanlineFloodFillRgba(rgba, width, height, startX, startY, fillColor, tolerance = 24) {
+export function scanlineFloodFillRgba(
+  rgba,
+  width,
+  height,
+  startX,
+  startY,
+  fillColor,
+  tolerance = 24,
+  opacity = 1
+) {
   const sx = Math.floor(startX);
   const sy = Math.floor(startY);
   if (sx < 0 || sy < 0 || sx >= width || sy >= height) return false;
 
-  const [fr, fg, fb, fa] = parseCssColor(fillColor);
+  const [fr, fg, fb, fa] = parseCssColor(fillColor, opacity);
+  if (fa <= 0) return false;
+
   const startIdx = (sy * width + sx) * 4;
   const tr = rgba[startIdx];
   const tg = rgba[startIdx + 1];
   const tb = rgba[startIdx + 2];
   const ta = rgba[startIdx + 3];
 
-  if (tr === fr && tg === fg && tb === fb && ta === fa) {
+  if (fa >= 255 && tr === fr && tg === fg && tb === fb && ta === 255) {
     return false;
   }
 
@@ -561,6 +572,8 @@ export function scanlineFloodFillRgba(rgba, width, height, startX, startY, fillC
   const visited = new Uint8Array(width * height);
   const stack = [[sx, sy]];
   let changed = false;
+  const srcA = fa / 255;
+  const invSrcA = 1 - srcA;
 
   while (stack.length > 0) {
     const [cx, cy] = stack.pop();
@@ -575,11 +588,37 @@ export function scanlineFloodFillRgba(rgba, width, height, startX, startY, fillC
       const pIdx = cy * width + x;
       visited[pIdx] = 1;
       const idx = pIdx * 4;
-      rgba[idx] = fr;
-      rgba[idx + 1] = fg;
-      rgba[idx + 2] = fb;
-      rgba[idx + 3] = fa;
-      changed = true;
+
+      if (fa >= 255) {
+        if (rgba[idx] !== fr || rgba[idx + 1] !== fg || rgba[idx + 2] !== fb || rgba[idx + 3] !== 255) {
+          rgba[idx] = fr;
+          rgba[idx + 1] = fg;
+          rgba[idx + 2] = fb;
+          rgba[idx + 3] = 255;
+          changed = true;
+        }
+      } else {
+        const dstA = rgba[idx + 3] / 255;
+        const outA = srcA + dstA * invSrcA;
+        if (outA > 0) {
+          const outR = Math.round((fr * srcA + rgba[idx] * dstA * invSrcA) / outA);
+          const outG = Math.round((fg * srcA + rgba[idx + 1] * dstA * invSrcA) / outA);
+          const outB = Math.round((fb * srcA + rgba[idx + 2] * dstA * invSrcA) / outA);
+          const outAlpha = Math.round(outA * 255);
+          if (
+            rgba[idx] !== outR ||
+            rgba[idx + 1] !== outG ||
+            rgba[idx + 2] !== outB ||
+            rgba[idx + 3] !== outAlpha
+          ) {
+            rgba[idx] = outR;
+            rgba[idx + 1] = outG;
+            rgba[idx + 2] = outB;
+            rgba[idx + 3] = outAlpha;
+            changed = true;
+          }
+        }
+      }
 
       if (cy > 0) {
         const up = (cy - 1) * width + x;
@@ -605,6 +644,359 @@ export function scanlineFloodFillRgba(rgba, width, height, startX, startY, fillC
     }
   }
   return changed;
+}
+
+function normalizeStrokePoints(points, opType) {
+  if (!Array.isArray(points) || points.length === 0) {
+    throw createAppError(`${opType} op requires a non-empty "points" array.`, 400);
+  }
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    const x = Number(pt?.x);
+    const y = Number(pt?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw createAppError(`${opType} op point[${i}] must have finite numeric x and y.`, 400);
+    }
+    out.push({ x, y });
+  }
+  return out;
+}
+
+function stampAntiAliasedCapsule(mask, width, height, x0, y0, x1, y1, radius) {
+  const pad = Math.ceil(radius + 1.5);
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1) - pad));
+  const maxX = Math.min(width - 1, Math.ceil(Math.max(x0, x1) + pad));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1) - pad));
+  const maxY = Math.min(height - 1, Math.ceil(Math.max(y0, y1) + pad));
+  if (minX > maxX || minY > maxY) return;
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const lenSq = dx * dx + dy * dy;
+
+  for (let py = minY; py <= maxY; py++) {
+    const cy = py + 0.5;
+    const rowOff = py * width;
+    for (let px = minX; px <= maxX; px++) {
+      const cx = px + 0.5;
+      let t = 0;
+      if (lenSq > 1e-8) {
+        t = ((cx - x0) * dx + (cy - y0) * dy) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+      const nearX = x0 + t * dx;
+      const nearY = y0 + t * dy;
+      const dist = Math.hypot(cx - nearX, cy - nearY);
+      const cov = radius + 0.5 - dist;
+      if (cov <= 0) continue;
+      const covByte = cov >= 1 ? 255 : Math.round(cov * 255);
+      const idx = rowOff + px;
+      if (covByte > mask[idx]) {
+        mask[idx] = covByte;
+      }
+    }
+  }
+}
+
+function buildRoundStrokeMask(width, height, points, radius, { smoothMidpoint = true } = {}) {
+  const mask = new Uint8Array(width * height);
+  if (points.length === 1) {
+    stampAntiAliasedCapsule(mask, width, height, points[0].x, points[0].y, points[0].x, points[0].y, radius);
+    return mask;
+  }
+  if (!smoothMidpoint || points.length === 2) {
+    for (let i = 0; i < points.length - 1; i++) {
+      stampAntiAliasedCapsule(
+        mask,
+        width,
+        height,
+        points[i].x,
+        points[i].y,
+        points[i + 1].x,
+        points[i + 1].y,
+        radius
+      );
+    }
+    return mask;
+  }
+
+  // Quadratic midpoint smoothing matching BrushTool.ts
+  let curX = points[0].x;
+  let curY = points[0].y;
+  for (let i = 1; i < points.length - 1; i++) {
+    const ctrlX = points[i].x;
+    const ctrlY = points[i].y;
+    const midX = (ctrlX + points[i + 1].x) / 2;
+    const midY = (ctrlY + points[i + 1].y) / 2;
+    const approxLen = Math.hypot(ctrlX - curX, ctrlY - curY) + Math.hypot(midX - ctrlX, midY - ctrlY);
+    const steps = Math.max(2, Math.min(256, Math.ceil(approxLen / 1.5)));
+    let prevX = curX;
+    let prevY = curY;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      const mt = 1 - t;
+      const qx = mt * mt * curX + 2 * mt * t * ctrlX + t * t * midX;
+      const qy = mt * mt * curY + 2 * mt * t * ctrlY + t * t * midY;
+      stampAntiAliasedCapsule(mask, width, height, prevX, prevY, qx, qy, radius);
+      prevX = qx;
+      prevY = qy;
+    }
+    curX = midX;
+    curY = midY;
+  }
+  const last = points[points.length - 1];
+  stampAntiAliasedCapsule(mask, width, height, curX, curY, last.x, last.y, radius);
+  return mask;
+}
+
+function compositeMaskSourceOver(rgba, mask, r, g, b, strokeOpacity) {
+  if (strokeOpacity <= 0) return;
+  for (let p = 0; p < mask.length; p++) {
+    const cov = mask[p];
+    if (cov === 0) continue;
+    const sa = (cov / 255) * strokeOpacity;
+    if (sa <= 0) continue;
+    const idx = p * 4;
+    const da = rgba[idx + 3] / 255;
+    if (sa >= 1 || da <= 0) {
+      rgba[idx] = r;
+      rgba[idx + 1] = g;
+      rgba[idx + 2] = b;
+      rgba[idx + 3] = Math.round(sa * 255);
+      continue;
+    }
+    const invSa = 1 - sa;
+    const outA = sa + da * invSa;
+    if (outA <= 0) continue;
+    rgba[idx] = Math.round((r * sa + rgba[idx] * da * invSa) / outA);
+    rgba[idx + 1] = Math.round((g * sa + rgba[idx + 1] * da * invSa) / outA);
+    rgba[idx + 2] = Math.round((b * sa + rgba[idx + 2] * da * invSa) / outA);
+    rgba[idx + 3] = Math.round(outA * 255);
+  }
+}
+
+export function renderBrushStrokeRgba(rgba, width, height, op) {
+  const points = normalizeStrokePoints(op.points, 'brush');
+  const color = op.color || op.stroke || '#1F2937';
+  const [r, g, b, baseA] = parseCssColor(color, 1);
+  const opAlpha = Number.isFinite(Number(op.opacity)) ? Math.max(0, Math.min(1, Number(op.opacity))) : 1;
+  const strokeOpacity = (baseA / 255) * opAlpha;
+  if (strokeOpacity <= 0) return;
+
+  const rawSize = op.size ?? op.strokeWidth ?? 8;
+  const size = Number.isFinite(Number(rawSize)) && Number(rawSize) > 0 ? Number(rawSize) : 8;
+  const radius = Math.max(0.5, size / 2);
+  const mask = buildRoundStrokeMask(width, height, points, radius, { smoothMidpoint: true });
+  compositeMaskSourceOver(rgba, mask, r, g, b, strokeOpacity);
+}
+
+export function renderPencilStrokeRgba(rgba, width, height, op) {
+  const rawPoints = normalizeStrokePoints(op.points, 'pencil');
+  const color = op.color || op.stroke || '#1F2937';
+  const [r, g, b, baseA] = parseCssColor(color, 1);
+  const opAlpha = Number.isFinite(Number(op.opacity)) ? Math.max(0, Math.min(1, Number(op.opacity))) : 1;
+  const strokeOpacity = (baseA / 255) * opAlpha;
+  if (strokeOpacity <= 0) return;
+
+  const rawSize = op.size ?? op.strokeWidth ?? 1;
+  const size = Math.max(1, Math.round(Number.isFinite(Number(rawSize)) && Number(rawSize) > 0 ? Number(rawSize) : 1));
+  const offset = Math.floor(size / 2);
+  const mask = new Uint8Array(width * height);
+
+  const stampSquare = (cx, cy) => {
+    const x0 = Math.max(0, cx - offset);
+    const y0 = Math.max(0, cy - offset);
+    const x1 = Math.min(width - 1, cx - offset + size - 1);
+    const y1 = Math.min(height - 1, cy - offset + size - 1);
+    for (let y = y0; y <= y1; y++) {
+      const row = y * width;
+      for (let x = x0; x <= x1; x++) {
+        mask[row + x] = 255;
+      }
+    }
+  };
+
+  const snapped = rawPoints.map((p) => ({ x: Math.floor(p.x), y: Math.floor(p.y) }));
+  stampSquare(snapped[0].x, snapped[0].y);
+
+  for (let i = 0; i < snapped.length - 1; i++) {
+    let x0 = snapped[i].x;
+    let y0 = snapped[i].y;
+    const x1 = snapped[i + 1].x;
+    const y1 = snapped[i + 1].y;
+    const dx = Math.abs(x1 - x0);
+    const dy = Math.abs(y1 - y0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sy = y0 < y1 ? 1 : -1;
+    let err = dx - dy;
+
+    while (true) {
+      stampSquare(x0, y0);
+      if (x0 === x1 && y0 === y1) break;
+      const e2 = err * 2;
+      if (e2 > -dy) {
+        err -= dy;
+        x0 += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        y0 += sy;
+      }
+    }
+  }
+
+  compositeMaskSourceOver(rgba, mask, r, g, b, strokeOpacity);
+}
+
+export function renderEraseStrokeRgba(rgba, width, height, op) {
+  const points = normalizeStrokePoints(op.points, 'erase_stroke');
+  const opAlpha = Number.isFinite(Number(op.opacity)) ? Math.max(0, Math.min(1, Number(op.opacity))) : 1;
+  if (opAlpha <= 0) return;
+
+  const rawSize = op.size ?? op.strokeWidth ?? 20;
+  const size = Number.isFinite(Number(rawSize)) && Number(rawSize) > 0 ? Number(rawSize) : 20;
+  const radius = Math.max(0.5, size / 2);
+  const mask = buildRoundStrokeMask(width, height, points, radius, { smoothMidpoint: false });
+
+  for (let p = 0; p < mask.length; p++) {
+    const cov = mask[p];
+    if (cov === 0) continue;
+    const eraseA = (cov / 255) * opAlpha;
+    if (eraseA <= 0) continue;
+    const idx = p * 4;
+    const dstA = rgba[idx + 3];
+    if (dstA === 0) continue;
+    const nextA = Math.round(dstA * (1 - eraseA));
+    if (nextA <= 0) {
+      rgba[idx] = 0;
+      rgba[idx + 1] = 0;
+      rgba[idx + 2] = 0;
+      rgba[idx + 3] = 0;
+    } else {
+      rgba[idx + 3] = nextA;
+    }
+  }
+}
+
+function rgbToHex(r, g, b) {
+  return (
+    '#' +
+    r.toString(16).padStart(2, '0') +
+    g.toString(16).padStart(2, '0') +
+    b.toString(16).padStart(2, '0')
+  ).toUpperCase();
+}
+
+export function samplePixelsFromRgba(rgba, width, height, { points = null, region = null } = {}) {
+  const hasPoints = Array.isArray(points) && points.length > 0;
+  const hasRegion = Boolean(region);
+  if (!hasPoints && !hasRegion) {
+    throw createAppError('sample_pixels requires at least one point in "points" or a "region".', 400);
+  }
+  if (hasPoints && points.length > 32) {
+    throw createAppError('sample_pixels accepts at most 32 points per call.', 400);
+  }
+
+  const samples = [];
+  if (hasPoints) {
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      const rx = Number(pt?.x);
+      const ry = Number(pt?.y);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) {
+        throw createAppError(`Invalid sample point at index ${i}: x and y must be finite numbers.`, 400);
+      }
+      const px = Math.floor(rx);
+      const py = Math.floor(ry);
+      if (px < 0 || py < 0 || px >= width || py >= height) {
+        throw createAppError(
+          `Sample point (${rx}, ${ry}) is outside canvas bounds (${width}x${height}).`,
+          400
+        );
+      }
+      const idx = (py * width + px) * 4;
+      const r = rgba[idx];
+      const g = rgba[idx + 1];
+      const b = rgba[idx + 2];
+      const a = rgba[idx + 3];
+      samples.push({
+        x: px,
+        y: py,
+        hex: rgbToHex(r, g, b),
+        rgba: [r, g, b, a],
+        alpha: a === 0 ? 0 : a === 255 ? 1 : Number((a / 255).toFixed(4)),
+      });
+    }
+  }
+
+  let regionSummary = null;
+  if (hasRegion) {
+    const r = normalizeRegion(region, width, height);
+    let minX = r.x + r.w;
+    let minY = r.y + r.h;
+    let maxX = -1;
+    let maxY = -1;
+    let nonTransparentCount = 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumA = 0;
+    const colorCounts = new Map();
+
+    for (let y = r.y; y < r.y + r.h; y++) {
+      const row = y * width;
+      for (let x = r.x; x < r.x + r.w; x++) {
+        const idx = (row + x) * 4;
+        const a = rgba[idx + 3];
+        if (a === 0) continue;
+        nonTransparentCount++;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        const cr = rgba[idx];
+        const cg = rgba[idx + 1];
+        const cb = rgba[idx + 2];
+        sumR += cr;
+        sumG += cg;
+        sumB += cb;
+        sumA += a;
+        const key = (cr << 16) | (cg << 8) | cb;
+        colorCounts.set(key, (colorCounts.get(key) || 0) + 1);
+      }
+    }
+
+    let dominantHex = null;
+    let dominantCount = 0;
+    for (const [key, count] of colorCounts.entries()) {
+      if (count > dominantCount) {
+        dominantCount = count;
+        dominantHex = rgbToHex((key >> 16) & 255, (key >> 8) & 255, key & 255);
+      }
+    }
+
+    const avgR = nonTransparentCount > 0 ? Math.round(sumR / nonTransparentCount) : null;
+    const avgG = nonTransparentCount > 0 ? Math.round(sumG / nonTransparentCount) : null;
+    const avgB = nonTransparentCount > 0 ? Math.round(sumB / nonTransparentCount) : null;
+    const avgA = nonTransparentCount > 0 ? Math.round(sumA / nonTransparentCount) : null;
+
+    regionSummary = {
+      region: r,
+      totalPixels: r.w * r.h,
+      nonTransparentPixels: nonTransparentCount,
+      boundingBox:
+        nonTransparentCount > 0
+          ? { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+          : null,
+      dominantHex,
+      averageHex: nonTransparentCount > 0 ? rgbToHex(avgR, avgG, avgB) : null,
+      averageRgba: nonTransparentCount > 0 ? [avgR, avgG, avgB, avgA] : null,
+    };
+  }
+
+  return { samples, regionSummary };
 }
 
 const UNSAFE_SVG_PATTERNS = [
@@ -793,8 +1185,18 @@ export async function renderShapeOpsOntoLayer(layerRgba, width, height, ops) {
         Number(op.x ?? 0),
         Number(op.y ?? 0),
         color,
-        typeof op.tolerance === 'number' ? op.tolerance : 24
+        typeof op.tolerance === 'number' ? op.tolerance : 24,
+        typeof op.opacity === 'number' ? op.opacity : 1
       );
+    } else if (op.type === 'brush') {
+      await flushSvgBatch();
+      renderBrushStrokeRgba(layerRgba, width, height, op);
+    } else if (op.type === 'pencil') {
+      await flushSvgBatch();
+      renderPencilStrokeRgba(layerRgba, width, height, op);
+    } else if (op.type === 'erase_stroke') {
+      await flushSvgBatch();
+      renderEraseStrokeRgba(layerRgba, width, height, op);
     } else {
       svgBatch.push(shapeOpToSvgElement(op));
     }

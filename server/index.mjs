@@ -1200,9 +1200,14 @@ export async function createPaintStudioMcpServer(options = {}) {
   );
 
   // =========================================================================
-  // Phase 2 Model-Visible Host Agent Tool Surface (16 additional tools -> 17 total)
+  // Phase 2 Model-Visible Host Agent Tool Surface (17 additional tools -> 18 total)
   // Headless-first on canonical DocumentStore + live bidirectional side-pane sync
   // =========================================================================
+
+  const pointSchema = z.object({
+    x: z.number(),
+    y: z.number(),
+  });
 
   const regionSchema = z.object({
     x: z.number(),
@@ -1592,13 +1597,16 @@ export async function createPaintStudioMcpServer(options = {}) {
     {
       title: 'Add Layer',
       description:
-        'Add a blank layer or load an image from imagePath or stagedId into a new layer as one atomic undo step.',
+        'Add a blank layer or load an image from imagePath or stagedId into a new layer with optional (x, y) placement and fit mode (crop, center, contain, cover, expand_canvas) as one atomic undo step.',
       inputSchema: z.object({
         workspace: optionalWorkspaceSchema,
         name: z.string().max(128).optional(),
         index: z.number().int().min(0).optional(),
         imagePath: z.string().optional(),
         stagedId: z.string().optional(),
+        x: z.number().optional(),
+        y: z.number().optional(),
+        fit: z.enum(['crop', 'center', 'contain', 'cover', 'expand_canvas']).optional(),
         opacity: z.number().min(0).max(1).optional(),
         blendMode: z.string().optional(),
         visible: z.boolean().optional(),
@@ -1630,6 +1638,9 @@ export async function createPaintStudioMcpServer(options = {}) {
           index: args.index,
           imageBuffer,
           imageExt,
+          x: args.x,
+          y: args.y,
+          fit: args.fit,
           opacity: args.opacity ?? 1,
           blendMode: args.blendMode ?? 'source-over',
           visible: args.visible ?? true,
@@ -1659,7 +1670,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     {
       title: 'Update Layer Properties',
       description:
-        'Rename, toggle visibility/lock, adjust opacity or blendMode, or reorder an existing layer as one atomic undo step.',
+        'Rename, toggle visibility/lock, adjust opacity or blendMode, reorder, or set active=true on an existing layer as one atomic undo step.',
       inputSchema: z.object({
         workspace: optionalWorkspaceSchema,
         layerId: z.string().min(1),
@@ -1669,6 +1680,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         blendMode: z.string().optional(),
         locked: z.boolean().optional(),
         orderIndex: z.number().int().min(0).optional(),
+        active: z.boolean().optional(),
       }),
     },
     async (args) => {
@@ -1888,14 +1900,39 @@ export async function createPaintStudioMcpServer(options = {}) {
       tolerance: z.number().min(0).max(255).optional(),
       opacity: z.number().min(0).max(1).optional(),
     }),
+    z.object({
+      type: z.literal('brush'),
+      points: z.array(pointSchema).min(1),
+      color: z.string().optional(),
+      stroke: z.string().optional(),
+      size: z.number().positive().optional(),
+      strokeWidth: z.number().positive().optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('pencil'),
+      points: z.array(pointSchema).min(1),
+      color: z.string().optional(),
+      stroke: z.string().optional(),
+      size: z.number().positive().optional(),
+      strokeWidth: z.number().positive().optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
+    z.object({
+      type: z.literal('erase_stroke'),
+      points: z.array(pointSchema).min(1),
+      size: z.number().positive().optional(),
+      strokeWidth: z.number().positive().optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }),
   ]);
 
   mcpServer.registerTool(
     'draw_shapes',
     {
-      title: 'Draw Batched Shapes, Text & Flood Fills',
+      title: 'Draw Batched Shapes, Strokes, Text & Flood Fills',
       description:
-        'Render a batched list of vector shapes (rect, ellipse, line, arrow, text) and scanline flood fills onto a target or new layer as one atomic undo step.',
+        'Render a batched list of vector shapes (rect, ellipse, line, arrow, text), pure-JS strokes (brush, pencil, erase_stroke), and opacity-aware scanline flood fills onto a target or new layer as one atomic undo step.',
       inputSchema: z.object({
         workspace: optionalWorkspaceSchema,
         ops: z.array(shapeOpSchema).min(1),
@@ -1932,10 +1969,10 @@ export async function createPaintStudioMcpServer(options = {}) {
     {
       title: 'Edit Rectangular Layer Region',
       description:
-        'Erase a rectangular region on layerId, or copy/cut that region onto a target or new layer at optional (destX, destY) as one atomic undo step.',
+        'Erase a rectangular region on layerId, move it in place on the same layer (action: "move", safe for overlapping regions), or copy/cut it onto a target or new layer at optional (destX, destY) as one atomic undo step.',
       inputSchema: z.object({
         workspace: optionalWorkspaceSchema,
-        action: z.enum(['erase', 'copy_to_layer', 'cut_to_layer']),
+        action: z.enum(['erase', 'copy_to_layer', 'cut_to_layer', 'move']),
         layerId: z.string().min(1),
         region: regionSchema,
         targetLayerId: z.string().optional(),
@@ -2180,6 +2217,58 @@ export async function createPaintStudioMcpServer(options = {}) {
         return {
           isError: true,
           content: [{ type: 'text', text: err?.message || 'Failed to update settings.' }],
+        };
+      }
+    }
+  );
+
+  // Tool 18: sample_pixels (read-only color/alpha/region inspection)
+  mcpServer.registerTool(
+    'sample_pixels',
+    {
+      title: 'Sample Canvas or Layer Pixels',
+      description:
+        'Read-only pixel sampling on the composite canvas (or a specific layerId). Accepts 1 to 32 points [{ x, y }] returning { x, y, hex, rgba, alpha } per point, and/or an optional region { x, y, w, h } returning non-transparent bounding box and dominant/average hex without exporting PNG files.',
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+      },
+      inputSchema: z.object({
+        workspace: optionalWorkspaceSchema,
+        points: z.array(pointSchema).min(1).max(32).optional(),
+        layerId: z.string().min(1).optional(),
+        region: regionSchema.optional(),
+      }),
+    },
+    async (args = {}) => {
+      try {
+        const { store } = resolveScopedDocument(args.workspace);
+        const result = store.samplePixels({
+          points: args.points ?? null,
+          layerId: args.layerId ?? null,
+          region: args.region ?? null,
+        });
+        const sampleSummary =
+          result.samples.length > 0
+            ? result.samples.map((s) => `(${s.x},${s.y})=${s.hex} a=${s.alpha}`).join(', ')
+            : 'no point samples';
+        const regionText = result.region
+          ? ` | region dominant=${result.region.dominantHex ?? 'transparent'} avg=${result.region.averageHex ?? 'transparent'}`
+          : '';
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Sampled ${result.scope}${result.layerId ? ` (${result.layerId})` : ''}: ${sampleSummary}${regionText}.`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logger.error('sample_pixels failed', err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to sample pixels.' }],
         };
       }
     }

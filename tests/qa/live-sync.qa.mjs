@@ -223,7 +223,24 @@ window.addEventListener('message', (event) => {
       assert.ok(syncedDoc, 'Expected human layer + stroke in side pane to sync back to server DocumentStore');
       assert.equal(syncedDoc.layers.length, 3);
 
-      // 3. Agent calls undo_redo({ action: 'undo' }) -> side pane reflects undo LIVE!
+      // 3. Agent calls update_layer({ active: true }) -> open Layer Panel highlights the chosen layer LIVE!
+      const baseLayerId = syncedDoc.layers[0].id;
+      await appFrame.locator('#layers-toggle-btn').click();
+      await pair.client.callTool({
+        name: 'update_layer',
+        arguments: { workspace: workspaceDir, layerId: baseLayerId, active: true },
+      });
+      await appFrame.waitForFunction(
+        () => {
+          const activeRow = document.querySelector('.layer-item.active');
+          return Boolean(activeRow && activeRow.textContent?.includes('Layer 1'));
+        },
+        undefined,
+        { timeout: 5000 }
+      );
+      await appFrame.locator('#layers-toggle-btn').click();
+
+      // 4. Agent calls undo_redo({ action: 'undo' }) -> side pane reflects undo LIVE!
       await pair.client.callTool({
         name: 'undo_redo',
         arguments: { workspace: workspaceDir, action: 'undo', steps: 1 },
