@@ -412,7 +412,7 @@ export class GeminiService {
     const auth = settings?.auth;
     if (!auth?.configured) {
       throw new Error(
-        'AI refinement is not configured. Open Configure AI support in Paint Studio (Settings -> AI Authentication) to set up Google Cloud ADC or a Gemini API key.'
+        'App AI is not configured. Open Configure App AI in Settings (⌘,) to set up Google Cloud ADC or a Gemini API key.'
       );
     }
 
@@ -428,7 +428,7 @@ export class GeminiService {
       const apiKey = String(values?.GEMINI_API_KEY || values?.GOOGLE_API_KEY || '').trim();
       if (!apiKey) {
         throw new Error(
-          'AI refinement is not configured: missing GEMINI_API_KEY in credentials file. Open Configure AI support in Paint Studio.'
+          'App AI is not configured: GEMINI_API_KEY is missing from your credentials file. Open Configure App AI in Settings (⌘,) to add your key.'
         );
       }
       return new GoogleGenAI({
@@ -524,7 +524,7 @@ export class GeminiService {
     const { values, settings } = this._loadFromDotEnv();
     if (!this.modelProbe && !this.client && !settings.auth.configured) {
       throw new Error(
-        'App AI is not configured. Open Configure AI support in Settings (⌘,) before testing a model.'
+        'App AI is not configured. Open Configure App AI in Settings (⌘,) before testing a model.'
       );
     }
 

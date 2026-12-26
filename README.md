@@ -27,9 +27,9 @@ For project-only use, place the folder at `.agents/plugins/paint-studio` in your
 ### Launch in a conversation
 
 1. Open **Customizations** in the left sidebar (or run `/plugin` in chat) and make sure **Paint Studio** is enabled.
-2. Click **+** in the side pane and choose **Paint Studio**, or ask your agent to open it with `open_paint_studio` (passing `workspace` and an optional `target` file path). If you open Paint Studio directly from the side pane, click **Connect Workspace** to bind it to your conversation's active repository or Git worktree.
-3. On first launch, complete the **Configure AI support** screen to connect Google Cloud ADC or a Gemini API key.
-4. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG or marquee selection with your coding agent.
+2. Click **+** in the side pane and choose **Paint Studio**, or ask **Host AI** to open it with `open_paint_studio` (passing `workspace` and an optional `target` file path). When opened unbound, Paint Studio opens directly into a blank canvas and you can click **Bind to Workspace** anytime to bind it to your conversation's active repository or Git worktree.
+3. App AI is configured lazily: click **Gemini Refine** (`R`) or open **Settings (`⌘,`) -> App AI Authentication -> Configure App AI** to connect Google Cloud ADC or a Gemini API key.
+4. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG, marquee selection, or selected layers with **Host AI**.
 
 Paint Studio ships with zero bundled skills and no `/paint-studio` slash launcher. The `open_paint_studio` tool lives directly on the MCP server.
 
@@ -40,9 +40,9 @@ Paint Studio ships with zero bundled skills and no `/paint-studio` slash launche
 Paint Studio uses a four-zone layout built to fit narrow side panes (`380px` to `500px`) without horizontal clipping:
 
 1. **Top bar**: Pastel app logo, active filename, and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Layers, Save (`⌘S`), Fullscreen (when supported by the host), and Settings (`⌘,`).
-2. **Tool strip**: Responsive tool size, opacity, quick color swatches (wrapping or horizontally scrollable via Settings), contextual selection actions, and a toggle (`R`) for the collapsible **Gemini Refine** (App AI) strip.
-3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save** inside the bound workspace.
-4. **Agent Dock**: Bottom bar dedicated to the coding agent. It shows a live `Canvas` PNG thumbnail chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send a plain-text envelope (`File:`, `Resource:`, `Target:`) right away without clearing attached items.
+2. **Tool strip**: Responsive tool size, opacity, quick color swatches (wrapping or horizontally scrollable via Settings), contextual selection actions, and a toggle (`R`) for the collapsible **Gemini Refine** (**App AI**) strip with style presets, **Strict / Balanced / Creative** faithfulness, **Cancel**, and inline **Accept / Reject** preview.
+3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save** inside the bound workspace (or `$HOME` when unbound).
+4. **Agent Dock**: Bottom bar dedicated to **Host AI**. It shows a live `Canvas` PNG thumbnail chip, a `Layers` picker chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue passive reference context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send an actionable plain-text request right away without clearing attached items.
 
 ---
 
@@ -52,22 +52,22 @@ Paint Studio keeps credentials outside the browser iframe and binds each tab to 
 
 | Area | Stored in | What it controls |
 | :--- | :--- | :--- |
-| **AI Authentication** | `${PLUGIN_DATA}/.env` (`0600`) | Gemini backend (`Enterprise / ADC` or `API Key`), GCP project, location, and optional `MODEL` override. Managed through **Configure AI support** or the `setup auth` CLI. |
+| **App AI Authentication** | `${PLUGIN_DATA}/.env` (private owner-only file) | Gemini backend (`Enterprise / ADC` or `API Key`), GCP project, location, and optional `MODEL` override. Managed through **Configure App AI** or the `setup auth` CLI. |
 | **Workspace binding** | Active conversation (`open_paint_studio`) | Scopes file browsing and saving strictly to the bound repository or linked Git worktree (`workspace` and optional `target`). Closing the side pane opens a clean blank canvas next time. |
 | **General Settings** | `${PLUGIN_DATA}/settings.json` | Theme (`System`, `Light`, `Dark`), toolbar layout, default new canvas size, App AI model (`refineModel`), brush size, opacity, foreground and background colors, and recent files. |
 
-### Connect Workspace handshake
+### Bind to Workspace handshake
 
-Paint Studio opens directly onto a ready-to-draw `800×600` white canvas so drawing, `$HOME` open/save via the local MCP server, Gemini Refine (App AI), and **Attach** / **Send** (Host AI) work immediately without binding a project workspace. When you want to save or open directly inside a repository, click the **Bind to Workspace** link button in the top bar to send a bind request to Host AI (`open_paint_studio` with `workspace` and `bind_token`).
+Paint Studio opens directly onto a ready-to-draw `800×600` white canvas so drawing, `$HOME` open/save via the local MCP server, Gemini Refine (**App AI**), and **Attach** / **Send** (**Host AI**) work immediately without binding a project workspace. When you want to save or open directly inside a repository, click the **Bind to Workspace** link button in the top bar to send a bind request to **Host AI** (`open_paint_studio` with `workspace` and `bind_token`).
 
 ### Gemini image refinement auth
 
-Local refinement calls Nano Banana 2 Lite (`gemini-3.1-flash-lite-image`) using credentials from `${PLUGIN_DATA}/.env` (mode `0600`). Set `MODEL` in `.env` to override the model name.
+Local refinement calls `gemini-nano-banana-3` by default using credentials from `${PLUGIN_DATA}/.env`. Set `refineModel` in Settings (`⌘,`) or `MODEL` in `.env` to override the model name.
 
-* **First launch:** Paint Studio opens the two-tab **Configure AI support** screen whenever credentials are missing:
+* **Lazy on-demand setup:** Paint Studio opens the two-tab **Configure App AI** screen when you trigger **Gemini Refine** without credentials:
   * **Enterprise / ADC:** Enter your Google Cloud Project ID and Location (default `global`), click **Save**, run **Test** to verify access, then click **Continue**.
   * **API Key:** Copy the `${PLUGIN_DATA}/.env` path, add `GOOGLE_GENAI_USE_ENTERPRISE=false` and `GEMINI_API_KEY=<your-key>` locally (keys are never entered in the UI or chat), click **Refresh**, then click **Continue**.
-* **Update anytime:** Open **Settings (`⌘,`) -> AI Authentication -> Configure AI support**.
+* **Update anytime:** Open **Settings (`⌘,`) -> App AI Authentication -> Configure App AI**.
 
 ### Cross-platform CLI (`setup auth`)
 
@@ -80,14 +80,14 @@ node dist/server.mjs setup auth --path
 # Check status without printing secrets (exits 0 when configured, 1 otherwise)
 node dist/server.mjs setup auth --check
 
-# Create a mode-0600 .env template if missing
+# Create a private .env template if missing
 node dist/server.mjs setup auth --init
 
 # Configure Google Cloud ADC (Enterprise)
 node dist/server.mjs setup auth --enterprise your-gcp-project-id --location global
 ```
 
-To use a Gemini API key, edit `${PLUGIN_DATA}/.env` directly using the path and 2-line snippet shown in **Configure AI support -> API Key**.
+To use a Gemini API key, edit `${PLUGIN_DATA}/.env` directly using the path and 2-line snippet shown in **Configure App AI -> API Key**.
 
 ---
 

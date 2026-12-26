@@ -50,6 +50,7 @@ import { loadBlobOrFileIntoEngine } from './utils/imageIO.ts';
 import { parsePsd, serializePsd } from './utils/psd.ts';
 import {
   FileOpenError,
+  LoopbackFetchError,
   callAppGetSettings,
   callConfigureEnterpriseAuth,
   callGetState,
@@ -210,6 +211,8 @@ async function initStudio(): Promise<void> {
     let syncedSettingsRevision = 0;
     let liveSyncAbort: AbortController | null = null;
     let liveSyncAvailable = false;
+    let syncNoticeVisible = false;
+    let triggerAcceptedRefineSave: (() => void) | null = null;
 
     let workspaceBindControlRef: WorkspaceBindControlHandle<PaintStudioOpenPayload> | null = null;
 
@@ -382,6 +385,9 @@ async function initStudio(): Promise<void> {
             propertyBar?.setAiRefineExpanded(open);
           },
           ensureAiConfigured: ensureAiConfiguredForRefine,
+          onAccepted: () => {
+            triggerAcceptedRefineSave?.();
+          },
         })
       : null;
 
@@ -644,6 +650,33 @@ async function initStudio(): Promise<void> {
       }
     };
 
+    const clearLiveSyncNotice = () => {
+      if (!syncNoticeVisible) return;
+      syncNoticeVisible = false;
+      workspaceBindControl.hideNotice();
+    };
+
+    const showLiveSyncReconnectNotice = (reason: string, onRetry: () => void) => {
+      syncNoticeVisible = true;
+      workspaceBindControl.showNotice({
+        tone: 'warning',
+        message: reason,
+        actions: [
+          {
+            label: 'Retry',
+            onClick: () => {
+              clearLiveSyncNotice();
+              onRetry();
+            },
+          },
+        ],
+        dismissible: true,
+        onDismiss: () => {
+          syncNoticeVisible = false;
+        },
+      });
+    };
+
     const syncLocalCanvasNow = async (): Promise<void> => {
       if (
         !connected ||
@@ -667,6 +700,7 @@ async function initStudio(): Promise<void> {
       if (res.revision > syncedRevision) {
         syncedRevision = res.revision;
       }
+      clearLiveSyncNotice();
     };
 
     const scheduleDocSyncToServer = () => {
@@ -675,8 +709,37 @@ async function initStudio(): Promise<void> {
       if (docSyncTimer) clearTimeout(docSyncTimer);
       docSyncTimer = setTimeout(() => {
         docSyncTimer = null;
-        void syncLocalCanvasNow().catch(() => {});
+        void syncLocalCanvasNow().catch((err: unknown) => {
+          console.warn('[Paint Studio] Failed to sync canvas to server:', err);
+          docSyncDirty = true;
+          showLiveSyncReconnectNotice(
+            'Live canvas sync paused. Your local canvas is safe — select Retry to reconnect.',
+            () => {
+              void syncLocalCanvasNow().catch((retryErr: unknown) => {
+                console.warn('[Paint Studio] Canvas sync retry failed:', retryErr);
+                docSyncDirty = true;
+                showLiveSyncReconnectNotice(
+                  formatErrorMessage(
+                    retryErr,
+                    'Still unable to sync with Paint Studio server. Reload Paint Studio if this persists.'
+                  ),
+                  () => scheduleDocSyncToServer()
+                );
+              });
+            }
+          );
+        });
       }, 200);
+    };
+
+    triggerAcceptedRefineSave = () => {
+      userHasEdited = true;
+      if (connected && !restoringDraft) {
+        void persistDraftNow().catch((err: unknown) => {
+          console.warn('[Paint Studio] Failed to save accepted refinement draft:', err);
+        });
+        scheduleDocSyncToServer();
+      }
     };
 
     const startLiveDocSyncLoop = () => {
@@ -684,6 +747,7 @@ async function initStudio(): Promise<void> {
       liveSyncAbort = new AbortController();
       const signal = liveSyncAbort.signal;
       void (async () => {
+        let consecutiveFailures = 0;
         while (!signal.aborted && connected && liveSyncAvailable) {
           try {
             const res = await waitForCanonicalDocumentChange(
@@ -693,6 +757,8 @@ async function initStudio(): Promise<void> {
               syncedSettingsRevision
             );
             if (signal.aborted) break;
+            consecutiveFailures = 0;
+            clearLiveSyncNotice();
             if (res.settingsChanged && res.preferencesState) {
               syncedSettingsRevision =
                 typeof res.settingsRevision === 'number'
@@ -714,9 +780,29 @@ async function initStudio(): Promise<void> {
                 await applyRemoteDocumentSnapshot(true, false);
               }
             }
-          } catch {
-            // Stop cleanly on abort or when mock host does not implement /api/doc/*
-            break;
+          } catch (err: unknown) {
+            if (signal.aborted) break;
+            const isMockMissingEndpoint =
+              err instanceof LoopbackFetchError && err.status === 404;
+            if (isMockMissingEndpoint) {
+              liveSyncAvailable = false;
+              break;
+            }
+            consecutiveFailures += 1;
+            console.warn('[Paint Studio] Live sync interrupted:', err);
+            if (consecutiveFailures >= 2) {
+              if (liveSyncAbort?.signal === signal) {
+                liveSyncAbort = null;
+              }
+              showLiveSyncReconnectNotice(
+                'Live sync disconnected. Select Retry to resume updates from Host AI.',
+                () => {
+                  startLiveDocSyncLoop();
+                }
+              );
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1500));
           }
         }
       })();
@@ -733,19 +819,25 @@ async function initStudio(): Promise<void> {
         docSyncTimer = null;
       }
       if (docSyncDirty) {
-        await syncLocalCanvasNow().catch(() => {});
+        await syncLocalCanvasNow().catch((err: unknown) => {
+          console.warn('[Paint Studio] Teardown canvas sync skipped:', err);
+        });
       }
       if (draftSaveTimer) {
         clearTimeout(draftSaveTimer);
         draftSaveTimer = null;
       }
       if (draftSaveDirty && userHasEdited) {
-        await persistDraftNow().catch(() => {});
+        await persistDraftNow().catch((err: unknown) => {
+          console.warn('[Paint Studio] Teardown draft save skipped:', err);
+        });
       }
       if (prefTimer) {
         clearTimeout(prefTimer);
         prefTimer = null;
-        await persistPreferencesNow().catch(() => {});
+        await persistPreferencesNow().catch((err: unknown) => {
+          console.warn('[Paint Studio] Teardown preferences save skipped:', err);
+        });
       }
     };
 
@@ -989,7 +1081,7 @@ async function initStudio(): Promise<void> {
         }
         const structured = result.structuredContent as unknown as PaintStudioOpenPayload | undefined;
         if (structured) {
-          // Never auto-close Configure AI support while it is open; queue until Continue
+          // Never auto-close Configure App AI while it is open; queue until Continue
           if (!startupReady || authController.getSnapshot().authSetupOpen) {
             pendingToolResultPayload = structured;
           } else {
@@ -1005,6 +1097,7 @@ async function initStudio(): Promise<void> {
       onHostContextChanged: (ctx) => {
         header.syncHostContext(ctx);
         agentDock?.syncCapabilities();
+        NotificationManager.syncToastBottomOffset();
         const canSend = Boolean(getHostCapabilities()?.message);
         workspaceBindControl.setCanSendMessage(canSend);
         if (ctx.displayMode !== undefined) {
@@ -1020,6 +1113,7 @@ async function initStudio(): Promise<void> {
       startupReady = true;
       header.syncHostContext(null);
       agentDock.syncCapabilities();
+      NotificationManager.syncToastBottomOffset();
       workspaceBindControl.setCanSendMessage(false);
       header.refreshWorkspaceHeader();
       return;
@@ -1028,6 +1122,7 @@ async function initStudio(): Promise<void> {
     connected = true;
     header.syncHostContext(getHostContext());
     agentDock.syncCapabilities();
+    NotificationManager.syncToastBottomOffset();
     const initialCanSend = Boolean(getHostCapabilities()?.message);
     workspaceBindControl.setCanSendMessage(initialCanSend);
 

@@ -297,7 +297,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       assert.ok(refineTool, 'paint_studio_refine_image must be registered');
       assert.deepEqual(
         Object.keys(refineTool.inputSchema?.properties || {}).sort(),
-        ['model', 'preset', 'prompt', 'stagedId', 'workspace'],
+        ['faithfulness', 'model', 'preset', 'prompt', 'stagedId', 'workspace'],
         'paint_studio_refine_image must expose ONLY canonical properties (no stylePreset)'
       );
       const entrypoints = openTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];

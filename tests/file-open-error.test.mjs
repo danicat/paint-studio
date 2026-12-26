@@ -348,4 +348,35 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     assert.equal(blankCount, 2);
     assert.equal(dom.documentMock.getElementById('file-not-found-overlay'), null);
   });
+
+  test('NotificationManager.fatal collapses technical stack details inside <details> by default', () => {
+    const boom = new Error('Canvas WebGL context lost');
+    boom.stack = 'Error: Canvas WebGL context lost\n    at renderFrame (src/engine/CanvasEngine.ts:42:9)';
+    NotificationManager.fatal('Studio Stopped', boom, 'Canvas render');
+
+    const overlay = dom.documentMock.getElementById('fatal-error-overlay');
+    assert.ok(overlay, 'Expected #fatal-error-overlay to be mounted');
+
+    const detailsEl = overlay.children.find((c) => c.tagName === 'DETAILS');
+    assert.ok(detailsEl, 'Fatal technical details must be wrapped in a <details> element');
+    assert.notEqual(detailsEl.getAttribute('open'), '', 'Fatal <details> must be collapsed by default');
+
+    const summaryEl = detailsEl.children.find((c) => c.tagName === 'SUMMARY');
+    assert.ok(summaryEl, 'Fatal <details> must have a <summary>');
+    assert.match(summaryEl.textContent, /Technical details/i);
+
+    const preEl = detailsEl.children.find((c) => c.tagName === 'PRE');
+    assert.ok(preEl, 'Stack trace <pre> must live inside <details>');
+    assert.match(preEl.textContent, /Canvas WebGL context lost/);
+
+    // No raw <pre> directly on the top-level overlay outside <details>
+    assert.equal(
+      overlay.children.some((c) => c.tagName === 'PRE'),
+      false,
+      'Raw stack trace <pre> must not be rendered outside collapsible <details>'
+    );
+
+    dom.windowMock.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+    assert.equal(dom.documentMock.getElementById('fatal-error-overlay'), null);
+  });
 });

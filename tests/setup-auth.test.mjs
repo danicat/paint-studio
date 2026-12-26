@@ -57,6 +57,15 @@ describe('setup auth CLI (runSetupAuthCli)', () => {
       assert.equal(stdout.toString().trim(), resolveEnvPath(tempDir));
       assert.equal(stderr.toString(), '');
       assert.equal(fs.existsSync(resolveEnvPath(tempDir)), false);
+
+      const helpOut = createCaptureStream();
+      const helpCode = await runSetupAuthCli(['--help'], {
+        stdout: helpOut,
+        stderr: createCaptureStream(),
+        env: {},
+      });
+      assert.equal(helpCode, 0);
+      assert.equal(/mode 0600|0600/i.test(helpOut.toString()), false, '--help must not leak mode 0600 plumbing');
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

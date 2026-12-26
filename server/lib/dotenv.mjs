@@ -32,7 +32,7 @@ const MANAGED_AUTH_ENV_SET = new Set(MANAGED_AUTH_ENV_VARS);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ENV_KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 
-const DEFAULT_DOTENV_TEMPLATE = `# Paint Studio AI credentials (file permissions: 0600)
+const DEFAULT_DOTENV_TEMPLATE = `# Paint Studio App AI credentials (owner-only permissions)
 #
 # Option 1: Gemini Developer API key
 # GOOGLE_GENAI_USE_ENTERPRISE=false

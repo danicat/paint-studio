@@ -203,7 +203,9 @@ export class CanvasDrawer {
       const active = engine.getActiveLayer();
       if (!active) return;
       if (active.locked) {
-        NotificationManager.info(`Layer "${active.name}" is locked.`);
+        NotificationManager.info(
+          `Layer "${active.name}" is locked. Unlock it in the Layers panel before clearing it.`
+        );
         return;
       }
       active.clear();

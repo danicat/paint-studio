@@ -134,8 +134,26 @@ const NOTIFICATION_OVERLAY_SHADOW_CSS = `
   font-weight: 600;
   margin-bottom: 10px;
 }
-.fatal-error-pre {
+.fatal-error-details {
+  width: min(560px, 92%);
   margin: 0 0 14px;
+  text-align: left;
+}
+.fatal-error-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text-secondary, #475569);
+  user-select: none;
+  padding: 4px 2px;
+}
+.fatal-error-summary:focus-visible {
+  outline: 2px solid var(--ui-accent, #4f46e5);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.fatal-error-pre {
+  margin: 6px 0 0;
   background: var(--ui-surface-container, var(--ui-surface, #f4f6f9));
   border: 1px solid var(--ui-danger-border, #fecaca);
   color: var(--ui-danger, #b91c1c);
@@ -143,7 +161,6 @@ const NOTIFICATION_OVERLAY_SHADOW_CSS = `
   border-radius: 8px;
   font-family: var(--ui-font-mono, ui-monospace, monospace);
   font-size: 11px;
-  max-width: min(560px, 92%);
   max-height: 180px;
   overflow: auto;
   text-align: left;
@@ -218,18 +235,66 @@ export interface FileNotFoundOptions {
 export class NotificationManager {
   private static toastRegion: ToastRegionHandle | null = null;
   private static toastRegionDoc: Document | null = null;
+  private static dockObserver: ResizeObserver | null = null;
+
+  private static computeAgentDockClearancePx(): number {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') {
+      return 0;
+    }
+    const dock = document.getElementById('agent-dock');
+    if (!dock || dock.hidden) {
+      return 0;
+    }
+    if (typeof dock.getBoundingClientRect !== 'function') {
+      return 0;
+    }
+    const rect = dock.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.height) || rect.height <= 0) {
+      return 0;
+    }
+    return Math.ceil(rect.height) + 8;
+  }
+
+  public static syncToastBottomOffset(): void {
+    if (!this.toastRegion) return;
+    this.toastRegion.setBottomOffset(this.computeAgentDockClearancePx());
+  }
+
+  private static observeAgentDock(): void {
+    this.dockObserver?.disconnect();
+    this.dockObserver = null;
+    if (typeof ResizeObserver !== 'function' || typeof document === 'undefined') {
+      return;
+    }
+    const dock = document.getElementById?.('agent-dock');
+    if (!dock) return;
+    try {
+      const observer = new ResizeObserver(() => {
+        this.syncToastBottomOffset();
+      });
+      observer.observe(dock);
+      this.dockObserver = observer;
+    } catch {
+      // Non-DOM mock element in unit tests
+    }
+  }
 
   private static getToastRegion(): ToastRegionHandle | null {
     if (typeof document === 'undefined' || typeof document.createElementNS !== 'function') {
       return null;
     }
     if (!this.toastRegion || this.toastRegionDoc !== document) {
+      this.dockObserver?.disconnect();
+      this.dockObserver = null;
       this.toastRegion?.destroy();
       this.toastRegion = createToastRegion({
         document,
         ariaLabel: 'Notifications',
+        bottomOffsetPx: this.computeAgentDockClearancePx(),
+        maxVisible: 3,
       });
       this.toastRegionDoc = document;
+      this.observeAgentDock();
     }
     return this.toastRegion;
   }
@@ -243,6 +308,7 @@ export class NotificationManager {
     const tone: ToastTone = type === 'error' ? 'danger' : type;
     const region = this.getToastRegion();
     if (region) {
+      region.setBottomOffset(this.computeAgentDockClearancePx());
       region.show({
         tone,
         title: detail ? message : undefined,
@@ -390,7 +456,8 @@ export class NotificationManager {
 
     const descEl = document.createElement('p');
     descEl.className = 'fatal-error-desc';
-    descEl.textContent = 'Paint Studio stopped to protect your work.';
+    descEl.textContent =
+      'Paint Studio stopped to protect your work. Reload Paint Studio to recover your session.';
 
     overlay.appendChild(iconEl);
     overlay.appendChild(headingEl);
@@ -402,6 +469,13 @@ export class NotificationManager {
       contextEl.textContent = `Context: ${context}`;
       overlay.appendChild(contextEl);
     }
+
+    const detailsEl = document.createElement('details');
+    detailsEl.className = 'fatal-error-details';
+    const summaryEl = document.createElement('summary');
+    summaryEl.className = 'fatal-error-summary';
+    summaryEl.textContent = 'Technical details';
+    detailsEl.appendChild(summaryEl);
 
     const preEl = document.createElement('pre');
     preEl.className = 'fatal-error-pre';
@@ -415,7 +489,8 @@ export class NotificationManager {
       normalizedStack && normalizedStack !== errorMessage ? normalizedStack : '',
     ].filter(Boolean);
     preEl.textContent = detailLines.join('\n\n');
-    overlay.appendChild(preEl);
+    detailsEl.appendChild(preEl);
+    overlay.appendChild(detailsEl);
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {

@@ -20,6 +20,8 @@ import { serializePsd } from './psd.ts';
 
 export const PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE = /^###|\*\*|```|`/m;
 
+export type AgentEnvelopeIntent = 'attach' | 'send';
+
 export interface FormatArtworkEnvelopeOptions {
   filePath: string;
   resourceUri?: string;
@@ -27,6 +29,7 @@ export interface FormatArtworkEnvelopeOptions {
   width?: number;
   height?: number;
   isSelection?: boolean;
+  intent?: AgentEnvelopeIntent;
   worktree?: { kind: 'primary' | 'linked'; repo: string; branch: string } | null;
 }
 
@@ -173,14 +176,27 @@ export function assertPlainTextEnvelope(envelope: string): void {
 }
 
 /**
- * Emit the canonical plain-text Antigravity Studio UI agent wire envelope:
+ * Emit the canonical plain-text Antigravity Studio UI agent wire envelope.
  *
- *   [Paint Studio · Canvas PNG]
+ * Distinct formats by intent so Attach (`ui/update-model-context`) and Send
+ * (`ui/message`) never share identical text payloads:
+ *
+ * Send (`intent: 'send'`, default):
+ *   [Paint Studio · Request]
  *   <User note verbatim, omitted if empty>
  *
  *   File: <absStagedPath>
+ *   Worktree: <branch> (linked)       # omitted on primary checkout
  *   Resource: paint-studio://staged/<id>
- *   Target: <W>x<H> PNG (flattened visible layers)
+ *   Target: Canvas <W>x<H> PNG (flattened visible layers)
+ *
+ * Attach (`intent: 'attach'`):
+ *   [Paint Studio · Context]
+ *   File: <absStagedPath>
+ *   Worktree: <branch> (linked)       # omitted on primary checkout
+ *   Resource: paint-studio://staged/<id>
+ *   Target: Canvas <W>x<H> PNG (flattened visible layers)
+ *   Context: <User note or passive reference summary>
  */
 export function formatAgentArtworkMessage(
   filenameOrOptions: string | FormatArtworkEnvelopeOptions,
@@ -201,14 +217,15 @@ export function formatAgentArtworkMessage(
         }
       : filenameOrOptions;
 
-  const contextKind = opts.isSelection ? 'Selection PNG' : 'Canvas PNG';
-  const headerLines = [`[Paint Studio · ${contextKind}]`];
+  const intent: AgentEnvelopeIntent = opts.intent === 'attach' ? 'attach' : 'send';
   const trimmedNote = opts.comment?.trim();
-  if (trimmedNote) {
-    headerLines.push(trimmedNote);
-  }
+  const targetPrefix = opts.isSelection ? 'Selection' : 'Canvas';
+  const scopeLabel = opts.isSelection ? 'cropped marquee' : 'flattened visible layers';
 
   const refLines = [`File: ${opts.filePath}`];
+  if (opts.worktree?.kind === 'linked' && opts.worktree.branch.trim()) {
+    refLines.push(`Worktree: ${opts.worktree.branch.trim()} (linked)`);
+  }
   const trimmedUri = opts.resourceUri?.trim();
   if (trimmedUri) {
     refLines.push(`Resource: ${trimmedUri}`);
@@ -221,13 +238,25 @@ export function formatAgentArtworkMessage(
     opts.width > 0 &&
     opts.height > 0
   ) {
-    const scopeLabel = opts.isSelection ? 'cropped marquee' : 'flattened visible layers';
-    refLines.push(`Target: ${Math.round(opts.width)}x${Math.round(opts.height)} PNG (${scopeLabel})`);
-  }
-  if (opts.worktree?.kind === 'linked' && opts.worktree.branch.trim()) {
-    refLines.push(`Worktree: ${opts.worktree.branch.trim()} (linked)`);
+    refLines.push(
+      `Target: ${targetPrefix} ${Math.round(opts.width)}x${Math.round(opts.height)} PNG (${scopeLabel})`
+    );
+  } else {
+    refLines.push(`Target: ${targetPrefix} PNG (${scopeLabel})`);
   }
 
+  if (intent === 'attach') {
+    const defaultContext = opts.isSelection
+      ? 'Active Paint Studio selection attached for reference.'
+      : 'Active Paint Studio canvas attached for reference.';
+    refLines.push(`Context: ${trimmedNote || defaultContext}`);
+    return `[Paint Studio · Context]\n${refLines.join('\n')}`;
+  }
+
+  const headerLines = ['[Paint Studio · Request]'];
+  if (trimmedNote) {
+    headerLines.push(trimmedNote);
+  }
   return `${headerLines.join('\n')}\n\n${refLines.join('\n')}`;
 }
 
@@ -260,26 +289,46 @@ export interface StagedLayerRef {
 export function formatAgentMultiLayerMessage(options: {
   layers: StagedLayerRef[];
   comment?: string;
+  intent?: AgentEnvelopeIntent;
   worktree?: { kind: 'primary' | 'linked'; repo: string; branch: string } | null;
 }): string {
+  const intent: AgentEnvelopeIntent = options.intent === 'attach' ? 'attach' : 'send';
   const count = options.layers.length;
-  const headerLines = [`[Paint Studio · Layers PNG (${count})]`];
   const trimmedNote = options.comment?.trim();
-  if (trimmedNote) {
-    headerLines.push(trimmedNote);
-  }
+  const linkedBranch =
+    options.worktree?.kind === 'linked' && options.worktree.branch.trim()
+      ? options.worktree.branch.trim()
+      : '';
 
   const refLines: string[] = [];
-  for (const item of options.layers) {
-    refLines.push(`Layer: ${item.layerName} (${Math.round(item.width)}x${Math.round(item.height)} PNG)`);
+  for (let i = 0; i < options.layers.length; i++) {
+    const item = options.layers[i];
     refLines.push(`File: ${item.filePath}`);
+    if (i === 0 && linkedBranch) {
+      refLines.push(`Worktree: ${linkedBranch} (linked)`);
+    }
     if (item.resourceUri?.trim()) {
       refLines.push(`Resource: ${item.resourceUri.trim()}`);
     }
+    refLines.push(
+      `Target: Layer "${item.layerName}" (${Math.round(item.width)}x${Math.round(item.height)} PNG)`
+    );
   }
-  if (options.worktree?.kind === 'linked' && options.worktree.branch.trim()) {
-    refLines.push(`Worktree: ${options.worktree.branch.trim()} (linked)`);
+  if (options.layers.length === 0 && linkedBranch) {
+    refLines.push(`Worktree: ${linkedBranch} (linked)`);
   }
 
+  if (intent === 'attach') {
+    const layerSummary = `${count} layer${count === 1 ? '' : 's'}`;
+    refLines.push(
+      `Context: ${trimmedNote || `Selected Paint Studio layers (${layerSummary}) attached for reference.`}`
+    );
+    return `[Paint Studio · Context]\n${refLines.join('\n')}`;
+  }
+
+  const headerLines = ['[Paint Studio · Request]'];
+  if (trimmedNote) {
+    headerLines.push(trimmedNote);
+  }
   return `${headerLines.join('\n')}\n\n${refLines.join('\n')}`;
 }

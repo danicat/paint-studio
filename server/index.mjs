@@ -943,6 +943,7 @@ export async function createPaintStudioMcpServer(options = {}) {
         stagedId: z.string().min(1),
         preset: z.enum(['polish', 'watercolor', '2d-anime']).optional(),
         prompt: z.string().optional(),
+        faithfulness: z.enum(['strict', 'balanced', 'creative']).optional(),
         model: z.string().max(256).optional(),
         workspace: z.string().optional(),
       }),
@@ -988,6 +989,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           DEFAULT_MODEL;
 
         const activePreset = args.preset ?? '';
+        const activeFaithfulness = args.faithfulness ?? 'strict';
 
         await sendProgress(10, 'Loading staged canvas image...');
         const stagedInput = stagedStore.read(args.stagedId.trim());
@@ -1008,6 +1010,7 @@ export async function createPaintStudioMcpServer(options = {}) {
             image: stagedInput.buffer.toString('base64'),
             preset: activePreset,
             prompt: args.prompt ?? '',
+            faithfulness: activeFaithfulness,
             model: preferredModel,
             signal: extra?.signal,
           });
@@ -1037,6 +1040,7 @@ export async function createPaintStudioMcpServer(options = {}) {
           structuredContent: {
             staged: stagedOut,
             preset: activePreset || null,
+            faithfulness: activeFaithfulness,
             model: activeModel,
           },
         };

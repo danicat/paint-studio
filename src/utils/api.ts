@@ -41,6 +41,7 @@ import {
 import {
   applyHostContext as applyKitHostContext,
   applyTheme,
+  clearHostThemeVariables,
   type HostStyleVariables,
 } from '@danicat/mcp-app-kit-ui/theme';
 import type { ToolbarLayout } from '@danicat/mcp-app-kit-ui/toolbar';
@@ -550,10 +551,7 @@ function clearHostInlineStyleVariables(): void {
     document.documentElement.style.removeProperty(key);
   }
   appliedHostStyleKeys.clear();
-  // Strip any host-injected font/theme <style> tag when switching to an explicit Light/Dark override
-  if (typeof document.head?.querySelector === 'function') {
-    document.head.querySelector('style[data-kit-host-fonts]')?.remove();
-  }
+  clearHostThemeVariables(document.documentElement);
 }
 
 function recordHostStyleVariables(variables?: HostStyleVariables | null): void {
@@ -1212,8 +1210,15 @@ export async function callListFiles(
   };
 }
 
+export type RefineFaithfulness = 'strict' | 'balanced' | 'creative';
+
 export async function callRefineImage(
-  params: { stagedId: string; preset?: string; prompt?: string },
+  params: {
+    stagedId: string;
+    preset?: string;
+    prompt?: string;
+    faithfulness?: RefineFaithfulness;
+  },
   options?: {
     onprogress?: ToolProgressCallback;
     signal?: AbortSignal;
@@ -1233,6 +1238,9 @@ export async function callRefineImage(
   };
   if (params.prompt) {
     args.prompt = params.prompt;
+  }
+  if (params.faithfulness) {
+    args.faithfulness = params.faithfulness;
   }
   if (appStore.workspace) {
     args.workspace = appStore.workspace;
@@ -1262,7 +1270,8 @@ export async function callRefineImage(
 export async function stageBinary(
   bytes: Blob | Uint8Array | ArrayBuffer,
   filename: string,
-  mimeType: string
+  mimeType: string,
+  signal?: AbortSignal
 ): Promise<StagedFileInfo> {
   const transfer = await resolveTransferConfig();
   const body: BodyInit =
@@ -1282,13 +1291,14 @@ export async function stageBinary(
     token: transfer.token,
     headers,
     body,
+    signal,
     timeoutMs: 30_000,
     action: `Upload "${filename}"`,
   });
   return (await res.json()) as StagedFileInfo;
 }
 
-export async function openStagedBinary(stagedId: string): Promise<Response> {
+export async function openStagedBinary(stagedId: string, signal?: AbortSignal): Promise<Response> {
   const transfer = await resolveTransferConfig();
   const url = `${transfer.stagedUrl}/${encodeURIComponent(stagedId)}`;
   return await fetchLoopback(url, {
@@ -1297,6 +1307,7 @@ export async function openStagedBinary(stagedId: string): Promise<Response> {
     headers: {
       'X-Paint-Studio-Token': transfer.token,
     },
+    signal,
     timeoutMs: 30_000,
     action: `Load staged image "${stagedId}"`,
   });
@@ -1609,18 +1620,19 @@ export async function refineStagedImage(
   preset: string,
   prompt?: string,
   options?: {
+    faithfulness?: RefineFaithfulness;
     onprogress?: ToolProgressCallback;
     signal?: AbortSignal;
   }
 ): Promise<Blob> {
   const refinedHandle = await callRefineImage(
-    { stagedId, preset, prompt },
+    { stagedId, preset, prompt, faithfulness: options?.faithfulness },
     {
       onprogress: options?.onprogress,
       signal: options?.signal,
     }
   );
-  const res = await openStagedBinary(refinedHandle.stagedId);
+  const res = await openStagedBinary(refinedHandle.stagedId, options?.signal);
   return await res.blob();
 }
 
@@ -1694,7 +1706,13 @@ export function supportsContextResourceLink(caps?: McpUiHostCapabilities | null)
 export interface ChatAttachmentItem {
   imageBlob?: Blob;
   mimeType?: string;
-  resourceLink?: { uri: string; name: string; mimeType: string; description?: string };
+  resourceLink?: {
+    uri: string;
+    name: string;
+    title?: string;
+    mimeType: string;
+    description?: string;
+  };
 }
 
 export async function sendChatMessage(
@@ -1710,7 +1728,7 @@ export async function sendChatMessage(
   const appClient = options?.app ?? mcpApp;
   const caps = appClient.getHostCapabilities();
   if (!caps?.message) {
-    throw new Error('This view cannot send messages to chat.');
+    throw new Error('This view cannot send messages to chat. Open Paint Studio from an active chat panel to use Send.');
   }
 
   const content: McpUiMessageRequest['params']['content'] = [{ type: 'text', text }];
@@ -1758,12 +1776,14 @@ export async function sendChatMessage(
     content,
   });
   if (result?.isError) {
-    throw new Error('Could not send the message to chat.');
+    throw new Error('Could not send artwork to chat. Try again or attach it to your next message.');
   }
 }
 
 export async function attachToModelContext(options: {
   text?: string;
+  chipLabel?: string;
+  chipDescription?: string;
   resourceUri?: string;
   name?: string;
   mimeType?: string;
@@ -1775,7 +1795,7 @@ export async function attachToModelContext(options: {
   const appClient = options.app ?? mcpApp;
   const caps = appClient.getHostCapabilities();
   if (!caps?.updateModelContext) {
-    throw new Error('This view cannot attach context to chat.');
+    throw new Error('This view cannot attach context to chat. Open Paint Studio from an active chat panel to use Attach.');
   }
 
   const content: NonNullable<McpUiUpdateModelContextRequest['params']['content']> = [];
@@ -1790,12 +1810,23 @@ export async function attachToModelContext(options: {
               resourceLink: {
                 uri: options.resourceUri,
                 name: options.name,
+                title: options.chipLabel || options.name,
                 mimeType: options.mimeType,
                 description: options.description,
               },
             },
           ]
         : [];
+
+  const resolvedChipLabel = (options.chipLabel || options.name || 'Paint Studio Context').trim();
+  const resolvedChipDescription = (options.chipDescription || options.description || '').trim();
+  const uiMetaForBlock = (includeGroup: boolean): Record<string, unknown> => ({
+    'com.google.antigravity/ui': {
+      label: resolvedChipLabel,
+      ...(resolvedChipDescription ? { description: resolvedChipDescription } : {}),
+      ...(includeGroup ? { group: { label: resolvedChipLabel } } : {}),
+    },
+  });
 
   let inlineBytesRemaining = MAX_INLINE_BINARY_BYTES;
   for (const item of items) {
@@ -1804,6 +1835,7 @@ export async function attachToModelContext(options: {
         type: 'resource_link',
         uri: item.resourceLink.uri,
         name: item.resourceLink.name,
+        title: item.resourceLink.title || resolvedChipLabel,
         mimeType: item.resourceLink.mimeType,
         description: item.resourceLink.description,
       });
@@ -1826,19 +1858,33 @@ export async function attachToModelContext(options: {
 
   const trimmedText = options.text?.trim();
   if (trimmedText) {
-    content.push({ type: 'text', text: trimmedText });
+    content.push({
+      type: 'text',
+      text: trimmedText,
+      _meta: uiMetaForBlock(content.length > 0),
+    });
   } else if (content.length === 0 && options.name && options.resourceUri) {
     content.push({
       type: 'text',
       text: `${options.name}\nResource: ${options.resourceUri}`,
+      _meta: uiMetaForBlock(false),
     });
+  }
+
+  // Collapse multi-block attachments into a single labeled pill on hosts supporting com.google.antigravity/ui
+  if (content.length > 1) {
+    for (const block of content) {
+      if (!block._meta) {
+        block._meta = uiMetaForBlock(true);
+      }
+    }
   }
 
   const result = (await appClient.updateModelContext({ content })) as
     | { isError?: boolean }
     | undefined;
   if (result?.isError) {
-    throw new Error('Could not attach context to the next chat message.');
+    throw new Error('Could not attach context to the next chat message. Try again or send it directly.');
   }
 }
 
@@ -1852,6 +1898,6 @@ export async function clearModelContext(
     | { isError?: boolean }
     | undefined;
   if (result?.isError) {
-    throw new Error('Could not clear attached chat context.');
+    throw new Error('Could not clear attached chat context. Try again or reload Paint Studio.');
   }
 }

@@ -37,15 +37,15 @@ export abstract class BaseTool {
   protected getWritableActiveLayer(engine: CanvasEngine): Layer | null {
     const layer = engine.getActiveLayer();
     if (!layer) {
-      NotificationManager.error('No active layer selected.');
+      NotificationManager.error('No active layer is selected. Select or add a layer in the Layers panel to draw.');
       return null;
     }
     if (!layer.visible) {
-      NotificationManager.error('Cannot draw on a hidden layer.');
+      NotificationManager.error(`Layer "${layer.name}" is hidden. Show it in the Layers panel before drawing.`);
       return null;
     }
     if (layer.locked) {
-      NotificationManager.error('Cannot draw on a locked layer.');
+      NotificationManager.error(`Layer "${layer.name}" is locked. Unlock it in the Layers panel before drawing.`);
       return null;
     }
     return layer;

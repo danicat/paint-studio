@@ -414,7 +414,7 @@ export async function startLoopbackServer({
           rawTargetPath = rawFilePathHeader;
         } else {
           throw createAppError(
-            'Missing target location: provide ("X-Directory" and "X-Filename") or "X-File-Path" headers.',
+            'Could not save file: no destination folder or file path was provided. Choose a save location and try again.',
             400
           );
         }

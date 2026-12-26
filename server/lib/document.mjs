@@ -308,7 +308,10 @@ export class DocumentStore {
 
   _requireUnlockedLayer(layer) {
     if (layer.locked) {
-      throw createAppError(`Layer "${layer.name}" (${layer.id}) is locked and cannot be edited.`, 400);
+      throw createAppError(
+        `Layer "${layer.name}" (${layer.id}) is locked and cannot be edited. Unlock it first with update_layer({ layerId: "${layer.id}", locked: false }).`,
+        400
+      );
     }
   }
 

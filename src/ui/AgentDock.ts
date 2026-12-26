@@ -689,6 +689,7 @@ export class AgentDock {
     } else {
       this.attachedBannerEl.hidden = true;
     }
+    NotificationManager.syncToastBottomOffset();
   }
 
   private async handleClearAttached(): Promise<void> {
@@ -756,15 +757,29 @@ export class AgentDock {
           const envelope = formatAgentMultiLayerMessage({
             layers: stagedRefs,
             comment: note,
+            intent: action,
             worktree,
           });
 
           const countLabel = `${chosenLayers.length} layer${chosenLayers.length === 1 ? '' : 's'}`;
+          const chipLabel = `Paint Studio · ${countLabel} PNG`;
+          const chipDescription =
+            note || `Selected Paint Studio layers (${countLabel}) attached for reference.`;
           if (action === 'attach') {
             const attachFn = this.deps.attachContext ?? attachToModelContext;
             await attachFn({
               text: envelope,
-              items: attachmentItems,
+              chipLabel,
+              chipDescription,
+              items: attachmentItems.map((item, idx) => ({
+                ...item,
+                resourceLink: item.resourceLink
+                  ? {
+                      ...item.resourceLink,
+                      title: `Layer "${chosenLayers[idx]?.name || idx + 1}" PNG`,
+                    }
+                  : undefined,
+              })),
             });
             this.attachedLabel = `${countLabel} PNG`;
             this.renderAttachedBanner();
@@ -813,24 +828,29 @@ export class AgentDock {
         width,
         height,
         isSelection,
+        intent: action,
         worktree,
       });
 
       const description = `Paint Studio ${isSelection ? 'Selection' : 'Canvas'} PNG (${width}x${height})`;
+      const shortTarget = isSelection
+        ? `Selection ${width}×${height} PNG`
+        : `Canvas ${width}×${height} PNG`;
+      const chipLabel = `Paint Studio · ${shortTarget}`;
 
       if (action === 'attach') {
         const attachFn = this.deps.attachContext ?? attachToModelContext;
         await attachFn({
           text: envelope,
+          chipLabel,
+          chipDescription: note || description,
           resourceUri: staged.resourceUri,
           name: staged.filename,
           mimeType: staged.mimeType,
           description,
           imageBlob: pngBlob,
         });
-        this.attachedLabel = isSelection
-          ? `Selection ${width}×${height} PNG`
-          : `Canvas ${width}×${height} PNG`;
+        this.attachedLabel = shortTarget;
         this.renderAttachedBanner();
         if (this.inputEl) this.inputEl.value = '';
         NotificationManager.success(`Attached "${staged.filename}" to next message.`);

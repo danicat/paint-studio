@@ -27,7 +27,7 @@ import { resolveDataDir } from '../lib/storage.mjs';
 
 const USAGE_TEXT = `Usage: paint-studio setup auth [options]
 
-Configure Paint Studio AI credentials in \${PLUGIN_DATA}/.env (mode 0600).
+Configure Paint Studio App AI credentials in \${PLUGIN_DATA}/.env (private owner-only file).
 
 Options:
   --path                             Print the resolved .env file path

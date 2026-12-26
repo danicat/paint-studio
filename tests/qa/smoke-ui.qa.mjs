@@ -90,6 +90,10 @@ async function startMockHostServer(options = {}) {
       reply({ isError: false });
       return;
     }
+    if (msg.method === 'ui/update-model-context') {
+      reply({});
+      return;
+    }
     if (msg.method === 'tools/call') {
       const name = msg.params?.name;
       if (name === 'paint_studio_get_state') {
@@ -242,6 +246,36 @@ async function startMockHostServer(options = {}) {
         });
         return;
       }
+      if (name === 'paint_studio_refine_image') {
+        const args = msg.params?.arguments || {};
+        window.__recordedRefineCalls = window.__recordedRefineCalls || [];
+        window.__recordedRefineCalls.push({
+          stagedId: args.stagedId,
+          preset: args.preset,
+          prompt: args.prompt || '',
+          faithfulness: args.faithfulness || 'strict',
+        });
+        const delayMs = args.prompt === '__slow_cancel__' ? 2500 : 120;
+        setTimeout(() => {
+          reply({
+            content: [{ type: 'text', text: 'Refined image staged as refined-smoke-1' }],
+            structuredContent: {
+              staged: {
+                stagedId: 'refined-smoke-1',
+                resourceUri: 'paint-studio://staged/refined-smoke-1',
+                filePath: '/tmp/paint-studio-smoke/refined-smoke-1.png',
+                filename: 'ai-refined.png',
+                mimeType: 'image/png',
+                size: 68,
+              },
+              preset: args.preset || 'polish',
+              faithfulness: args.faithfulness || 'strict',
+              model: 'gemini-nano-banana-3',
+            },
+          });
+        }, delayMs);
+        return;
+      }
       if (name === 'paint_studio_save_preferences') {
         const args = msg.params?.arguments || {};
         const nextEff = {
@@ -303,6 +337,52 @@ async function startMockHostServer(options = {}) {
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', boundOrigin || 'http://127.0.0.1');
+    if (reqUrl.pathname === '/api/stage') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const filename = decodeURIComponent(String(req.headers['x-filename'] || 'staged.png'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            stagedId: 'stage-smoke-1',
+            resourceUri: `paint-studio://staged/${filename}`,
+            filePath: `/tmp/paint-studio-smoke/${filename}`,
+            filename,
+            mimeType: 'image/png',
+            size: buf.length,
+          })
+        );
+      });
+      return;
+    }
+    if (reqUrl.pathname.startsWith('/api/staged/')) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      // 1x1 valid solid indigo PNG
+      const tinyPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(tinyPng);
+      return;
+    }
     if (reqUrl.pathname === '/api/file') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -1435,6 +1515,266 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
 
       console.log(
         `[TB-0113 Measured WCAG Contrast] Light TextTool Add=${lightTextBtn.ratio.toFixed(2)}:1 | Dark-on-Light TextTool Add=${darkTextCheck.ratio.toFixed(2)}:1 | Dark Hidden Eye=${layerContrast.eye.ratio.toFixed(2)}:1 | Dark Unlocked Lock=${layerContrast.lock.ratio.toFixed(2)}:1 | Dark Dock Popover=${dockPopoverCheck.rowContrast.toFixed(2)}:1 | Dark AiRefine=${refineCheck.ratio.toFixed(2)}:1 | Dark 404 Btn=${fnfCheck.ratio.toFixed(2)}:1`
+      );
+    } finally {
+      await browser.close();
+      await hostServer.close();
+    }
+  });
+
+  test('TB-0114: AiRefineBar (faithfulness, Cancel, Accept/Reject), distinct Attach/Send payloads, and 3 opaque error toasts clearing Zone 4 #agent-dock across Light, Dark, and Light-host modes', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const hostServer = await startMockHostServer({
+      configured: true,
+      theme: 'light',
+      hostStyles: {
+        variables: {
+          '--color-background-primary': '#ffffff',
+          '--color-text-primary': '#0f172a',
+        },
+        css: {
+          fonts: 'body { --injected-host-font: 1; }',
+        },
+      },
+    });
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 460, height: 760 } });
+      await page.goto(hostServer.url, { waitUntil: 'load' });
+      const frame = page.frameLocator('#app-frame');
+      const frameHandle = await page.locator('#app-frame').elementHandle();
+      const appFrame = await frameHandle.contentFrame();
+      assert.ok(appFrame);
+
+      await appFrame.waitForFunction(
+        () => {
+          const bindBtn = document.querySelector('.kit-bind-btn');
+          const dock = document.getElementById('agent-dock');
+          return Boolean(bindBtn && !bindBtn.disabled && dock && !dock.hidden);
+        },
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Intercept ui/message and ui/update-model-context on host page for distinct payload verification
+      await page.evaluate(() => {
+        window.__tb0114Messages = [];
+        window.__tb0114Contexts = [];
+        window.addEventListener('message', (e) => {
+          if (e.data?.method === 'ui/message') {
+            window.__tb0114Messages.push(e.data.params);
+          } else if (e.data?.method === 'ui/update-model-context') {
+            window.__tb0114Contexts.push(e.data.params);
+          }
+        });
+      });
+
+      // 1. Distinct Attach vs Send payloads + chip label metadata
+      const consoleLogs = [];
+      page.on('console', (m) => consoleLogs.push(`[${m.type()}] ${m.text()}`));
+      page.on('pageerror', (e) => consoleLogs.push(`[pageerror] ${e.message}`));
+      await frame.locator('#agent-dock-input').fill('Check line weights');
+      await frame.locator('#dock-attach-btn').click();
+      try {
+        await frame.locator('#dock-attached-banner').waitFor({ state: 'visible', timeout: 4000 });
+      } catch (e) {
+        const toastDump = await appFrame.evaluate(() =>
+          document.querySelector('.kit-toast-host')?.shadowRoot?.textContent || '(no toast)'
+        );
+        throw new Error(`Attach banner did not appear. Toasts: ${toastDump} | Console: ${consoleLogs.join(' || ')}`, { cause: e });
+      }
+
+      await frame.locator('#agent-dock-input').fill('Check line weights');
+      await frame.locator('#dock-send-btn').click();
+      await page.waitForFunction(() => window.__tb0114Messages.length >= 1 && window.__tb0114Contexts.length >= 1);
+
+      const dockPayloads = await page.evaluate(() => ({
+        attach: window.__tb0114Contexts[0],
+        send: window.__tb0114Messages[0],
+      }));
+      const attachTextBlock = dockPayloads.attach.content.find((c) => c.type === 'text');
+      const sendTextBlock = dockPayloads.send.content.find((c) => c.type === 'text');
+      assert.ok(attachTextBlock && sendTextBlock);
+      assert.match(attachTextBlock.text, /^\[Paint Studio · Context\]/);
+      assert.match(attachTextBlock.text, /Context: Check line weights/);
+      assert.ok(
+        attachTextBlock._meta?.['com.google.antigravity/ui']?.label?.includes('Paint Studio'),
+        'Attach text block must carry com.google.antigravity/ui chip label metadata'
+      );
+      assert.match(sendTextBlock.text, /^\[Paint Studio · Request\]/);
+      assert.notEqual(attachTextBlock.text, sendTextBlock.text, 'Attach and Send must never emit identical text');
+
+      // 2. AiRefineBar: faithfulness selector + Refine -> Cancel + Refine -> Reject + Refine -> Accept
+      await frame.locator('#ai-refine-toggle-btn').click();
+      await frame.locator('#ai-refine-bar').waitFor({ state: 'visible' });
+
+      await frame.locator('#ai-refine-faithfulness').selectOption('creative');
+      await frame.locator('#ai-refine-prompt').fill('__slow_cancel__');
+      await frame.locator('#btn-ai-refine-generate').click();
+      await frame.locator('#btn-ai-refine-cancel').waitFor({ state: 'visible' });
+      await frame.locator('#btn-ai-refine-cancel').click();
+      await frame.locator('#btn-ai-refine-cancel').waitFor({ state: 'hidden' });
+
+      // Complete refine -> preview bar -> Reject
+      await frame.locator('#ai-refine-faithfulness').selectOption('balanced');
+      await frame.locator('#ai-refine-prompt').fill('Clean ink');
+      await frame.locator('#btn-ai-refine-generate').click();
+      await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'visible' });
+      await frame.locator('#btn-ai-refine-reject').click();
+      await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'hidden' });
+
+      // Complete refine -> preview bar -> Accept
+      await frame.locator('#ai-refine-faithfulness').selectOption('strict');
+      await frame.locator('#ai-refine-prompt').fill('Crisp cel shading');
+      await frame.locator('#btn-ai-refine-generate').click();
+      await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'visible' });
+      await frame.locator('#btn-ai-refine-accept').click();
+      await frame.locator('#ai-refine-preview-bar').waitFor({ state: 'hidden' });
+
+      const refineCalls = await page.evaluate(() => window.__recordedRefineCalls || []);
+      assert.deepEqual(
+        refineCalls.map((c) => c.faithfulness),
+        ['creative', 'balanced', 'strict'],
+        'AiRefineBar must forward selected faithfulness values to paint_studio_refine_image'
+      );
+
+      // 3. Three consecutive error toasts: strictly opaque (alpha === 1), WCAG AA >= 4.5:1, and positioned cleanly ABOVE Zone 4 #agent-dock across Light-host, Explicit Dark (over Light host!), and Explicit Light
+      const trigger3ErrorToasts = async (prefix) => {
+        for (let i = 1; i <= 3; i++) {
+          await page.evaluate((msg) => {
+            document.getElementById('app-frame').contentWindow.postMessage(
+              {
+                jsonrpc: '2.0',
+                method: 'ui/notifications/tool-result',
+                params: {
+                  isError: true,
+                  content: [{ type: 'text', text: msg }],
+                },
+              },
+              '*'
+            );
+          }, `${prefix} error ${i}: could not complete action. Retry or check Settings.`);
+        }
+        await appFrame.waitForFunction(
+          () => (document.querySelector('.kit-toast-host')?.shadowRoot?.querySelectorAll('.kit-toast-danger')?.length ?? 0) === 3,
+          undefined,
+          { timeout: 5000 }
+        );
+      };
+
+      const contrastHelperSource = `
+        function parseRgba(cssColor) {
+          const m = String(cssColor || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+          if (!m) return null;
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] !== undefined ? Number(m[4]) : 1 };
+        }
+        function relLuminance(c) {
+          const ch = [c.r, c.g, c.b].map((v) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          });
+          return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+        }
+        function contrastRatio(c1, c2) {
+          const l1 = relLuminance(c1);
+          const l2 = relLuminance(c2);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        }
+      `;
+
+      const measureToastsAboveDock = async () =>
+        appFrame.evaluate(
+          new Function(`
+            ${contrastHelperSource}
+            const dock = document.getElementById('agent-dock');
+            const dockRect = dock.getBoundingClientRect();
+            const host = document.querySelector('.kit-toast-host');
+            const sr = host?.shadowRoot;
+            const cards = Array.from(sr?.querySelectorAll('.kit-toast-danger') || []);
+            const measurements = cards.map((card) => {
+              const r = card.getBoundingClientRect();
+              const cs = getComputedStyle(card);
+              const bg = parseRgba(cs.backgroundColor);
+              const fg = parseRgba(cs.color);
+              return {
+                bottom: r.bottom,
+                top: r.top,
+                height: r.height,
+                bgAlpha: bg ? bg.a : 0,
+                contrast: bg && fg ? contrastRatio(fg, bg) : 0,
+              };
+            });
+            return {
+              dockTop: dockRect.top,
+              dockHeight: dockRect.height,
+              count: measurements.length,
+              minBgAlpha: Math.min(...measurements.map((m) => m.bgAlpha)),
+              minContrast: Math.min(...measurements.map((m) => m.contrast)),
+              maxToastBottom: Math.max(...measurements.map((m) => m.bottom)),
+              hostFontsPresent: Boolean(document.head.querySelector('style[data-kit-host-fonts]')),
+            };
+          `)
+        );
+
+      // 3a. Light-host (System)
+      await trigger3ErrorToasts('Light-host');
+      const mLightHost = await measureToastsAboveDock();
+      assert.equal(mLightHost.count, 3);
+      assert.equal(mLightHost.minBgAlpha, 1, 'Light-host error toasts must be strictly opaque (alpha === 1)');
+      assert.ok(mLightHost.minContrast >= 4.5, `Expected Light-host toast contrast >= 4.5:1, got ${mLightHost.minContrast.toFixed(2)}:1`);
+      assert.ok(
+        mLightHost.maxToastBottom <= mLightHost.dockTop + 1,
+        `Light-host toasts overlapped Zone 4 #agent-dock: toastBottom=${mLightHost.maxToastBottom} > dockTop=${mLightHost.dockTop}`
+      );
+
+      // 3b. Explicit Dark override over Light host (also proves v0.3.6 strips style[data-kit-host-fonts] natively without our deleted shim!)
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(() => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')));
+      await frame.locator('[data-theme-pref="dark"]').click();
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'dark');
+      await trigger3ErrorToasts('Dark-override');
+      const mDark = await measureToastsAboveDock();
+      assert.equal(mDark.count, 3);
+      assert.equal(mDark.hostFontsPresent, false, 'kit v0.3.6 must strip style[data-kit-host-fonts] on explicit Dark override without local shim');
+      assert.equal(mDark.minBgAlpha, 1, 'Dark error toasts must be strictly opaque (alpha === 1)');
+      assert.ok(mDark.minContrast >= 4.5, `Expected Dark toast contrast >= 4.5:1, got ${mDark.minContrast.toFixed(2)}:1`);
+      assert.ok(
+        mDark.maxToastBottom <= mDark.dockTop + 1,
+        `Dark toasts overlapped Zone 4 #agent-dock: toastBottom=${mDark.maxToastBottom} > dockTop=${mDark.dockTop}`
+      );
+
+      // 3c. Explicit Light override
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(() => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')));
+      await frame.locator('[data-theme-pref="light"]').click();
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'light');
+      await trigger3ErrorToasts('Light-override');
+      const mLight = await measureToastsAboveDock();
+      assert.equal(mLight.count, 3);
+      assert.equal(mLight.minBgAlpha, 1, 'Light error toasts must be strictly opaque (alpha === 1)');
+      assert.ok(mLight.minContrast >= 4.5, `Expected Light toast contrast >= 4.5:1, got ${mLight.minContrast.toFixed(2)}:1`);
+      assert.ok(
+        mLight.maxToastBottom <= mLight.dockTop + 1,
+        `Light toasts overlapped Zone 4 #agent-dock: toastBottom=${mLight.maxToastBottom} > dockTop=${mLight.dockTop}`
+      );
+      console.log(
+        `[TB-0114 Toast Clearance] Light-host bottom=${Math.round(mLightHost.maxToastBottom)}<=dockTop=${Math.round(mLightHost.dockTop)} (${mLightHost.minContrast.toFixed(2)}:1) | Dark bottom=${Math.round(mDark.maxToastBottom)}<=dockTop=${Math.round(mDark.dockTop)} (${mDark.minContrast.toFixed(2)}:1) | Light bottom=${Math.round(mLight.maxToastBottom)}<=dockTop=${Math.round(mLight.dockTop)} (${mLight.minContrast.toFixed(2)}:1)`
       );
     } finally {
       await browser.close();

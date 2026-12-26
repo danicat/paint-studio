@@ -250,10 +250,12 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     assert.equal(sentMsg.content[1].type, 'image');
     assert.equal(sentMsg.content[1].mimeType, 'image/png');
 
-    // Text-only updateModelContext ({ text: {} }) omits unsupported resource_link
+    // Text-only updateModelContext ({ text: {} }) omits unsupported resource_link and sets chip label metadata
     let ctxParams = null;
     await apiMod.attachToModelContext({
       text: 'Notes',
+      chipLabel: 'Paint Studio · Canvas 800×600 PNG',
+      chipDescription: 'Reference canvas',
       resourceUri: 'paint-studio://staged/a.png',
       name: 'a.png',
       mimeType: 'image/png',
@@ -268,9 +270,18 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     });
     assert.equal(ctxParams.content.length, 1);
     assert.equal(ctxParams.content[0].type, 'text');
+    assert.equal(
+      ctxParams.content[0]._meta?.['com.google.antigravity/ui']?.label,
+      'Paint Studio · Canvas 800×600 PNG'
+    );
+    assert.equal(
+      ctxParams.content[0]._meta?.['com.google.antigravity/ui']?.description,
+      'Reference canvas'
+    );
 
-    // Multimodal updateModelContext ({ resourceLink: {}, image: {} }) includes both
+    // Multimodal updateModelContext ({ resourceLink: {}, image: {} }) includes both + title + group metadata
     await apiMod.attachToModelContext({
+      chipLabel: 'Paint Studio · Canvas 800×600 PNG',
       resourceUri: 'paint-studio://staged/a.png',
       name: 'a.png',
       mimeType: 'image/png',
@@ -285,6 +296,11 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     });
     assert.equal(ctxParams.content.length, 2);
     assert.equal(ctxParams.content[0].type, 'resource_link');
+    assert.equal(ctxParams.content[0].title, 'Paint Studio · Canvas 800×600 PNG');
+    assert.equal(
+      ctxParams.content[0]._meta?.['com.google.antigravity/ui']?.group?.label,
+      'Paint Studio · Canvas 800×600 PNG'
+    );
     assert.equal(ctxParams.content[1].type, 'image');
 
     // attachToModelContext and clearModelContext must throw when host returns isError: true

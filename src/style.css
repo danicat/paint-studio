@@ -793,6 +793,25 @@ pre,
   box-shadow: 0 0 0 2px var(--ui-tonal-bg);
 }
 
+.ai-faithfulness-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-outline);
+  background: var(--ui-bg);
+  color: var(--ui-text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ai-faithfulness-select:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
+}
+
 .btn-ai-refine-submit {
   display: inline-flex;
   align-items: center;
@@ -811,9 +830,89 @@ pre,
   flex-shrink: 0;
 }
 
+.btn-ai-refine-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-danger-border, var(--ui-outline));
+  background: var(--ui-danger-bg, var(--ui-bg));
+  color: var(--ui-danger-fg, var(--ui-danger));
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-refine-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ui-tonal-border);
+  background: var(--ui-tonal-bg);
+  color: var(--ui-tonal-fg);
+  font-size: 12px;
+}
+
+.ai-refine-preview-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.ai-refine-preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-ai-refine-accept,
+.btn-ai-refine-reject {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-ai-refine-accept {
+  border: 1px solid transparent;
+  background: var(--ui-accent);
+  color: var(--ui-on-accent);
+}
+
+.btn-ai-refine-reject {
+  border: 1px solid var(--ui-outline);
+  background: var(--ui-bg);
+  color: var(--ui-text-primary);
+}
+
 @media (hover: hover) {
   .btn-ai-refine-submit:hover:not(:disabled) {
     background: var(--ui-tonal-hover);
+  }
+  .btn-ai-refine-accept:hover:not(:disabled) {
+    background: var(--ui-accent-hover);
+  }
+  .btn-ai-refine-reject:hover:not(:disabled) {
+    background: var(--ui-surface-high);
   }
 }
 

@@ -380,14 +380,6 @@ export class Header {
 
     if (bindSlot) {
       bindSlot.hidden = bound;
-      for (const el of bindSlot.querySelectorAll('[title]')) {
-        const tip = el.getAttribute('title');
-        if (tip) {
-          el.setAttribute('data-kit-tooltip', tip);
-          el.setAttribute('data-kit-tooltip-placement', 'bottom');
-        }
-        el.removeAttribute('title');
-      }
     }
 
     if (worktreeBtn) {
@@ -820,7 +812,9 @@ export class Header {
       const active = this.engine.getActiveLayer();
       if (!active) return;
       if (active.locked) {
-        NotificationManager.info(`Layer "${active.name}" is locked.`);
+        NotificationManager.info(
+          `Layer "${active.name}" is locked. Unlock it in the Layers panel before clearing it.`
+        );
         return;
       }
       active.clear();
