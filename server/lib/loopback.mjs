@@ -45,13 +45,41 @@ export function safeDecodeURIComponent(value, fieldName = 'parameter') {
   }
 }
 
+function createClientAbortError(message = 'Client disconnected before request completed.') {
+  const err = new Error(message);
+  err.statusCode = 499;
+  err.isClientAbort = true;
+  return err;
+}
+
+function isClientAbortError(err) {
+  if (!err) return false;
+  if (err.isClientAbort === true || err.statusCode === 499) return true;
+  const code = typeof err.code === 'string' ? err.code : '';
+  return (
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    code === 'ABORT_ERR' ||
+    err.name === 'AbortError'
+  );
+}
+
 function sendJson(res, statusCode, payload) {
+  if (!res || res.writableEnded || res.destroyed || res.headersSent) {
+    return false;
+  }
   const body = JSON.stringify(payload);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(body);
+  try {
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(body);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function setCorsHeaders(res) {
@@ -109,34 +137,71 @@ function readRawBody(req, maxBytes = MAX_STAGE_BYTES) {
     let total = 0;
     let settled = false;
 
-    req.on('data', (chunk) => {
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+      req.removeListener('close', onClose);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        reject(createAppError(`Request body exceeds maximum size of ${maxBytes} bytes.`, 413));
+        fail(createAppError(`Request body exceeds maximum size of ${maxBytes} bytes.`, 413));
         req.destroy();
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (!settled) {
-        settled = true;
-        resolve(Buffer.concat(chunks));
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+
+    const onAborted = () => {
+      fail(createClientAbortError('Client aborted request body upload.'));
+    };
+
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        fail(createClientAbortError('Client connection closed before request body finished.'));
       }
-    });
-    req.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
+    };
+
+    const onError = (err) => {
+      if (isClientAbortError(err)) {
+        fail(createClientAbortError(err?.message || 'Client request stream aborted.'));
+        return;
       }
-    });
+      fail(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 
-function mapErrorStatus(err) {
+export function mapErrorStatus(err) {
+  if (isClientAbortError(err)) return 499;
   if (typeof err?.statusCode === 'number') return err.statusCode;
+  if (err?.code === 'ENOENT') return 404;
+  if (err?.code === 'EACCES' || err?.code === 'EPERM') return 403;
+  if (err?.code === 'EISDIR' || err?.code === 'ENOTDIR') return 400;
   const msg = err?.message || '';
   if (msg.includes('timed out')) return 504;
   if (msg.includes('Authentication failed')) return 401;
@@ -180,6 +245,7 @@ export async function startLoopbackServer({
       ? path.dirname(stagedStore.stagedDir)
       : null;
 
+  const activeWaiters = new Set();
   let boundPort = 0;
   let expectedHost = '';
   let expectedOrigin = '';
@@ -295,7 +361,16 @@ export async function startLoopbackServer({
         if (readable.ext === '.svg') {
           headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
         }
-        const fileData = fs.readFileSync(readable.path);
+        let fileData;
+        try {
+          fileData = fs.readFileSync(readable.path);
+        } catch (readErr) {
+          if (readErr?.code === 'ENOENT') {
+            throw createAppError(`File not found: "${rawPath}"`, 404);
+          }
+          throw readErr;
+        }
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(200, headers);
         res.end(fileData);
         return;
@@ -436,14 +511,31 @@ export async function startLoopbackServer({
         const since = Number(url.searchParams.get('since') ?? -1);
         const timeout = Number(url.searchParams.get('timeout') ?? 15000);
         const abortController = new AbortController();
-        req.once('close', () => abortController.abort());
-        const result = await docStore.waitForRevision(
-          Number.isFinite(since) ? since : -1,
-          Number.isFinite(timeout) ? timeout : 15000,
-          abortController.signal
-        );
-        if (!res.writableEnded) {
-          sendJson(res, 200, result);
+        activeWaiters.add(abortController);
+        const onSocketClose = () => {
+          if (!res.writableEnded) {
+            abortController.abort();
+          }
+        };
+        res.once('close', onSocketClose);
+        try {
+          const result = await docStore.waitForRevision(
+            Number.isFinite(since) ? since : -1,
+            Number.isFinite(timeout) ? timeout : 15000,
+            abortController.signal
+          );
+          if (!abortController.signal.aborted && !res.writableEnded && !res.destroyed) {
+            sendJson(res, 200, result);
+          } else if (!res.writableEnded && !res.destroyed) {
+            try {
+              res.end();
+            } catch {
+              // Socket already torn down
+            }
+          }
+        } finally {
+          activeWaiters.delete(abortController);
+          res.removeListener('close', onSocketClose);
         }
         return;
       }
@@ -452,6 +544,7 @@ export async function startLoopbackServer({
         const docStore = resolveDocStore(req, url);
         const meta = docStore.getMetadata();
         const psdBuffer = docStore.serializeToPsd();
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(200, {
           'Content-Type': 'image/vnd.adobe.photoshop',
           'Cache-Control': 'no-store',
@@ -472,6 +565,9 @@ export async function startLoopbackServer({
       if ((documentRegistry || documentStore) && url.pathname === '/api/doc/sync' && req.method === 'POST') {
         const docStore = resolveDocStore(req, url);
         const body = await readRawBody(req, MAX_STAGE_BYTES);
+        if (body.length === 0) {
+          throw createAppError('Cannot sync empty PSD payload.', 400);
+        }
         const rawName =
           typeof req.headers['x-document-name'] === 'string'
             ? safeDecodeURIComponent(req.headers['x-document-name'], 'X-Document-Name')
@@ -512,6 +608,9 @@ export async function startLoopbackServer({
 
       sendJson(res, 404, { error: `Unknown endpoint: ${url.pathname}`, statusCode: 404 });
     } catch (err) {
+      if (isClientAbortError(err) || res.writableEnded || res.destroyed) {
+        return;
+      }
       const statusCode = mapErrorStatus(err);
       logger?.error(`Loopback HTTP error (${statusCode}) on ${req.method} ${url.pathname}`, err);
       sendJson(res, statusCode, {
@@ -547,7 +646,21 @@ export async function startLoopbackServer({
     saveUrl: `${origin}/api/save`,
     close: () =>
       new Promise((resolve) => {
+        for (const controller of activeWaiters) {
+          controller.abort();
+        }
+        activeWaiters.clear();
+        if (!server.listening) {
+          resolve();
+          return;
+        }
         server.close(() => resolve());
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
       }),
   };
 }

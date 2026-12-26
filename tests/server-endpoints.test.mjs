@@ -29,7 +29,10 @@ import { createPaintStudioMcpServer } from '../server/index.mjs';
 import {
   detectGitWorktree,
   isBlockedSystemPath,
+  StagedStore,
 } from '../server/lib/storage.mjs';
+import { DocumentStore } from '../server/lib/document.mjs';
+import { mapErrorStatus, startLoopbackServer } from '../server/lib/loopback.mjs';
 import {
   resolveEnvPath,
 } from '../server/lib/dotenv.mjs';
@@ -1595,5 +1598,176 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     });
     assert.equal(delA.status, 200);
     assert.equal(fs.existsSync(path.join(workspaceA, '.paint-studio', 'drafts', 'unsaved.psd')), false);
+  });
+});
+
+describe('Loopback Server HTTP 500 Hardening (TB-0084)', () => {
+  test('mapErrorStatus maps OS ENOENT/EACCES/EISDIR and client abort codes without spurious 500s', () => {
+    const enoent = Object.assign(new Error("ENOENT: no such file or directory, open '/tmp/x.png'"), {
+      code: 'ENOENT',
+    });
+    assert.equal(mapErrorStatus(enoent), 404);
+
+    const eacces = Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    assert.equal(mapErrorStatus(eacces), 403);
+
+    const eisdir = Object.assign(new Error('EISDIR: illegal operation on a directory'), { code: 'EISDIR' });
+    assert.equal(mapErrorStatus(eisdir), 400);
+
+    const econnreset = Object.assign(new Error('aborted'), { code: 'ECONNRESET' });
+    assert.equal(mapErrorStatus(econnreset), 499);
+  });
+
+  test('TOCTOU ENOENT, client-aborted readRawBody, malformed PSD sync/snapshot, and /api/doc/wait socket teardown emit zero HTTP 500s', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-tb0084-'));
+    const stagedStore = new StagedStore(tempDir);
+    const docStore = new DocumentStore({ width: 32, height: 32 });
+    const loggedErrors = [];
+    const logger = {
+      warn() {},
+      error(msg, err) {
+        loggedErrors.push({ msg, err });
+      },
+    };
+
+    // Wrap stagedStore.read once to deterministically simulate a TOCTOU ENOENT race
+    const realStagedRead = stagedStore.read.bind(stagedStore);
+    stagedStore.read = (stagedId) => {
+      if (stagedId === 'toctou-gone.png') {
+        const err = new Error("ENOENT: no such file or directory, open '/tmp/toctou-gone.png'");
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return realStagedRead(stagedId);
+    };
+
+    const loopback = await startLoopbackServer({
+      dataDir: tempDir,
+      stagedStore,
+      documentStore: docStore,
+      logger,
+    });
+
+    try {
+      // 1. TOCTOU ENOENT maps cleanly to HTTP 404 (not 500)
+      const toctouRes = await fetch(`${loopback.origin}/api/staged/toctou-gone.png`, {
+        headers: { 'X-Paint-Studio-Token': loopback.token },
+      });
+      assert.equal(toctouRes.status, 404);
+      const toctouJson = await toctouRes.json();
+      assert.equal(toctouJson.statusCode, 404);
+
+      // 2. Malformed & empty PSD payloads on POST /api/doc/sync return 400 and leave undo stack untouched
+      assert.equal(docStore.undoStack.length, 0);
+      const emptySync = await fetch(`${loopback.origin}/api/doc/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/vnd.adobe.photoshop',
+          'X-Paint-Studio-Token': loopback.token,
+        },
+        body: Buffer.alloc(0),
+      });
+      assert.equal(emptySync.status, 400);
+      assert.equal(docStore.undoStack.length, 0);
+
+      const corruptSync = await fetch(`${loopback.origin}/api/doc/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/vnd.adobe.photoshop',
+          'X-Paint-Studio-Token': loopback.token,
+        },
+        body: Buffer.from('NOT_A_VALID_PSD_FILE_HEADER_1234567890_EXTRA_BYTES'),
+      });
+      assert.equal(corruptSync.status, 400);
+      const corruptJson = await corruptSync.json();
+      assert.match(corruptJson.error, /Invalid PSD payload/i);
+      assert.equal(docStore.undoStack.length, 0, 'failed PSD sync must not pollute undoStack');
+
+      // 3. Corrupted layer buffer on GET /api/doc/snapshot returns 422 (not unmapped 500)
+      const originalRgba = docStore.layers[0].rgba;
+      docStore.layers[0].rgba = new Uint8ClampedArray(4);
+      try {
+        const badSnap = await fetch(`${loopback.origin}/api/doc/snapshot`, {
+          headers: { 'X-Paint-Studio-Token': loopback.token },
+        });
+        assert.equal(badSnap.status, 422);
+        const badSnapJson = await badSnap.json();
+        assert.match(badSnapJson.error, /Invalid layer buffer/i);
+      } finally {
+        docStore.layers[0].rgba = originalRgba;
+      }
+
+      // 4. Client-aborted POST /api/doc/sync mid-upload settles cleanly with zero HTTP 500 logs
+      await new Promise((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port: loopback.port,
+          path: '/api/doc/sync',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'image/vnd.adobe.photoshop',
+            'Content-Length': '4096',
+            'X-Paint-Studio-Token': loopback.token,
+          },
+        });
+        req.on('error', () => {});
+        req.write(Buffer.alloc(32, 0x41));
+        setTimeout(() => {
+          req.destroy();
+          setTimeout(resolve, 40);
+        }, 20);
+      });
+
+      // Server remains completely healthy after aborted upload
+      const healthAfterAbort = await fetch(`${loopback.origin}/api/health`, {
+        headers: { 'X-Paint-Studio-Token': loopback.token },
+      });
+      assert.equal(healthAfterAbort.status, 200);
+
+      // 5. /api/doc/wait client disconnect mid-long-poll produces zero HTTP 500 logs
+      await new Promise((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1',
+          port: loopback.port,
+          path: `/api/doc/wait?since=${docStore.revision}&timeout=15000`,
+          method: 'GET',
+          headers: { 'X-Paint-Studio-Token': loopback.token },
+        });
+        req.on('error', () => {});
+        req.end();
+        setTimeout(() => {
+          req.destroy();
+          setTimeout(resolve, 40);
+        }, 25);
+      });
+
+      // 6. Active /api/doc/wait during loopback.close() aborts cleanly and closes fast (< 1s, not 15s)
+      const pendingWaitReq = http.request({
+        host: '127.0.0.1',
+        port: loopback.port,
+        path: `/api/doc/wait?since=${docStore.revision}&timeout=15000`,
+        method: 'GET',
+        headers: { 'X-Paint-Studio-Token': loopback.token },
+      });
+      pendingWaitReq.on('error', () => {});
+      pendingWaitReq.end();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const closeStart = Date.now();
+      await loopback.close();
+      const closeElapsed = Date.now() - closeStart;
+      pendingWaitReq.destroy();
+      assert.ok(
+        closeElapsed < 2000,
+        `Expected loopback.close() with active /api/doc/wait to complete quickly, took ${closeElapsed}ms`
+      );
+
+      // Assert ZERO HTTP 500 logs across all 6 failure/abort scenarios
+      const http500Logs = loggedErrors.filter((e) => String(e.msg).includes('(500)'));
+      assert.deepEqual(http500Logs, [], `Expected zero HTTP 500 logs, got: ${JSON.stringify(http500Logs)}`);
+    } finally {
+      await loopback.close().catch(() => {});
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

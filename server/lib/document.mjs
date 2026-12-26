@@ -925,6 +925,18 @@ export class DocumentStore {
 
   serializeToPsd() {
     ensureAgPsd();
+    if (!Array.isArray(this.layers) || this.layers.length === 0) {
+      throw createAppError('Invalid document state: cannot serialize PSD with zero layers.', 422);
+    }
+    const expectedBytes = this.width * this.height * 4;
+    for (const layer of this.layers) {
+      if (!layer?.rgba || layer.rgba.byteLength !== expectedBytes) {
+        throw createAppError(
+          `Invalid layer buffer for "${layer?.name || layer?.id || 'unknown'}": expected ${expectedBytes} RGBA bytes.`,
+          422
+        );
+      }
+    }
     const composite = compositeLayers(this.layers, this.width, this.height);
     const children = this.layers.map((layer) => ({
       name: layer.name,
@@ -959,8 +971,15 @@ export class DocumentStore {
       children,
     };
 
-    const bytes = writePsdUint8Array(psd);
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    try {
+      const bytes = writePsdUint8Array(psd);
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } catch (err) {
+      throw createAppError(
+        `Invalid PSD serialization state: ${err?.message || 'failed to encode PSD'}`,
+        422
+      );
+    }
   }
 
   async exportBytes({ format = 'png', layerIds = null, region = null, quality = 90 } = {}) {
@@ -994,14 +1013,31 @@ export class DocumentStore {
     };
   }
 
-  loadFromPsdBuffer(buffer, { name, activeFilePath = null, dirty = false, layerIds = null, source = 'mcp' } = {}) {
+  loadFromPsdBuffer(
+    buffer,
+    { name, activeFilePath = null, dirty = false, layerIds = null, source = 'mcp', pushUndo = false } = {}
+  ) {
     ensureAgPsd();
-    const psd = readPsd(buffer, {
-      useImageData: true,
-      skipCompositeImageData: false,
-      skipLayerImageData: false,
-      skipThumbnail: true,
-    });
+    if ((!Buffer.isBuffer(buffer) && !(buffer instanceof Uint8Array)) || buffer.byteLength < 26) {
+      throw createAppError('Invalid PSD payload: buffer is empty or truncated.', 400);
+    }
+    let psd;
+    try {
+      psd = readPsd(buffer, {
+        useImageData: true,
+        skipCompositeImageData: false,
+        skipLayerImageData: false,
+        skipThumbnail: true,
+      });
+    } catch (err) {
+      throw createAppError(
+        `Invalid PSD payload: ${err?.message || 'failed to parse PSD header or layer data.'}`,
+        400
+      );
+    }
+    if (!psd || typeof psd !== 'object') {
+      throw createAppError('Invalid PSD payload: parser returned an empty result.', 400);
+    }
     const dims = validateDims(psd.width, psd.height);
     const flatNodes =
       Array.isArray(psd.children) && psd.children.length > 0 ? flattenPsdNodes(psd.children) : [];
@@ -1070,6 +1106,9 @@ export class DocumentStore {
       throw createAppError('Invalid PSD: contains neither layers nor composite image data.', 400);
     }
 
+    if (pushUndo) {
+      this._pushUndo();
+    }
     this.width = dims.width;
     this.height = dims.height;
     this.layers = nextLayers;
@@ -1141,13 +1180,13 @@ export class DocumentStore {
   }
 
   syncFromUiPsd(buffer, { name, activeFilePath, dirty = true, layerIds = null, activeLayerId = '' } = {}) {
-    this._pushUndo();
     const meta = this.loadFromPsdBuffer(buffer, {
       name: name ?? this.name,
       activeFilePath: activeFilePath !== undefined ? activeFilePath : this.activeFilePath,
       dirty,
       layerIds,
       source: 'ui',
+      pushUndo: true,
     });
     if (activeLayerId && this.layers.some((l) => l.id === activeLayerId)) {
       this.activeLayerId = activeLayerId;
