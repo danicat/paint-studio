@@ -127,49 +127,154 @@ function createSafeSummaryError(message) {
   return err;
 }
 
-function formatSafeGeminiError(err, operation = 'request') {
-  if (err?.isSafeSummary && typeof err.message === 'string' && err.message.trim()) {
-    return err.message.trim();
-  }
+function scrubSensitiveErrorText(rawText) {
+  if (typeof rawText !== 'string') return '';
+  let text = rawText
+    // Strip URLs (including query strings like ?key=...)
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, '[redacted-url]')
+    // Strip Google API keys and OAuth Bearer tokens
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, '[redacted-key]')
+    .replace(/\bya29\.[0-9A-Za-z._-]+\b/g, '[redacted-token]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+\b/gi, 'Bearer [redacted]')
+    // Strip key=/token=/api_key= fragments
+    .replace(/([?&;\s])(api[_-]?key|key|access[_-]?token|token)=[^\s&"']+/gi, '$1$2=[redacted]')
+    // Collapse whitespace and trim stray JSON punctuation
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  const rawStatus = Number.isInteger(err?.status)
+  // Remove unhelpful redacted-only placeholder noise so callers don't show bare "[redacted-url]"
+  text = text
+    .replace(/^Request failed\s+\[redacted-url\]\.?$/i, '')
+    .replace(/^Upstream\s+\d+\s+for\s+\[redacted-url\]\s+Bearer\s+\[redacted\]\.?$/i, '')
+    .trim();
+
+  if (!text) return '';
+  if (text.length > 220) {
+    text = `${text.slice(0, 217).trimEnd()}...`;
+  }
+  return text;
+}
+
+function extractUpstreamApiErrorInfo(err) {
+  let status = Number.isInteger(err?.status)
     ? err.status
     : Number.isInteger(err?.statusCode)
       ? err.statusCode
       : null;
-  const rawCode =
+  let code =
     typeof err?.code === 'string' && SAFE_ERROR_CODE_RE.test(err.code.trim())
       ? err.code.trim()
       : null;
+  let detail = '';
+
+  // Check structured SDK error payloads first (e.g., err.error, err.body.error)
+  const nestedError =
+    err?.error && typeof err.error === 'object'
+      ? err.error
+      : err?.body?.error && typeof err.body.error === 'object'
+        ? err.body.error
+        : null;
+  if (nestedError) {
+    if (status === null && Number.isInteger(nestedError.code)) {
+      status = nestedError.code;
+    }
+    if (!code && typeof nestedError.status === 'string' && SAFE_ERROR_CODE_RE.test(nestedError.status.trim())) {
+      code = nestedError.status.trim();
+    }
+    if (typeof nestedError.message === 'string' && nestedError.message.trim()) {
+      detail = nestedError.message.trim();
+    }
+  }
+
+  // Parse JSON-encoded API error payloads inside err.message (common in @google/genai ApiError)
+  const rawMessage = typeof err?.message === 'string' ? err.message.trim() : '';
+  if (!detail && rawMessage) {
+    const jsonStart = rawMessage.indexOf('{');
+    if (jsonStart !== -1 && rawMessage.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(rawMessage.slice(jsonStart));
+        const apiErr = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+        if (status === null && Number.isInteger(apiErr?.code)) {
+          status = apiErr.code;
+        }
+        if (!code && typeof apiErr?.status === 'string' && SAFE_ERROR_CODE_RE.test(apiErr.status.trim())) {
+          code = apiErr.status.trim();
+        }
+        if (typeof apiErr?.message === 'string' && apiErr.message.trim()) {
+          detail = apiErr.message.trim();
+        }
+      } catch {
+        // Not valid JSON; fall through to rawMessage scrubbing
+      }
+    }
+    if (!detail) {
+      detail = rawMessage;
+    }
+  }
+
+  return {
+    status,
+    code,
+    detail: scrubSensitiveErrorText(detail),
+  };
+}
+
+function formatDetailSentence(detail) {
+  if (!detail) return '';
+  const cleaned = detail.replace(/[.]+$/, '').trim();
+  return cleaned ? `${cleaned}.` : '';
+}
+
+export function formatSafeGeminiError(err, operation = 'request') {
+  if (err?.isSafeSummary && typeof err.message === 'string' && err.message.trim()) {
+    return err.message.trim();
+  }
+
+  const { status: rawStatus, code: rawCode, detail } = extractUpstreamApiErrorInfo(err);
   const upperCode = rawCode ? rawCode.toUpperCase() : '';
   const rawName =
     typeof err?.name === 'string' && SAFE_ERROR_CODE_RE.test(err.name.trim())
       ? err.name.trim()
       : '';
+  const detailSentence = formatDetailSentence(detail);
 
   if (rawName === 'AbortError' || upperCode === 'ABORT_ERR') {
-    return `Gemini ${operation} was aborted.`;
+    return `Gemini ${operation} was cancelled.`;
   }
   if (rawStatus === 400 || upperCode === 'INVALID_ARGUMENT') {
-    return 'Invalid request sent to Gemini API (HTTP 400).';
+    return detailSentence
+      ? `Invalid Gemini API request (HTTP 400): ${detailSentence} Open Settings (⌘,) to verify your App AI model and try again.`
+      : 'Invalid Gemini API request (HTTP 400). Open Settings (⌘,) to verify your App AI model and try again.';
   }
   if (rawStatus === 401 || upperCode === 'UNAUTHENTICATED') {
-    return 'Authentication failed (HTTP 401): verify your credentials and try again.';
+    return detailSentence
+      ? `Authentication failed (HTTP 401): ${detailSentence} Open Settings (⌘,) -> Configure App AI to verify your credentials.`
+      : 'Authentication failed (HTTP 401). Open Settings (⌘,) -> Configure App AI to verify your credentials.';
   }
   if (rawStatus === 403 || upperCode === 'PERMISSION_DENIED') {
-    return 'Permission denied (HTTP 403): verify API access and project permissions.';
+    return detailSentence
+      ? `Permission denied (HTTP 403): ${detailSentence} Open Settings (⌘,) -> Configure App AI to check API access, billing tier, or project permissions.`
+      : 'Permission denied (HTTP 403). Open Settings (⌘,) -> Configure App AI to check API access, billing tier, or project permissions.';
   }
   if (rawStatus === 404 || upperCode === 'NOT_FOUND') {
-    return 'Requested Gemini model or endpoint was not found (HTTP 404).';
+    return detailSentence
+      ? `Gemini model or endpoint not found (HTTP 404): ${detailSentence} Open Settings (⌘,) to verify the App AI model ID.`
+      : 'Requested Gemini model or endpoint was not found (HTTP 404). Open Settings (⌘,) to verify the App AI model ID.';
   }
   if (rawStatus === 429 || upperCode === 'RESOURCE_EXHAUSTED') {
-    return 'Gemini API rate limit or quota exceeded (HTTP 429).';
+    return detailSentence
+      ? `Gemini API rate limit or quota exceeded (HTTP 429): ${detailSentence} Wait a moment and retry, or check your quota and billing tier.`
+      : 'Gemini API rate limit or quota exceeded (HTTP 429). Wait a moment and retry, or check your quota and billing tier.';
   }
   if (rawStatus !== null && rawStatus >= 500 && rawStatus <= 599) {
-    return `Upstream Gemini service error (HTTP ${rawStatus}).`;
+    return detailSentence
+      ? `Upstream Gemini service error (HTTP ${rawStatus}): ${detailSentence} Retry in a few moments.`
+      : `Upstream Gemini service error (HTTP ${rawStatus}). Retry in a few moments.`;
   }
   if (upperCode === 'UNAVAILABLE' || upperCode === 'INTERNAL') {
-    return `Upstream Gemini service error (${rawCode}).`;
+    return detailSentence
+      ? `Upstream Gemini service error (${rawCode}): ${detailSentence} Retry in a few moments.`
+      : `Upstream Gemini service error (${rawCode}). Retry in a few moments.`;
   }
   if (
     upperCode === 'ENOTFOUND' ||
@@ -179,21 +284,30 @@ function formatSafeGeminiError(err, operation = 'request') {
     upperCode === 'ETIMEDOUT' ||
     upperCode === 'UND_ERR_CONNECT_TIMEOUT'
   ) {
-    return `Network error (${rawCode}): could not reach Gemini API.`;
+    return `Network error (${rawCode}): could not reach the Gemini API. Check your internet connection and retry.`;
   }
   if (rawStatus !== null && rawCode) {
-    return `Upstream Gemini ${operation} failed (HTTP ${rawStatus}, ${rawCode}).`;
+    return detailSentence
+      ? `Gemini ${operation} failed (HTTP ${rawStatus}, ${rawCode}): ${detailSentence}`
+      : `Gemini ${operation} failed (HTTP ${rawStatus}, ${rawCode}). Check Settings (⌘,) and try again.`;
   }
   if (rawStatus !== null) {
-    return `Upstream Gemini ${operation} failed (HTTP ${rawStatus}).`;
+    return detailSentence
+      ? `Gemini ${operation} failed (HTTP ${rawStatus}): ${detailSentence}`
+      : `Gemini ${operation} failed (HTTP ${rawStatus}). Check Settings (⌘,) and try again.`;
   }
   if (rawCode) {
-    return `Upstream Gemini ${operation} failed (${rawCode}).`;
+    return detailSentence
+      ? `Gemini ${operation} failed (${rawCode}): ${detailSentence}`
+      : `Gemini ${operation} failed (${rawCode}). Check Settings (⌘,) and try again.`;
+  }
+  if (detailSentence) {
+    return `Gemini ${operation} failed: ${detailSentence}`;
   }
   if (rawName && rawName !== 'Error') {
-    return `Upstream Gemini ${operation} failed (${rawName}).`;
+    return `Gemini ${operation} failed (${rawName}). Check Settings (⌘,) and your network connection.`;
   }
-  return `Upstream Gemini ${operation} failed. Check your credentials and network connection.`;
+  return `Gemini ${operation} failed. Check your App AI credentials in Settings (⌘,) and network connection.`;
 }
 
 function formatBackendLabel(backend) {
@@ -212,7 +326,7 @@ export class GeminiService {
     this.authProbe = typeof options.authProbe === 'function' ? options.authProbe : null;
     this.modelProbe = typeof options.modelProbe === 'function' ? options.modelProbe : null;
     this.client = options.client || null;
-    this.timeoutMs = options.timeoutMs ?? 90000;
+    this.timeoutMs = options.timeoutMs ?? 180000;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 15000;
     this.lastValues = {};
   }
@@ -600,34 +714,38 @@ export class GeminiService {
         })
       : null;
 
-    let response;
+    let interaction;
     try {
-      const generatePromise = ai.models.generateContent({
-        model: activeModel,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { inlineData: { mimeType: inputMimeType, data: cleanBase64 } },
-              { text: finalPrompt },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['IMAGE'],
-          systemInstruction: SYSTEM_INSTRUCTION,
-          temperature: 0.7,
-          abortSignal: abortController.signal,
+      if (!ai?.interactions || typeof ai.interactions.create !== 'function') {
+        throw createSafeSummaryError(
+          'Gemini SDK client does not support interactions.create(). Upgrade @google/genai to >= 3.8.0.'
+        );
+      }
+      const generatePromise = ai.interactions.create(
+        {
+          model: activeModel,
+          system_instruction: SYSTEM_INSTRUCTION,
+          input: [
+            { type: 'image', mime_type: inputMimeType, data: cleanBase64 },
+            { type: 'text', text: finalPrompt },
+          ],
+          response_format: { type: 'image' },
+          store: false,
         },
-      });
+        {
+          signal: abortController.signal,
+          timeout: effectiveTimeoutMs,
+        }
+      );
       generatePromise.catch(() => {});
       const racers = [generatePromise, timeoutPromise];
       if (cancelPromise) racers.push(cancelPromise);
-      response = await Promise.race(racers);
+      interaction = await Promise.race(racers);
     } catch (err) {
       const summary = formatSafeGeminiError(err, 'refinement');
       const wrapped = new Error(summary);
       if (err?.status !== undefined) wrapped.status = err.status;
+      else if (err?.statusCode !== undefined) wrapped.status = err.statusCode;
       if (err?.code !== undefined) wrapped.code = err.code;
       throw wrapped;
     } finally {
@@ -639,23 +757,58 @@ export class GeminiService {
       }
     }
 
-    const blockReason = response?.promptFeedback?.blockReason ?? null;
-    const candidate = response?.candidates?.[0] ?? null;
-    const finishReason = candidate?.finishReason ?? null;
-    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-    const imagePart = parts.find((p) => p?.inlineData?.data);
-    const hasInvalidFinishReason =
-      finishReason !== null && finishReason !== undefined && finishReason !== 'STOP';
+    const status = typeof interaction?.status === 'string' ? interaction.status : null;
+    const interactionErrors = Array.isArray(interaction?.errors) ? interaction.errors : [];
+    const firstError = interactionErrors.find((e) => e && (e.message || e.code)) ?? null;
+    const errorDetail = firstError
+      ? scrubSensitiveErrorText(
+          [firstError.code, firstError.message].filter(Boolean).join(': ')
+        )
+      : '';
 
-    if (blockReason || !candidate || hasInvalidFinishReason || !imagePart) {
+    let outputImage =
+      interaction?.output_image && typeof interaction.output_image.data === 'string' && interaction.output_image.data.trim()
+        ? {
+            data: interaction.output_image.data,
+            mimeType: interaction.output_image.mime_type || interaction.output_image.mimeType || 'image/png',
+          }
+        : null;
+
+    if (!outputImage && Array.isArray(interaction?.steps)) {
+      for (let i = interaction.steps.length - 1; i >= 0; i--) {
+        const step = interaction.steps[i];
+        if (step?.type !== 'model_output' || !Array.isArray(step.content)) continue;
+        for (let j = step.content.length - 1; j >= 0; j--) {
+          const item = step.content[j];
+          if (item?.type === 'image' && typeof item.data === 'string' && item.data.trim()) {
+            outputImage = {
+              data: item.data,
+              mimeType: item.mime_type || item.mimeType || 'image/png',
+            };
+            break;
+          }
+        }
+        if (outputImage) break;
+      }
+    }
+
+    const hasFailedStatus = status !== null && status !== 'completed';
+    if (hasFailedStatus || errorDetail || !outputImage) {
+      const outputText = scrubSensitiveErrorText(
+        typeof interaction?.output_text === 'string' ? interaction.output_text : ''
+      );
+      const reason =
+        errorDetail ||
+        (hasFailedStatus ? `status="${status}"` : '') ||
+        (outputText ? `model returned text instead of an image ("${outputText}")` : 'model returned no image output');
       throw new Error(
-        `Gemini image refinement failed: model="${activeModel}", finishReason="${finishReason ?? 'NONE'}", blockReason="${blockReason ?? 'NONE'}"`
+        `Gemini image refinement failed for "${activeModel}": ${reason}. Try adjusting your prompt or verify your App AI model in Settings (⌘,).`
       );
     }
 
     return {
-      image: imagePart.inlineData.data.replace(/\s+/g, ''),
-      mimeType: imagePart.inlineData.mimeType?.trim() || 'image/png',
+      image: outputImage.data.replace(/\s+/g, ''),
+      mimeType: String(outputImage.mimeType || 'image/png').trim() || 'image/png',
     };
   }
 }

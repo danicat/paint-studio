@@ -23,6 +23,7 @@ import {
   DEFAULT_MODEL,
   STYLE_PRESETS,
   detectImageMimeType,
+  formatSafeGeminiError,
   GeminiService,
 } from '../server/services/gemini.mjs';
 import {
@@ -346,25 +347,23 @@ describe('Gemini Service: detectImageMimeType & Strict .env Auth', () => {
   });
 });
 
-describe('Gemini Service: refineImage()', () => {
-  test('combines preset + prompt and returns refined { image, mimeType }', async () => {
+describe('Gemini Service: refineImage() via Interactions API', () => {
+  test('combines preset + prompt via interactions.create() without temperature and extracts output_image or steps image', async () => {
     let capturedReq = null;
+    let capturedOpts = null;
     const service = new GeminiService({
       client: {
-        models: {
-          generateContent: async (req) => {
+        interactions: {
+          create: async (req, opts) => {
             capturedReq = req;
+            capturedOpts = opts;
             return {
-              candidates: [
-                {
-                  finishReason: 'STOP',
-                  content: {
-                    parts: [
-                      { inlineData: { data: 'dGVzdC1vdXRwdXQ=', mimeType: 'image/png' } },
-                    ],
-                  },
-                },
-              ],
+              status: 'completed',
+              output_image: {
+                type: 'image',
+                data: 'dGVzdC1vdXRwdXQ=',
+                mime_type: 'image/png',
+              },
             };
           },
         },
@@ -379,15 +378,117 @@ describe('Gemini Service: refineImage()', () => {
 
     assert.deepEqual(result, { image: 'dGVzdC1vdXRwdXQ=', mimeType: 'image/png' });
     assert.equal(capturedReq.model, DEFAULT_MODEL);
-    assert.equal(capturedReq.contents[0].parts[0].inlineData.mimeType, 'image/png');
-    assert.ok(capturedReq.contents[0].parts[1].text.includes(STYLE_PRESETS['2d-anime']));
-    assert.ok(capturedReq.contents[0].parts[1].text.includes('make it brighter'));
+    assert.equal(capturedReq.store, false);
+    assert.deepEqual(capturedReq.response_format, { type: 'image' });
+    assert.equal('temperature' in capturedReq, false, 'must not send deprecated temperature');
+    assert.equal('generation_config' in capturedReq, false);
+    assert.equal(typeof capturedReq.system_instruction, 'string');
+    assert.equal(capturedReq.input[0].type, 'image');
+    assert.equal(capturedReq.input[0].mime_type, 'image/png');
+    assert.equal(capturedReq.input[1].type, 'text');
+    assert.ok(capturedReq.input[1].text.includes(STYLE_PRESETS['2d-anime']));
+    assert.ok(capturedReq.input[1].text.includes('make it brighter'));
+    assert.ok(capturedOpts?.signal instanceof AbortSignal);
+    assert.equal(typeof capturedOpts?.timeout, 'number');
+
+    // Also handles responses where image is delivered inside interaction.steps (without output_image helper)
+    const stepsService = new GeminiService({
+      client: {
+        interactions: {
+          create: async () => ({
+            status: 'completed',
+            steps: [
+              {
+                type: 'model_output',
+                content: [{ type: 'image', data: 'c3RlcC1pbWFnZQ==', mime_type: 'image/jpeg' }],
+              },
+            ],
+          }),
+        },
+      },
+    });
+    const stepsResult = await stepsService.refineImage({
+      image: VALID_PNG_DATA_URL,
+      preset: 'polish',
+    });
+    assert.deepEqual(stepsResult, { image: 'c3RlcC1pbWFnZQ==', mimeType: 'image/jpeg' });
   });
 
-  test('fails fast on invalid inputs, safety blocks, non-STOP finishReason, and missing image', async () => {
+  test('constructs real @google/genai >= 3.8.0 clients with interactions.create() across BOTH gemini_api and gemini_enterprise backends (zero model fallback)', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-both-backends-'));
+    const restoreEnv = installHermeticProcessEnv({ fakeHome: tempDir });
+    const envPath = resolveEnvPath(tempDir);
+
+    try {
+      // 1. gemini_api backend
+      fs.writeFileSync(
+        envPath,
+        'GOOGLE_GENAI_USE_ENTERPRISE=false\nGEMINI_API_KEY=AIzaSyTestApiKey1234567890abcdef\n',
+        { mode: 0o600 }
+      );
+      const apiService = new GeminiService({ dataDir: tempDir });
+      const apiClient = await apiService.getClient();
+      assert.equal(typeof apiClient.interactions?.create, 'function');
+      assert.equal(apiService.getSettings().auth.backend, 'gemini_api');
+
+      const seenModelsApi = [];
+      apiClient.interactions.create = async (req) => {
+        seenModelsApi.push(req.model);
+        return {
+          status: 'completed',
+          output_image: { type: 'image', data: 'YXBpLWltZw==', mime_type: 'image/png' },
+        };
+      };
+      const apiOut = await apiService.refineImage({
+        image: VALID_PNG_DATA_URL,
+        preset: 'polish',
+      });
+      assert.equal(apiOut.image, 'YXBpLWltZw==');
+      assert.deepEqual(seenModelsApi, ['gemini-nano-banana-3']);
+
+      // 2. gemini_enterprise (ADC) backend
+      apiService.configureEnterpriseAuth({ project: 'ent-proj', location: 'global' });
+      const entClient = await apiService.getClient();
+      assert.equal(typeof entClient.interactions?.create, 'function');
+      assert.equal(apiService.getSettings().auth.backend, 'gemini_enterprise');
+
+      const seenModelsEnt = [];
+      entClient.interactions.create = async (req) => {
+        seenModelsEnt.push(req.model);
+        const err = new Error(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'Unsupported parameter in request.',
+              status: 'INVALID_ARGUMENT',
+            },
+          })
+        );
+        err.status = 400;
+        throw err;
+      };
+      // Zero silent fallback to nano-banana-2.1 on HTTP 400: fails fast with real reason + recovery step
+      await assert.rejects(
+        () => apiService.refineImage({ image: VALID_PNG_DATA_URL, preset: 'watercolor' }),
+        (err) => {
+          assert.equal(err.status, 400);
+          assert.match(err.message, /HTTP 400/);
+          assert.match(err.message, /Unsupported parameter in request/);
+          assert.match(err.message, /Settings \(⌘,\)/);
+          return true;
+        }
+      );
+      assert.deepEqual(seenModelsEnt, ['gemini-nano-banana-3']);
+    } finally {
+      restoreEnv();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('fails fast on invalid inputs, failed interaction status, interaction errors, and missing image', async () => {
     const makeService = (response) =>
       new GeminiService({
-        client: { models: { generateContent: async () => response } },
+        client: { interactions: { create: async () => response } },
       });
 
     await assert.rejects(
@@ -405,27 +506,32 @@ describe('Gemini Service: refineImage()', () => {
 
     await assert.rejects(
       () =>
-        makeService({ promptFeedback: { blockReason: 'SAFETY' } }).refineImage({
+        makeService({
+          status: 'failed',
+          errors: [{ code: 'SAFETY', message: 'Blocked by safety filter' }],
+        }).refineImage({
           image: VALID_PNG_DATA_URL,
           preset: 'polish',
         }),
-      /blockReason="SAFETY"/
+      /SAFETY: Blocked by safety filter/
     );
 
     await assert.rejects(
       () =>
         makeService({
-          candidates: [{ finishReason: 'OTHER', content: { parts: [] } }],
+          status: 'cancelled',
         }).refineImage({ image: VALID_PNG_DATA_URL, preset: 'polish' }),
-      /finishReason="OTHER"/
+      /status="cancelled"/
     );
 
     await assert.rejects(
       () =>
         makeService({
-          candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'no img' }] } }],
+          status: 'completed',
+          output_text: 'I cannot edit this image.',
+          steps: [{ type: 'model_output', content: [{ type: 'text', text: 'I cannot edit this image.' }] }],
         }).refineImage({ image: VALID_PNG_DATA_URL, preset: 'polish' }),
-      /Gemini image refinement failed/
+      /returned text instead of an image.*I cannot edit this image/
     );
   });
 
@@ -434,9 +540,9 @@ describe('Gemini Service: refineImage()', () => {
     const service = new GeminiService({
       timeoutMs: 15,
       client: {
-        models: {
-          generateContent: (req) => {
-            seenSignal = req.config.abortSignal;
+        interactions: {
+          create: (_req, opts) => {
+            seenSignal = opts?.signal;
             return new Promise(() => {});
           },
         },
@@ -454,12 +560,32 @@ describe('Gemini Service: refineImage()', () => {
     assert.equal(seenSignal.aborted, true);
   });
 
-  test('refineImage returns safe non-secret summary when SDK error contains raw credentials', async () => {
+  test('formatSafeGeminiError surfaces plain-English HTTP 400 causes + recovery steps while scrubbing raw credentials', async () => {
+    // 1. JSON ApiError HTTP 400 preserves real reason + recovery guidance
+    const err400 = new Error(
+      '{"error":{"code":400,"message":"temperature is not supported for this model.","status":"INVALID_ARGUMENT"}}'
+    );
+    err400.status = 400;
+    const msg400 = formatSafeGeminiError(err400, 'refinement');
+    assert.match(msg400, /HTTP 400/);
+    assert.match(msg400, /temperature is not supported for this model/);
+    assert.match(msg400, /Settings \(⌘,\)/);
+
+    // 2. Structured statusCode + body.error.message (Speakeasy Interactions error)
+    const errSpeakeasy = new Error('API error occurred');
+    errSpeakeasy.statusCode = 400;
+    errSpeakeasy.body = { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid mime_type provided.' } };
+    const msgSpeakeasy = formatSafeGeminiError(errSpeakeasy, 'refinement');
+    assert.match(msgSpeakeasy, /HTTP 400/);
+    assert.match(msgSpeakeasy, /Invalid mime_type provided/);
+    assert.match(msgSpeakeasy, /Settings \(⌘,\)/);
+
+    // 3. Raw API key / URL query strings are strictly scrubbed on refineImage error
     const leakyKey = 'AIzaSyRefineSecretKey1234567890abc';
     const service = new GeminiService({
       client: {
-        models: {
-          generateContent: async () => {
+        interactions: {
+          create: async () => {
             const err = new Error(`Request failed https://api.test?key=${leakyKey}`);
             err.status = 429;
             throw err;
@@ -476,6 +602,7 @@ describe('Gemini Service: refineImage()', () => {
         }),
       (err) => {
         assert.match(err.message, /HTTP 429/);
+        assert.match(err.message, /Wait a moment and retry/i);
         assert.equal(err.status, 429);
         assert.ok(!err.message.includes(leakyKey), 'must never echo raw API key');
         assert.ok(!err.message.includes('?key='), 'must never echo raw URL query');
