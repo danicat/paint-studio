@@ -1,4 +1,5 @@
 node_modules/
+.paint-studio/
 .antigravity_sketches/
 .DS_Store
 *.log
