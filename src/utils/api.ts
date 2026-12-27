@@ -32,7 +32,7 @@ import {
   LoopbackFetchError,
   type LoopbackFetchOptions,
 } from '@danicat/mcp-app-kit-ui/loopback';
-import type { ModelPreset, ModelTestResult } from '@danicat/mcp-app-kit-ui/model-picker';
+import type { ModelTestResult } from '@danicat/mcp-app-kit-ui/model-picker';
 import {
   resolveEffectiveSettings,
   type SettingsScope,
@@ -51,7 +51,6 @@ export type {
   AuthBackend,
   AuthStatusSnapshot,
   LoopbackFetchOptions,
-  ModelPreset,
   ModelTestResult,
   SettingsScope,
   ToolbarLayout,
@@ -61,24 +60,6 @@ export type {
 export type SaveFormat = 'psd' | 'png' | 'jpg' | 'webp';
 
 export const DEFAULT_AI_MODEL = 'gemini-nano-banana-3';
-
-export const AI_MODEL_PRESETS: readonly ModelPreset[] = Object.freeze([
-  {
-    id: 'gemini-nano-banana-3',
-    label: 'Nano Banana 3',
-    description: 'Default refinement model (Gemini 4)',
-  },
-  {
-    id: 'gemini-nano-banana-2.1',
-    label: 'Nano Banana 2.1',
-    description: 'High-quality Gemini image refinement',
-  },
-  {
-    id: 'gemini-3.1-flash-lite-image',
-    label: 'Nano Banana 2 Lite',
-    description: 'Fast lightweight image refinement',
-  },
-]);
 
 export interface AuthStatusInfo {
   configured: boolean;

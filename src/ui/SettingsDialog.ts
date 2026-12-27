@@ -42,7 +42,6 @@ import {
 } from '@danicat/mcp-app-kit-ui/toolbar';
 import logoSvg from '../../assets/logo.svg?raw';
 import {
-  AI_MODEL_PRESETS,
   DEFAULT_AI_MODEL,
   DEFAULT_PAINT_STUDIO_PREFERENCES,
   callAppGetSettings,
@@ -52,7 +51,6 @@ import {
   getActiveWorktree,
   getAuthSettings,
   getPreferencesSnapshot,
-  getToolbarLayoutMode,
   getUserThemePreference,
   setPreferencesSnapshot,
   setToolbarLayoutMode,
@@ -60,11 +58,10 @@ import {
   toAuthStatusSnapshot,
   type CanvasPreset,
   type PaintStudioPreferences,
+  type PreferencePatch,
   type ThemePreference,
 } from '../utils/api.ts';
-import { ICONS } from './icons.ts';
 import { getDefaultModalStack } from './Modal.ts';
-import { NotificationManager } from './Notification.ts';
 
 export interface SettingsDialogOptions {
   onOpenConfigureAi: () => void | Promise<void>;
@@ -80,6 +77,15 @@ const CANVAS_PRESETS: Array<{ value: CanvasPreset; label: string }> = [
 
 type TieredSettingKey = 'canvasPreset' | 'theme' | 'toolbarLayout' | 'refineModel';
 type ManualOverrideKey = 'canvasPreset' | 'theme';
+type KitThemePreference = 'system' | 'light' | 'dark';
+
+function toKitTheme(pref: ThemePreference): KitThemePreference {
+  return pref === 'host' ? 'system' : pref;
+}
+
+function fromKitTheme(pref: KitThemePreference): ThemePreference {
+  return pref === 'system' ? 'host' : pref;
+}
 
 function workspaceDisplayLabel(workspacePath: string): string {
   const repo = getActiveWorktree()?.repo?.trim();
@@ -91,8 +97,9 @@ function workspaceDisplayLabel(workspacePath: string): string {
 }
 
 /**
- * Sole sanctioned `<dialog closedby="any">` Settings modal in Paint Studio,
- * powered by `@danicat/mcp-app-kit-ui/settings-dialog` and two-tier
+ * Sole sanctioned transactional Settings modal in Paint Studio, powered by
+ * `@danicat/mcp-app-kit-ui/settings-dialog` (Pattern A Save/Cancel footer,
+ * unsaved-changes guard, live theme preview revert) and two-tier
  * `@danicat/mcp-app-kit-ui/settings` (`General` + `This Workspace`).
  */
 export class SettingsDialog {
@@ -103,10 +110,10 @@ export class SettingsDialog {
   private readonly presetSelect: HTMLSelectElement;
   private readonly themeButtons: HTMLButtonElement[];
   private readonly overrideSlots: Record<ManualOverrideKey, HTMLElement>;
-  private readonly statusContainer: HTMLElement;
-  private readonly statusText: HTMLElement;
   private readonly shortcutHandler: (e: KeyboardEvent) => void;
   private snapshot: TwoTierSettingsSnapshot<PaintStudioPreferences>;
+  private draftPatch: Partial<PaintStudioPreferences> = {};
+  private draftResets = new Set<TieredSettingKey>();
 
   constructor(options: SettingsDialogOptions) {
     this.options = options;
@@ -118,23 +125,42 @@ export class SettingsDialog {
       titleId: 'settings-dialog-title',
       bindShortcut: false,
       modalStack: getDefaultModalStack(),
+      transactional: true,
+      saveLabel: 'Save',
+      cancelLabel: 'Cancel',
+      closeOnSave: true,
+      themePreview: {
+        getCurrent: () => toKitTheme(getUserThemePreference()),
+        apply: (pref) => {
+          setUserThemePreference(fromKitTheme(pref));
+        },
+      },
+      onSave: async () => {
+        await this.commitPendingChanges();
+      },
+      onDiscard: () => {
+        this.discardPendingChanges();
+      },
       scopes: {
         workspaceBound: Boolean(initialWorkspace),
         workspaceLabel: workspaceDisplayLabel(initialWorkspace),
         initialScope: 'global',
-        onScopeChange: (scope) => {
-          this.modelSelector.setScope(scope);
-          this.toolbarLayoutSetting.setScope(scope);
+        onScopeChange: () => {
+          this.draftPatch = {};
+          this.draftResets.clear();
           this.renderForActiveScope();
         },
       },
       onOpen: () => {
         this.syncOnOpen();
       },
+      onClose: () => {
+        this.applyEffectiveUiPreferences(this.snapshot.effective);
+      },
     });
     this.handle.dialog.id = 'paint-studio-settings-dialog';
 
-    // Shadow-DOM styles for Paint Studio's header brand mark and sticky footer inside the dialog shell
+    // Shadow-DOM styles for Paint Studio's header brand mark inside the shared kit shell
     if (this.handle.shadowRoot) {
       const shadowStyle = document.createElement('style');
       shadowStyle.textContent = `
@@ -160,37 +186,6 @@ export class SettingsDialog {
           display: block;
           overflow: visible;
         }
-        .settings-footer {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-          padding: 12px 20px;
-          background-color: var(--ui-surface);
-          border-top: var(--ui-border-width) solid var(--ui-border-subtle);
-          flex-shrink: 0;
-          font-family: var(--ui-font-sans);
-          font-size: 12px;
-          color: var(--ui-text-secondary);
-        }
-        .settings-save-status {
-          display: inline-flex;
-          align-items: center;
-          gap: 5px;
-          color: var(--ui-text-secondary);
-          min-width: 0;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-        }
-        .settings-save-status svg {
-          width: 14px;
-          height: 14px;
-          flex-shrink: 0;
-        }
-        #settings-done-btn {
-          margin-left: auto;
-        }
       `;
       this.handle.shadowRoot.appendChild(shadowStyle);
     }
@@ -211,7 +206,7 @@ export class SettingsDialog {
       }
       e.preventDefault();
       if (this.handle.dialog.open) {
-        this.close();
+        this.handle.requestClose();
       } else {
         this.open();
       }
@@ -240,22 +235,25 @@ export class SettingsDialog {
       void this.options.onOpenConfigureAi();
     });
 
-    // Shared App AI Model Picker (@danicat/mcp-app-kit-ui/model-picker)
+    // Shared App AI Model Picker in transactional form mode (preset-free, gated by live Test)
     this.modelSelector = createModelSelector({
+      mode: 'form',
       title: 'App AI Model',
-      description: 'Used by Gemini Refine. Pick a preset or enter any custom Gemini model ID.',
+      description: 'Used by Gemini Refine. Enter any Gemini model ID and test it before saving.',
       defaultModel: DEFAULT_AI_MODEL,
-      presets: AI_MODEL_PRESETS,
       scope: this.handle.getScope(),
       snapshot: this.buildModelSnapshot(),
-      onSave: async (modelId, scope) => {
-        await this.updateTieredSetting('refineModel', modelId, scope);
-      },
       onTest: async (modelId): Promise<ModelTestResult> => {
         return await this.runLiveModelTest(modelId);
       },
-      onResetWorkspaceOverride: async () => {
-        await this.resetWorkspaceKey('refineModel');
+      onChange: (_modelId, state) => {
+        if (state.dirty && this.handle.getScope() === 'workspace') {
+          this.draftResets.delete('refineModel');
+        }
+        this.syncDraftState();
+      },
+      onResetWorkspaceOverride: () => {
+        this.stageResetWorkspaceKey('refineModel');
       },
     });
     this.handle.body.appendChild(this.modelSelector.element);
@@ -307,27 +305,15 @@ export class SettingsDialog {
       defaultLayout: 'wrap',
       scope: this.handle.getScope(),
       snapshot: this.buildToolbarLayoutSnapshot(),
-      onChange: async (layout: ToolbarLayout, scope: SettingsScope) => {
-        await this.updateTieredSetting('toolbarLayout', layout, scope);
+      onChange: (layout: ToolbarLayout) => {
+        this.stageSetting('toolbarLayout', layout);
       },
-      onResetWorkspaceOverride: async () => {
-        await this.resetWorkspaceKey('toolbarLayout');
+      onResetWorkspaceOverride: () => {
+        this.stageResetWorkspaceKey('toolbarLayout');
       },
     });
     appearanceCard.appendChild(this.toolbarLayoutSetting.element);
     this.handle.body.appendChild(appearanceCard);
-
-    // Compact footer with save confirmation (hidden until an edit occurs) & Done button
-    const footer = document.createElement('footer');
-    footer.className = 'settings-footer';
-    footer.innerHTML = `
-      <span id="settings-save-status" class="settings-save-status" hidden>
-        ${ICONS.check}
-        <span id="settings-save-status-text"></span>
-      </span>
-      <button type="button" id="settings-done-btn" class="kit-btn kit-btn-primary">Done</button>
-    `;
-    this.handle.dialog.querySelector('.kit-settings-shell')?.appendChild(footer);
 
     this.presetSelect = canvasCard.querySelector('#settings-canvas-preset') as HTMLSelectElement;
     this.themeButtons = Array.from(
@@ -337,24 +323,29 @@ export class SettingsDialog {
       canvasPreset: canvasCard.querySelector('#settings-override-canvasPreset') as HTMLElement,
       theme: appearanceCard.querySelector('#settings-override-theme') as HTMLElement,
     };
-    this.statusContainer = footer.querySelector('#settings-save-status') as HTMLElement;
-    this.statusText = footer.querySelector('#settings-save-status-text') as HTMLElement;
 
     this.presetSelect.addEventListener('change', () => {
       const val = this.presetSelect.value as CanvasPreset;
-      void this.updateTieredSetting('canvasPreset', val);
+      this.stageSetting('canvasPreset', val);
     });
 
     for (const btn of this.themeButtons) {
       btn.addEventListener('click', () => {
         const pref = btn.dataset.themePref as ThemePreference;
-        void this.updateTieredSetting('theme', pref);
+        this.stageSetting('theme', pref);
       });
     }
+  }
 
-    footer.querySelector('#settings-done-btn')?.addEventListener('click', () => {
-      this.close();
-    });
+  private hasPersistedWorkspaceOverride(key: TieredSettingKey): boolean {
+    if (!this.snapshot.workspaceBound) return false;
+    if (key === 'refineModel') {
+      return (
+        isWorkspaceOverridden(this.snapshot, 'refineModel') ||
+        isWorkspaceOverridden(this.snapshot, 'aiModel')
+      );
+    }
+    return isWorkspaceOverridden(this.snapshot, key);
   }
 
   private buildModelSnapshot(): ModelSelectorSnapshot {
@@ -370,31 +361,52 @@ export class SettingsDialog {
         typeof rawGlobal === 'string' && rawGlobal.trim() ? rawGlobal.trim() : undefined,
       workspaceModel:
         typeof rawWorkspace === 'string' && rawWorkspace.trim() ? rawWorkspace.trim() : undefined,
-      workspaceOverridden:
-        this.snapshot.workspaceBound &&
-        (isWorkspaceOverridden(this.snapshot, 'refineModel') ||
-          isWorkspaceOverridden(this.snapshot, 'aiModel')),
+      workspaceOverridden: this.hasPersistedWorkspaceOverride('refineModel'),
       workspaceBound: this.snapshot.workspaceBound,
       defaultModel,
     };
   }
 
-  private buildToolbarLayoutSnapshot(): ToolbarLayoutSnapshot {
+  private buildToolbarLayoutSnapshot(
+    snap: TwoTierSettingsSnapshot<PaintStudioPreferences> = this.snapshot
+  ): ToolbarLayoutSnapshot {
     return {
-      globalLayout: this.snapshot.global.toolbarLayout,
-      workspaceLayout: this.snapshot.workspace.toolbarLayout,
+      globalLayout: snap.global.toolbarLayout,
+      workspaceLayout: snap.workspace.toolbarLayout,
       workspaceOverridden:
-        this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, 'toolbarLayout'),
-      workspaceBound: this.snapshot.workspaceBound,
+        snap.workspaceBound && isWorkspaceOverridden(snap, 'toolbarLayout'),
+      workspaceBound: snap.workspaceBound,
       defaultLayout: 'wrap',
     };
+  }
+
+  private buildDraftSnapshot(): TwoTierSettingsSnapshot<PaintStudioPreferences> {
+    let next = this.snapshot;
+    for (const key of this.draftResets) {
+      next = resetWorkspaceOverrideKey(next, key);
+      if (key === 'refineModel') {
+        next = resetWorkspaceOverrideKey(next, 'aiModel');
+      }
+    }
+    const scope = this.handle.getScope();
+    const patch: Partial<PaintStudioPreferences> = { ...this.draftPatch };
+    if (this.modelSelector.isDirty()) {
+      const modelId = this.modelSelector.getModelId();
+      if (modelId) {
+        patch.refineModel = modelId;
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      next = applySettingsPatch(next, scope, patch);
+    }
+    return next;
   }
 
   private async runLiveModelTest(modelId: string): Promise<ModelTestResult> {
     if (typeof window === 'undefined' || window.parent === window) {
       return {
         ok: false,
-        message: 'Live model probing requires an active MCP host connection.',
+        message: 'Live model testing requires an active MCP host connection.',
       };
     }
     return await callTestModel(modelId);
@@ -407,79 +419,157 @@ export class SettingsDialog {
     setToolbarLayoutMode(layout);
   }
 
-  private async updateTieredSetting<K extends TieredSettingKey>(
+  private getScopedBaselineValue<K extends 'canvasPreset' | 'theme' | 'toolbarLayout'>(
     key: K,
-    value: PaintStudioPreferences[K],
-    explicitScope?: SettingsScope
-  ): Promise<void> {
-    const scope: SettingsScope = explicitScope ?? this.handle.getScope();
-    this.snapshot = applySettingsPatch(this.snapshot, scope, { [key]: value });
-    setPreferencesSnapshot(this.snapshot);
-    this.applyEffectiveUiPreferences(this.snapshot.effective);
-    this.renderForActiveScope();
+    scope: SettingsScope
+  ): PaintStudioPreferences[K] {
+    return (
+      (getScopedSettingValue(this.snapshot, scope, key) as PaintStudioPreferences[K]) ??
+      DEFAULT_PAINT_STUDIO_PREFERENCES[key]
+    );
+  }
 
-    const savedLabel = scope === 'workspace' ? 'Saved for workspace' : 'Saved';
-    if (typeof window === 'undefined' || window.parent === window) {
-      this.statusText.textContent = savedLabel;
-      this.statusContainer.hidden = false;
-      return;
+  private stageSetting<K extends 'canvasPreset' | 'theme' | 'toolbarLayout'>(
+    key: K,
+    value: PaintStudioPreferences[K]
+  ): void {
+    const scope = this.handle.getScope();
+    if (scope === 'workspace') {
+      this.draftResets.delete(key);
+    }
+    const baseline = this.getScopedBaselineValue(key, scope);
+    if (value === baseline) {
+      delete this.draftPatch[key];
+    } else {
+      this.draftPatch[key] = value;
     }
 
-    try {
-      await callSavePreferences(
-        { [key]: value },
-        {
-          scope,
-          workspace: getActiveWorkspace() || undefined,
-        }
-      );
-      this.snapshot = getPreferencesSnapshot();
-      this.applyEffectiveUiPreferences(this.snapshot.effective);
-      this.renderForActiveScope();
-      this.statusText.textContent = savedLabel;
-      this.statusContainer.hidden = false;
-    } catch (err: unknown) {
-      NotificationManager.error(
-        'Failed to Save Setting',
-        err instanceof Error ? err.message : String(err)
-      );
-      throw err;
+    const draft = this.buildDraftSnapshot();
+    if (key === 'theme') {
+      const previewPref = draft.effective.theme ?? 'host';
+      this.handle.previewTheme(toKitTheme(previewPref));
+    } else if (key === 'toolbarLayout') {
+      setToolbarLayoutMode(draft.effective.toolbarLayout ?? 'wrap');
+    }
+
+    this.renderControlsFromDraft(draft);
+    this.syncDraftState();
+  }
+
+  private stageResetWorkspaceKey(key: TieredSettingKey): void {
+    if (!this.snapshot.workspaceBound) return;
+    if (this.handle.getScope() === 'workspace') {
+      delete this.draftPatch[key];
+    }
+    if (this.hasPersistedWorkspaceOverride(key)) {
+      this.draftResets.add(key);
+    } else {
+      this.draftResets.delete(key);
+    }
+
+    const draft = this.buildDraftSnapshot();
+    if (key === 'theme') {
+      this.handle.previewTheme(toKitTheme(draft.effective.theme ?? 'host'));
+    } else if (key === 'toolbarLayout') {
+      setToolbarLayoutMode(draft.effective.toolbarLayout ?? 'wrap');
+    }
+
+    this.renderControlsFromDraft(draft);
+    this.syncDraftState();
+  }
+
+  private syncDraftState(): void {
+    const modelDirty = this.modelSelector.isDirty();
+    const hasDraftEdits =
+      Object.keys(this.draftPatch).length > 0 || this.draftResets.size > 0 || modelDirty;
+    this.handle.setDirty(hasDraftEdits);
+
+    if (!this.modelSelector.canSave()) {
+      const reason = !this.modelSelector.isValid()
+        ? 'Enter a valid model ID before saving.'
+        : 'Select Test to verify this model before saving.';
+      this.handle.setSaveDisabled(true, reason);
+    } else {
+      this.handle.setSaveDisabled(false);
     }
   }
 
-  private async resetWorkspaceKey(key: TieredSettingKey): Promise<void> {
-    if (!this.snapshot.workspaceBound) return;
-    this.snapshot = resetWorkspaceOverrideKey(this.snapshot, key);
-    setPreferencesSnapshot(this.snapshot);
-    this.applyEffectiveUiPreferences(this.snapshot.effective);
-    this.renderForActiveScope();
+  private async commitPendingChanges(): Promise<void> {
+    const scope = this.handle.getScope();
+    const activePatch: PreferencePatch = { ...this.draftPatch };
+    const modelDirty = this.modelSelector.isDirty();
+    const nextModelId = this.modelSelector.getModelId();
+    if (modelDirty) {
+      if (!this.modelSelector.canSave()) {
+        throw new Error('Select Test to verify this model before saving.');
+      }
+      activePatch.refineModel = nextModelId;
+    }
 
-    if (typeof window === 'undefined' || window.parent === window) {
-      this.statusText.textContent = 'Reset to General';
-      this.statusContainer.hidden = false;
+    const resetKeys = Array.from(this.draftResets);
+    if (Object.keys(activePatch).length === 0 && resetKeys.length === 0) {
       return;
     }
 
-    try {
-      await callSavePreferences(
-        { [key]: null },
-        {
-          scope: 'workspace',
-          workspace: getActiveWorkspace() || undefined,
-        }
-      );
-      this.snapshot = getPreferencesSnapshot();
+    if (typeof window === 'undefined' || window.parent === window) {
+      let next = this.snapshot;
+      for (const key of resetKeys) {
+        next = resetWorkspaceOverrideKey(next, key);
+      }
+      if (Object.keys(activePatch).length > 0) {
+        next = applySettingsPatch(next, scope, activePatch as Partial<PaintStudioPreferences>);
+      }
+      this.snapshot = next;
+      setPreferencesSnapshot(this.snapshot);
+      this.draftPatch = {};
+      this.draftResets.clear();
+      if (modelDirty) {
+        this.modelSelector.markSaved(nextModelId);
+      }
       this.applyEffectiveUiPreferences(this.snapshot.effective);
       this.renderForActiveScope();
-      this.statusText.textContent = 'Reset to General';
-      this.statusContainer.hidden = false;
-    } catch (err: unknown) {
-      NotificationManager.error(
-        'Failed to Reset Setting',
-        err instanceof Error ? err.message : String(err)
-      );
-      throw err;
+      return;
     }
+
+    const workspace = getActiveWorkspace() || undefined;
+    if (scope === 'workspace') {
+      const combined: PreferencePatch = {};
+      for (const key of resetKeys) {
+        combined[key] = null;
+      }
+      Object.assign(combined, activePatch);
+      await callSavePreferences(combined, { scope: 'workspace', workspace });
+    } else {
+      if (resetKeys.length > 0 && this.snapshot.workspaceBound) {
+        const resetPatch: PreferencePatch = {};
+        for (const key of resetKeys) {
+          resetPatch[key] = null;
+        }
+        await callSavePreferences(resetPatch, { scope: 'workspace', workspace });
+        this.snapshot = getPreferencesSnapshot();
+        this.draftResets.clear();
+      }
+      if (Object.keys(activePatch).length > 0) {
+        await callSavePreferences(activePatch, { scope: 'global', workspace });
+      }
+    }
+
+    this.snapshot = getPreferencesSnapshot();
+    this.draftPatch = {};
+    this.draftResets.clear();
+    if (modelDirty) {
+      this.modelSelector.markSaved(nextModelId);
+    }
+    this.applyEffectiveUiPreferences(this.snapshot.effective);
+    this.renderForActiveScope();
+  }
+
+  private discardPendingChanges(): void {
+    this.draftPatch = {};
+    this.draftResets.clear();
+    this.modelSelector.revert();
+    this.applyEffectiveUiPreferences(this.snapshot.effective);
+    this.renderForActiveScope();
   }
 
   private syncThemeButtons(activeTheme: ThemePreference): void {
@@ -488,35 +578,39 @@ export class SettingsDialog {
     }
   }
 
-  private renderForActiveScope(): void {
+  private renderControlsFromDraft(
+    draft: TwoTierSettingsSnapshot<PaintStudioPreferences> = this.buildDraftSnapshot()
+  ): void {
     const scope = this.handle.getScope();
     const activePreset =
-      (getScopedSettingValue(this.snapshot, scope, 'canvasPreset') as CanvasPreset | undefined) ??
+      (getScopedSettingValue(draft, scope, 'canvasPreset') as CanvasPreset | undefined) ??
       '800x600';
     const activeTheme =
-      (getScopedSettingValue(this.snapshot, scope, 'theme') as ThemePreference | undefined) ??
+      (getScopedSettingValue(draft, scope, 'theme') as ThemePreference | undefined) ??
       getUserThemePreference();
 
     this.presetSelect.value = activePreset;
     this.syncThemeButtons(activeTheme);
+    this.toolbarLayoutSetting.setSnapshot(this.buildToolbarLayoutSnapshot(draft));
 
+    for (const key of ['canvasPreset', 'theme'] as ManualOverrideKey[]) {
+      const slot = this.overrideSlots[key];
+      const overridden = draft.workspaceBound && isWorkspaceOverridden(draft, key);
+      const indicator = renderWorkspaceOverrideIndicator(overridden, () => {
+        this.stageResetWorkspaceKey(key);
+      });
+      slot.replaceChildren(indicator);
+    }
+  }
+
+  private renderForActiveScope(): void {
+    const scope = this.handle.getScope();
     this.modelSelector.setScope(scope);
     this.modelSelector.setSnapshot(this.buildModelSnapshot());
 
     this.toolbarLayoutSetting.setScope(scope);
-    this.toolbarLayoutSetting.setSnapshot(this.buildToolbarLayoutSnapshot());
-    if (!this.snapshot.global.toolbarLayout && !this.snapshot.workspace.toolbarLayout) {
-      this.toolbarLayoutSetting.setLayout(getToolbarLayoutMode());
-    }
-
-    for (const key of ['canvasPreset', 'theme'] as ManualOverrideKey[]) {
-      const slot = this.overrideSlots[key];
-      const overridden = this.snapshot.workspaceBound && isWorkspaceOverridden(this.snapshot, key);
-      const indicator = renderWorkspaceOverrideIndicator(overridden, () => {
-        void this.resetWorkspaceKey(key);
-      });
-      slot.replaceChildren(indicator);
-    }
+    this.renderControlsFromDraft(this.snapshot);
+    this.syncDraftState();
   }
 
   private syncOnOpen(): void {
@@ -535,9 +629,9 @@ export class SettingsDialog {
       }
     );
 
+    this.draftPatch = {};
+    this.draftResets.clear();
     this.renderForActiveScope();
-    this.statusText.textContent = '';
-    this.statusContainer.hidden = true;
     this.refreshAuthCard();
 
     // Refresh App AI authentication status live from ${PLUGIN_DATA}/.env when connected to an MCP host
@@ -568,7 +662,7 @@ export class SettingsDialog {
         workspacePath: bound ? latestSnapshot.workspacePath : '',
       }
     );
-    if (this.handle.dialog.open) {
+    if (this.handle.dialog.open && !this.handle.isDirty()) {
       this.renderForActiveScope();
     }
   }
@@ -586,7 +680,7 @@ export class SettingsDialog {
         workspacePath: ws ? latestSnapshot.workspacePath : '',
       }
     );
-    if (this.handle.dialog.open) {
+    if (this.handle.dialog.open && !this.handle.isDirty()) {
       this.renderForActiveScope();
     }
   }

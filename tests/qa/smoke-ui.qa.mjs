@@ -547,8 +547,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
           expectText: 'App AI Model',
         },
         {
-          name: 'Close Settings dialog via Done button',
-          click: '#settings-done-btn',
+          name: 'Close Settings dialog via Cancel button',
+          click: '[data-kit-settings-action="cancel"]',
           expectHidden: '.kit-settings-dialog',
         },
       ],
@@ -819,51 +819,127 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         return !d?.open;
       });
 
-      // Settings modal: Two-Tier scope switcher + Shared App AI Model Picker (presets, live Test, zero-fallback error, Save) + Kit Tool bar layout
+      // Settings modal: Pattern A transactional Save/Cancel footer, preset-free App AI Model Picker (live Test gate),
+      // unsaved-changes discard warning, live theme preview revert, and atomic Save across Tool bar layout
       await frame.locator('#settings-btn').click();
       await appFrame.waitForFunction(() => {
         const d = document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog');
         return Boolean(d && d.open);
       });
-      const scopeCheck = await appFrame.evaluate(() => {
+      const settingsStructure = await appFrame.evaluate(() => {
         const sr = document.querySelector('.kit-settings-host')?.shadowRoot;
+        const shell = sr?.querySelector('.kit-settings-shell');
+        const footer = sr?.querySelector('[data-kit-settings-footer="true"]');
+        const saveBtn = sr?.querySelector('button[data-kit-settings-action="save"]');
+        const cancelBtn = sr?.querySelector('button[data-kit-settings-action="cancel"]');
         const generalBtn = sr?.querySelector('[data-kit-settings-scope="global"]');
         const workspaceBtn = sr?.querySelector('[data-kit-settings-scope="workspace"]');
+        const presetButtons = document.querySelectorAll('.kit-model-picker [data-model-id]');
+        const midFormSaveBtn = document.querySelector('.kit-model-picker [data-kit-model-action="save"]');
+        const legacyDoneBtn = sr?.getElementById('settings-done-btn') || document.getElementById('settings-done-btn');
         return {
           generalText: generalBtn?.textContent?.trim(),
           workspaceText: workspaceBtn?.textContent?.trim(),
           workspaceDisabledWhenUnbound: Boolean(workspaceBtn?.disabled),
+          footerIsLastChild: Boolean(shell && footer && shell.lastElementChild === footer),
+          saveDisabledInitially: Boolean(saveBtn?.disabled),
+          cancelEnabledInitially: Boolean(cancelBtn && !cancelBtn.disabled),
+          presetButtonCount: presetButtons.length,
+          hasMidFormSave: Boolean(midFormSaveBtn),
+          hasLegacyDone: Boolean(legacyDoneBtn),
         };
       });
-      assert.equal(scopeCheck.generalText, 'General');
-      assert.equal(scopeCheck.workspaceText, 'This Workspace');
-      assert.equal(scopeCheck.workspaceDisabledWhenUnbound, true);
+      assert.equal(settingsStructure.generalText, 'General');
+      assert.equal(settingsStructure.workspaceText, 'This Workspace');
+      assert.equal(settingsStructure.workspaceDisabledWhenUnbound, true);
+      assert.equal(settingsStructure.footerIsLastChild, true, 'Sticky Cancel/Save footer must be strictly last in .kit-settings-shell');
+      assert.equal(settingsStructure.saveDisabledInitially, true, 'Save button must be disabled when dialog is clean');
+      assert.equal(settingsStructure.cancelEnabledInitially, true, 'Cancel button must be enabled');
+      assert.equal(settingsStructure.presetButtonCount, 0, 'Model picker must contain zero hardcoded preset chips/buttons');
+      assert.equal(settingsStructure.hasMidFormSave, false, 'Model picker must not render a mid-form Save button');
+      assert.equal(settingsStructure.hasLegacyDone, false, 'Legacy #settings-done-btn must be retired');
 
-      // Model Picker defaults to gemini-nano-banana-3, presets work, live Test + Save work
+      // Model Picker defaults to gemini-nano-banana-3; modifying model gates Save until live Test passes
       assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-3');
-      await frame.locator('[data-model-id="gemini-nano-banana-2.1"]').click();
-      assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-2.1');
-      await frame.locator('[data-kit-model-action="test"]').click();
-      await appFrame.waitForFunction(() => {
-        const st = document.querySelector('[data-kit-model-status]');
-        return Boolean(st && !st.hidden && st.textContent?.includes('gemini-nano-banana-2.1'));
-      });
-      // Zero-fallback failure on non-existent model ID
+      await frame.locator('.kit-model-input').fill('gemini-nano-banana-2.1');
+      assert.equal(
+        await appFrame.evaluate(() =>
+          Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.disabled)
+        ),
+        true,
+        'Bottom Save button must stay disabled for an untested modified model ID'
+      );
+
+      // Zero-fallback failure on non-existent model ID keeps bottom Save disabled
       await frame.locator('.kit-model-input').fill('bad-model-404');
       await frame.locator('[data-kit-model-action="test"]').click();
       await appFrame.waitForFunction(() => {
         const st = document.querySelector('[data-kit-model-status]');
         return Boolean(st && st.className.includes('kit-status-error') && st.textContent?.includes('bad-model-404'));
       });
-      // Select Nano Banana 3 and Save
-      await frame.locator('[data-model-id="gemini-nano-banana-3"]').click();
-      await frame.locator('[data-kit-model-action="save"]').click();
+      assert.equal(
+        await appFrame.evaluate(() =>
+          Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.disabled)
+        ),
+        true,
+        'Bottom Save button must remain disabled after a failed live model Test'
+      );
+
+      // Live Theme preview + unsaved-changes discard warning + live Theme revert on Discard
+      await frame.locator('[data-theme-pref="dark"]').click();
+      await appFrame.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'dark');
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="cancel"]')?.click();
+      });
       await appFrame.waitForFunction(() => {
-        const st = document.querySelector('[data-kit-model-status]');
-        return Boolean(st && st.className.includes('kit-status-success'));
+        const prompt = document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('[data-kit-settings-discard-prompt="true"]');
+        return Boolean(prompt && !prompt.hidden);
+      });
+      // Keep editing preserves dialog and live dark preview
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-discard-action="keep"]')?.click();
+      });
+      await appFrame.waitForFunction(() => {
+        const sr = document.querySelector('.kit-settings-host')?.shadowRoot;
+        const prompt = sr?.querySelector('[data-kit-settings-discard-prompt="true"]');
+        const dialog = sr?.querySelector('dialog[open]');
+        return Boolean(dialog && prompt?.hidden && document.documentElement.getAttribute('data-theme') === 'dark');
+      });
+      // Discard changes reverts live dark preview back to light and closes dialog
+      await page.keyboard.press('Escape');
+      await appFrame.waitForFunction(() => {
+        const prompt = document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('[data-kit-settings-discard-prompt="true"]');
+        return Boolean(prompt && !prompt.hidden);
+      });
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-discard-action="discard"]')?.click();
+      });
+      await appFrame.waitForFunction(() => {
+        const openDialog = document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]');
+        return !openDialog && document.documentElement.getAttribute('data-theme') === 'light';
       });
 
-      // Kit Responsive Toolbar layout toggle (Wrap | Scroll)
+      // Re-open Settings: verify discarded edits reverted, then pass live Test + toggle Tool bar layout + Save atomically
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(() =>
+        Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]'))
+      );
+      assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-3');
+      await frame.locator('.kit-model-input').fill('gemini-nano-banana-2.1');
+      await frame.locator('[data-kit-model-action="test"]').click();
+      await appFrame.waitForFunction(() => {
+        const st = document.querySelector('[data-kit-model-status]');
+        return Boolean(st && st.className.includes('kit-status-success') && st.textContent?.includes('gemini-nano-banana-2.1'));
+      });
+      assert.equal(
+        await appFrame.evaluate(() =>
+          Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.disabled)
+        ),
+        false,
+        'Bottom Save button must enable after live model Test passes'
+      );
+
+      // Kit Responsive Toolbar layout toggle (Wrap | Scroll) previews live and saves atomically
       await frame.locator('[data-layout-option="scroll"]').click();
       assert.deepEqual(
         await appFrame.evaluate(() => ({
@@ -872,6 +948,23 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         })),
         { rootAttr: 'scroll', kitAttr: 'scroll' }
       );
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+      });
+      await appFrame.waitForFunction(
+        () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')
+      );
+      assert.equal(
+        await appFrame.evaluate(() => document.getElementById('app-root')?.dataset.toolbarLayout),
+        'scroll'
+      );
+
+      // Re-open to verify saved model persisted, then restore Wrap layout and Save
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(() =>
+        Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]'))
+      );
+      assert.equal(await frame.locator('.kit-model-input').inputValue(), 'gemini-nano-banana-2.1');
       await frame.locator('[data-layout-option="wrap"]').click();
       assert.deepEqual(
         await appFrame.evaluate(() => ({
@@ -880,7 +973,12 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         })),
         { rootAttr: 'wrap', kitAttr: 'wrap' }
       );
-      await page.keyboard.press('Escape');
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+      });
+      await appFrame.waitForFunction(
+        () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')
+      );
 
       // Zone 1 Bind to Workspace lock + Cancel
       await frame.locator('.kit-bind-btn').click();
@@ -1250,7 +1348,9 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       ]);
 
       await frame.locator('[data-theme-pref="dark"]').click();
-      await page.keyboard.press('Escape');
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+      });
       await appFrame.waitForFunction(
         () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog')?.open
       );
@@ -1745,8 +1845,10 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await frame.locator('#settings-btn').click();
       await appFrame.waitForFunction(() => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')));
       await frame.locator('[data-theme-pref="dark"]').click();
-      await page.keyboard.press('Escape');
-      await appFrame.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'dark');
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+      });
+      await appFrame.waitForFunction(() => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]') && document.documentElement.getAttribute('data-theme') === 'dark');
       await trigger3ErrorToasts('Dark-override');
       const mDark = await measureToastsAboveDock();
       assert.equal(mDark.count, 3);
@@ -1762,8 +1864,10 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await frame.locator('#settings-btn').click();
       await appFrame.waitForFunction(() => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')));
       await frame.locator('[data-theme-pref="light"]').click();
-      await page.keyboard.press('Escape');
-      await appFrame.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'light');
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+      });
+      await appFrame.waitForFunction(() => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]') && document.documentElement.getAttribute('data-theme') === 'light');
       await trigger3ErrorToasts('Light-override');
       const mLight = await measureToastsAboveDock();
       assert.equal(mLight.count, 3);
@@ -1989,12 +2093,14 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
                 ...Array.from(document.querySelectorAll('button')),
               ];
               const configureBtn = allSettingsBtns.find((b) => b.textContent?.trim() === 'Configure App AI');
-              const doneBtn = sr?.getElementById('settings-done-btn') || document.getElementById('settings-done-btn');
+              const cancelBtn = sr?.querySelector('button[data-kit-settings-action="cancel"]');
+              const saveBtn = sr?.querySelector('button[data-kit-settings-action="save"]');
               const closeBtn = sr?.querySelector('button[aria-label="Close settings"]');
               const activeThemeBtn =
                 sr?.querySelector('[data-theme-pref][aria-pressed="true"]') ||
                 document.querySelector('[data-theme-pref][aria-pressed="true"]');
-              const doneHit = hitTestCenter(doneBtn, sr);
+              const saveHit = hitTestCenter(saveBtn, sr);
+              const cancelHit = hitTestCenter(cancelBtn, sr);
               const cfgHit = hitTestCenter(configureBtn, sr);
               // Confirm underlying canvas center is blocked by top-layer settings host (never leaks through)
               const canvas = document.querySelector('.canvas-main');
@@ -2008,10 +2114,12 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
                 titleContrast: measureContrast(title, fallbackBg).ratio,
                 cardTitleContrast: measureContrast(cardTitle, fallbackBg).ratio,
                 configureContrast: measureContrast(configureBtn, fallbackBg).ratio,
-                doneContrast: measureContrast(doneBtn, fallbackBg).ratio,
+                saveContrast: measureContrast(saveBtn, fallbackBg).ratio,
+                cancelContrast: measureContrast(cancelBtn, fallbackBg).ratio,
                 activeThemeContrast: measureContrast(activeThemeBtn, fallbackBg).ratio,
                 closeIconContrast: measureContrast(closeBtn, fallbackBg).ratio,
-                doneHitOnSettings: Boolean(doneHit.ok && (doneHit.topHitClass.includes('kit-settings-host') || doneHit.topHitInsideEl || doneHit.shadowHitInsideEl)),
+                saveHitOnSettings: Boolean(saveHit.ok && (saveHit.topHitClass.includes('kit-settings-host') || saveHit.topHitInsideEl || saveHit.shadowHitInsideEl)),
+                cancelHitOnSettings: Boolean(cancelHit.ok && (cancelHit.topHitClass.includes('kit-settings-host') || cancelHit.topHitInsideEl || cancelHit.shadowHitInsideEl)),
                 cfgHitOnSettings: Boolean(cfgHit.ok && (cfgHit.topHitClass.includes('kit-settings-host') || cfgHit.topHitInsideEl || cfgHit.shadowHitInsideEl)),
                 behindBlockedByModal: Boolean(behindHit && behindHit !== canvas && (behindHit === host || behindHit.closest?.('.kit-settings-host'))),
                 hostFontsPresent: Boolean(document.head.querySelector('style[data-kit-host-fonts]')),
@@ -2026,17 +2134,21 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
           assert.ok(settingsAudit.titleContrast >= 4.5, `${scenario.name}: Settings title contrast ${settingsAudit.titleContrast.toFixed(2)}:1 < 4.5`);
           assert.ok(settingsAudit.cardTitleContrast >= 4.5, `${scenario.name}: Settings card title contrast ${settingsAudit.cardTitleContrast.toFixed(2)}:1 < 4.5`);
           assert.ok(settingsAudit.configureContrast >= 4.5, `${scenario.name}: Configure App AI button contrast ${settingsAudit.configureContrast.toFixed(2)}:1 < 4.5`);
-          assert.ok(settingsAudit.doneContrast >= 4.5, `${scenario.name}: Settings Done button contrast ${settingsAudit.doneContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.saveContrast >= 4.5, `${scenario.name}: Settings Save button contrast ${settingsAudit.saveContrast.toFixed(2)}:1 < 4.5`);
+          assert.ok(settingsAudit.cancelContrast >= 4.5, `${scenario.name}: Settings Cancel button contrast ${settingsAudit.cancelContrast.toFixed(2)}:1 < 4.5`);
           assert.ok(settingsAudit.activeThemeContrast >= 4.5, `${scenario.name}: Settings active theme button contrast ${settingsAudit.activeThemeContrast.toFixed(2)}:1 < 4.5`);
           assert.ok(settingsAudit.closeIconContrast >= 3.0, `${scenario.name}: Settings close icon contrast ${settingsAudit.closeIconContrast.toFixed(2)}:1 < 3.0`);
-          assert.equal(settingsAudit.doneHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Settings Done button unoccluded`);
+          assert.equal(settingsAudit.saveHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Settings Save button unoccluded`);
+          assert.equal(settingsAudit.cancelHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Settings Cancel button unoccluded`);
           assert.equal(settingsAudit.cfgHitOnSettings, true, `${scenario.name}: elementFromPoint must hit Configure App AI button unoccluded`);
           assert.equal(settingsAudit.behindBlockedByModal, true, `${scenario.name}: open Settings modal must intercept clicks over underlying canvas`);
           if (scenario.name === 'Dark-on-Light-host') {
             assert.equal(settingsAudit.hostFontsPresent, false, 'Dark-on-Light-host must strip style[data-kit-host-fonts]');
           }
 
-          await page.keyboard.press('Escape');
+          await appFrame.evaluate(() => {
+            document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('button[data-kit-settings-action="save"]')?.click();
+          });
           await appFrame.waitForFunction(
             () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')
           );
@@ -2372,7 +2484,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
           assert.deepEqual(consoleErrors, [], `${scenario.name}: unexpected console/page errors: ${consoleErrors.join('; ')}`);
 
           summaryLines.push(
-            `${scenario.name}: Settings(Done=${settingsAudit.doneContrast.toFixed(1)}:1,a=${settingsAudit.dialogAlpha}) NewDrawer(Btn=${newDrawerAudit.primaryBtnContrast.toFixed(1)}:1) ResizeDrawer(Btn=${resizeDrawerAudit.resizeContrast.toFixed(1)}:1) FilePicker(Save=${filePickerAudit.saveContrast.toFixed(1)}:1,a=${filePickerAudit.dialogAlpha}) AiRefine(Cancel=${cancelAudit.cancelContrast.toFixed(1)}:1,Accept=${previewAudit.acceptContrast.toFixed(1)}:1) Toasts(3x=${toastOcclusionAudit.minTextContrast.toFixed(1)}:1,bottom=${Math.round(toastOcclusionAudit.maxToastBottom)}<=dock=${Math.round(toastOcclusionAudit.dockTop)},hitTest=PASS)`
+            `${scenario.name}: Settings(Save=${settingsAudit.saveContrast.toFixed(1)}:1,Cancel=${settingsAudit.cancelContrast.toFixed(1)}:1,a=${settingsAudit.dialogAlpha}) NewDrawer(Btn=${newDrawerAudit.primaryBtnContrast.toFixed(1)}:1) ResizeDrawer(Btn=${resizeDrawerAudit.resizeContrast.toFixed(1)}:1) FilePicker(Save=${filePickerAudit.saveContrast.toFixed(1)}:1,a=${filePickerAudit.dialogAlpha}) AiRefine(Cancel=${cancelAudit.cancelContrast.toFixed(1)}:1,Accept=${previewAudit.acceptContrast.toFixed(1)}:1) Toasts(3x=${toastOcclusionAudit.minTextContrast.toFixed(1)}:1,bottom=${Math.round(toastOcclusionAudit.maxToastBottom)}<=dock=${Math.round(toastOcclusionAudit.dockTop)},hitTest=PASS)`
           );
         } finally {
           await hostServer.close();

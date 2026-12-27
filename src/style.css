@@ -1774,15 +1774,8 @@ pre,
 }
 
 /* ==========================================================================
-   Settings Dialog App-Specific Rows & Footer (Shell from @danicat/mcp-app-kit-ui)
+   Settings Dialog App-Specific Rows (Shell from @danicat/mcp-app-kit-ui)
    ========================================================================== */
-.settings-title-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
 .settings-row {
   display: flex;
   align-items: center;
@@ -1796,29 +1789,6 @@ pre,
 .settings-preset-select {
   font-family: var(--ui-font-mono);
   font-size: 11px;
-}
-
-.settings-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 16px;
-  background: var(--ui-surface);
-  border-top: 1px solid var(--ui-border-subtle);
-  flex-shrink: 0;
-  font-size: 12px;
-}
-
-.settings-save-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--ui-text-muted);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* ==========================================================================
