@@ -2496,4 +2496,180 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await browser.close();
     }
   });
+
+  test('T-0337: Spacebar inserts spaces across Text tool, Layer rename, and Agent Dock without breaking canvas pan', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const hostServer = await startMockHostServer({ configured: true, theme: 'light' });
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+      const page = await context.newPage();
+      const consoleErrors = [];
+      page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+      await page.goto(hostServer.url, { waitUntil: 'networkidle' });
+      const appFrame = page.frame({ url: /\/app\.html$/ });
+      assert.ok(appFrame, 'Paint Studio iframe must mount');
+      await appFrame.waitForSelector('#canvas-viewport-container canvas', { timeout: 10000 });
+
+      // 1. Text tool: type multi-word text with spaces and verify it renders onto the canvas with a space gap
+      await appFrame.click('button[data-tool="text"]');
+      const overlayBox = await appFrame.locator('#canvas-viewport-container canvas').last().boundingBox();
+      assert.ok(overlayBox, 'Overlay canvas bounding box must be available');
+      await page.mouse.click(overlayBox.x + 120, overlayBox.y + 120);
+
+      await appFrame.waitForFunction(
+        () =>
+          Boolean(document.getElementById('engine-floating-text-host')?.shadowRoot?.getElementById('engine-text-input')) &&
+          document.activeElement?.id === 'engine-floating-text-host',
+        undefined,
+        { timeout: 5000 }
+      );
+
+      await page.keyboard.type('Hi   There', { delay: 15 });
+
+      const textInputState = await appFrame.evaluate(() => {
+        const host = document.getElementById('engine-floating-text-host');
+        const input = host?.shadowRoot?.getElementById('engine-text-input');
+        const overlay = document.querySelector('#canvas-viewport-container canvas:last-of-type');
+        return {
+          value: input?.value ?? null,
+          overlayCursor: overlay?.style?.cursor ?? '',
+        };
+      });
+      assert.equal(textInputState.value, 'Hi   There', 'Text tool input must accept spaces normally');
+      assert.notEqual(textInputState.overlayCursor, 'grab', 'Pressing Space in Text tool must not activate canvas pan');
+
+      await page.keyboard.press('Enter');
+      await appFrame.waitForFunction(
+        () => !document.getElementById('engine-floating-text-host'),
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Verify rendered pixels on main canvas contain two ink clusters separated by a blank space gap
+      const gapCheck = await appFrame.evaluate(() => {
+        const mainCanvas = document.querySelector('#canvas-viewport-container canvas');
+        const ctx = mainCanvas.getContext('2d');
+        const { width, height } = mainCanvas;
+        const img = ctx.getImageData(0, 0, width, height).data;
+        const inkColumns = new Uint8Array(width);
+        for (let x = 0; x < width; x++) {
+          for (let y = 0; y < height; y++) {
+            const idx = (y * width + x) * 4;
+            if (img[idx] < 245 || img[idx + 1] < 245 || img[idx + 2] < 245) {
+              inkColumns[x] = 1;
+              break;
+            }
+          }
+        }
+        let firstInk = -1;
+        let lastInk = -1;
+        for (let x = 0; x < width; x++) {
+          if (inkColumns[x]) {
+            if (firstInk === -1) firstInk = x;
+            lastInk = x;
+          }
+        }
+        let maxBlankRun = 0;
+        let currentBlankRun = 0;
+        for (let x = firstInk; x <= lastInk; x++) {
+          if (!inkColumns[x]) {
+            currentBlankRun += 1;
+            if (currentBlankRun > maxBlankRun) maxBlankRun = currentBlankRun;
+          } else {
+            currentBlankRun = 0;
+          }
+        }
+        return { firstInk, lastInk, maxBlankRun };
+      });
+      assert.ok(gapCheck.firstInk >= 0 && gapCheck.lastInk > gapCheck.firstInk, 'Multi-word text must render on canvas');
+      assert.ok(gapCheck.maxBlankRun >= 8, `Rendered text must preserve visible space gap between words (got ${gapCheck.maxBlankRun}px)`);
+
+      // 2. Layers panel: double-click both active and inactive layer names, rename with spaces
+      await appFrame.click('#layers-toggle-btn');
+      await appFrame.waitForSelector('#btn-add-layer', { timeout: 5000 });
+      await appFrame.click('#btn-add-layer');
+      await appFrame.waitForFunction(
+        () => document.querySelectorAll('#layers-stack-list .layer-item').length === 2,
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Double-click active (top) layer name
+      await appFrame.locator('#layers-stack-list .layer-item.active .layer-name').dblclick();
+      await appFrame.waitForSelector('.layer-rename-input', { timeout: 5000 });
+      await page.keyboard.type('Top Sketch Layer', { delay: 10 });
+      await page.keyboard.press('Enter');
+      await appFrame.waitForFunction(
+        () => Array.from(document.querySelectorAll('.layer-name')).some((el) => el.textContent === 'Top Sketch Layer'),
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Double-click inactive (bottom) layer name — must not tear down row before 2nd click
+      await appFrame.locator('#layers-stack-list .layer-item:not(.active) .layer-name').dblclick();
+      await appFrame.waitForSelector('.layer-rename-input', { timeout: 5000 });
+      await page.keyboard.type('Base Canvas Layer', { delay: 10 });
+      await page.keyboard.press('Enter');
+      await appFrame.waitForFunction(
+        () => Array.from(document.querySelectorAll('.layer-name')).some((el) => el.textContent === 'Base Canvas Layer'),
+        undefined,
+        { timeout: 5000 }
+      );
+
+      // Close layers drawer
+      await appFrame.click('#btn-close-layers');
+
+      // 3. Agent Dock input: typing spaces inserts spaces cleanly
+      const dockInput = appFrame.locator('#agent-dock-input');
+      await dockInput.click();
+      await page.keyboard.type('Make the sky warmer', { delay: 10 });
+      assert.equal(await dockInput.inputValue(), 'Make the sky warmer', 'Agent Dock input must accept spaces');
+
+      // 4. Blur input and hold Space: canvas pan activates and restores on release
+      await appFrame.evaluate(() => {
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
+      });
+      await appFrame.click('button[data-tool="brush"]');
+      await page.keyboard.down('Space');
+      const panActiveCursor = await appFrame.evaluate(() => {
+        const container = document.getElementById('canvas-viewport-container');
+        const overlay = container?.querySelector('canvas:last-of-type');
+        return { containerCursor: container?.style.cursor ?? '', overlayCursor: overlay?.style.cursor ?? '' };
+      });
+      assert.equal(panActiveCursor.containerCursor, 'grab', 'Holding Space unfocused must activate pan cursor on container');
+      assert.equal(panActiveCursor.overlayCursor, 'grab', 'Holding Space unfocused must activate pan cursor on overlay');
+
+      await page.keyboard.up('Space');
+      const panReleasedCursor = await appFrame.evaluate(() => {
+        const container = document.getElementById('canvas-viewport-container');
+        const overlay = container?.querySelector('canvas:last-of-type');
+        return { containerCursor: container?.style.cursor ?? '', overlayCursor: overlay?.style.cursor ?? '' };
+      });
+      assert.equal(panReleasedCursor.containerCursor, 'default', 'Releasing Space must restore container cursor');
+      assert.notEqual(panReleasedCursor.overlayCursor, 'grab', 'Releasing Space must restore tool cursor on overlay');
+
+      assert.deepEqual(consoleErrors, [], `Unexpected page errors: ${consoleErrors.join('; ')}`);
+    } finally {
+      if (browser) await browser.close();
+      await hostServer.close();
+    }
+  });
 });

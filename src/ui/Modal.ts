@@ -47,16 +47,40 @@ export function isOverlayBlocking(): boolean {
   return false;
 }
 
+function unwrapShadowTarget(
+  target: EventTarget | null | undefined
+): EventTarget | null | undefined {
+  let current = target as (HTMLElement & { shadowRoot?: ShadowRoot | null }) | null | undefined;
+  while (current && typeof current === 'object' && current.shadowRoot?.activeElement) {
+    current = current.shadowRoot.activeElement as HTMLElement & { shadowRoot?: ShadowRoot | null };
+  }
+  return current;
+}
+
+export function isEditableElement(target: EventTarget | null | undefined): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as HTMLElement;
+  if (
+    (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) ||
+    (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) ||
+    (typeof HTMLSelectElement !== 'undefined' && el instanceof HTMLSelectElement) ||
+    Boolean(el.isContentEditable)
+  ) {
+    return true;
+  }
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 export function shouldIgnoreCanvasShortcut(e: KeyboardEvent): boolean {
   const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-  const targets = [path[0], e.target].filter(Boolean) as HTMLElement[];
+  const targets: Array<EventTarget | null | undefined> = [
+    path[0],
+    e.target,
+    unwrapShadowTarget(e.target),
+  ];
   for (const target of targets) {
-    if (
-      target instanceof HTMLInputElement ||
-      target instanceof HTMLTextAreaElement ||
-      target instanceof HTMLSelectElement ||
-      Boolean(target?.isContentEditable)
-    ) {
+    if (isEditableElement(target)) {
       return true;
     }
   }

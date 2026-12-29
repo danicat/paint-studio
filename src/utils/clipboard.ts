@@ -454,14 +454,42 @@ export async function pasteImageBlobIntoEngine(
   }
 }
 
-function isTextEditableTarget(target: EventTarget | null): boolean {
-  if (!target || typeof target !== 'object') return false;
-  const el = target as HTMLElement;
-  return (
-    (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) ||
-    (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) ||
-    Boolean(el.isContentEditable)
-  );
+function unwrapShadowTarget(
+  target: EventTarget | null | undefined
+): EventTarget | null | undefined {
+  let current = target as (HTMLElement & { shadowRoot?: ShadowRoot | null }) | null | undefined;
+  while (current && typeof current === 'object' && current.shadowRoot?.activeElement) {
+    current = current.shadowRoot.activeElement as HTMLElement & { shadowRoot?: ShadowRoot | null };
+  }
+  return current;
+}
+
+function isTextEditableTarget(eventOrTarget: Event | EventTarget | null): boolean {
+  const candidates: Array<EventTarget | null | undefined> = [];
+  if (eventOrTarget && typeof eventOrTarget === 'object' && 'target' in eventOrTarget) {
+    const ev = eventOrTarget as Event;
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    candidates.push(path[0], ev.target, unwrapShadowTarget(ev.target));
+  } else {
+    candidates.push(eventOrTarget, unwrapShadowTarget(eventOrTarget));
+  }
+
+  for (const target of candidates) {
+    if (!target || typeof target !== 'object') continue;
+    const el = target as HTMLElement;
+    if (
+      (typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) ||
+      (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement) ||
+      Boolean(el.isContentEditable)
+    ) {
+      return true;
+    }
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface ClipboardHandlerController {
@@ -626,7 +654,7 @@ export function installClipboardAndDropHandlers(options: {
     if (isOverlayBlocking()) return;
 
     const dt = e.clipboardData;
-    const inTextInput = isTextEditableTarget(e.target);
+    const inTextInput = isTextEditableTarget(e);
     const mediaPayload = extractClipboardPayload(dt);
 
     // Let normal plain-text pastes inside <input>/<textarea> proceed untouched

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { isOverlayBlocking } from '../ui/Modal.ts';
+import { shouldIgnoreCanvasShortcut } from '../ui/Modal.ts';
 import { Layer } from './Layer.ts';
 import { HistoryManager, type HistoryState } from './History.ts';
 import { BaseTool, type Point } from './tools/BaseTool.ts';
@@ -307,7 +307,7 @@ export class CanvasEngine {
   }
 
   public setActiveLayerIndex(index: number): void {
-    if (index >= 0 && index < this.layers.length) {
+    if (index >= 0 && index < this.layers.length && index !== this.activeLayerIndex) {
       this.activeLayerIndex = index;
       this.notifyLayerChange();
     }
@@ -764,14 +764,7 @@ export class CanvasEngine {
 
     // Spacebar pan & Escape deselect
     window.addEventListener('keydown', (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement ||
-        Boolean(target?.isContentEditable) ||
-        isOverlayBlocking()
-      ) {
+      if (shouldIgnoreCanvasShortcut(e)) {
         return;
       }
 
@@ -792,7 +785,7 @@ export class CanvasEngine {
     });
 
     window.addEventListener('keyup', (e: KeyboardEvent) => {
-      if (e.code === 'Space') {
+      if (e.code === 'Space' && this.isSpacePressed) {
         this.isSpacePressed = false;
         if (!this.isPanning) {
           this.overlayCanvas.style.cursor = this.activeTool.cursor;

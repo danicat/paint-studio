@@ -22,6 +22,7 @@ export class LayerPanel {
   private engine: CanvasEngine;
   private container: HTMLElement;
   private onClose: (() => void) | null = null;
+  private updatingActiveRow = false;
 
   constructor(
     engine: CanvasEngine,
@@ -34,6 +35,7 @@ export class LayerPanel {
 
     this.render();
     this.engine.addLayerChangeListener(() => {
+      if (this.updatingActiveRow) return;
       this.render();
     });
   }
@@ -224,6 +226,16 @@ export class LayerPanel {
     input.select();
   }
 
+  private syncActiveLayerRow(): void {
+    const listEl = this.container.querySelector('#layers-stack-list');
+    if (!listEl) return;
+    const rows = listEl.querySelectorAll<HTMLElement>('.layer-item');
+    for (const row of rows) {
+      const idx = Number(row.dataset.layerIndex);
+      row.classList.toggle('active', idx === this.engine.activeLayerIndex);
+    }
+  }
+
   private renderLayersList(): void {
     const listEl = this.container.querySelector('#layers-stack-list');
     if (!listEl) return;
@@ -235,10 +247,18 @@ export class LayerPanel {
 
       const row = document.createElement('div');
       row.className = `layer-item ${isActive ? 'active' : ''} ${layer.locked ? 'locked' : ''}`;
+      row.dataset.layerIndex = String(i);
       row.setAttribute('role', 'listitem');
       row.onclick = () => {
-        this.engine.setActiveLayerIndex(i);
-        this.render();
+        if (i === this.engine.activeLayerIndex) return;
+        this.updatingActiveRow = true;
+        try {
+          this.engine.setActiveLayerIndex(i);
+        } finally {
+          this.updatingActiveRow = false;
+        }
+        this.syncActiveLayerRow();
+        this.updateActiveLayerProps();
       };
 
       const eyeBtn = document.createElement('button');
