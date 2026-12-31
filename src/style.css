@@ -325,13 +325,6 @@ pre,
   overflow: visible;
 }
 
-.app-title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-}
-
 .active-file-slot {
   display: inline-flex;
   align-items: center;
@@ -388,82 +381,38 @@ pre,
   box-shadow: 0 0 0 2px var(--ui-tonal-bg);
 }
 
-.workspace-bind-slot {
+.folder-switcher-slot {
   display: inline-flex;
   align-items: center;
   min-width: 0;
   flex-shrink: 1;
 }
 
-.workspace-bind-slot[hidden] {
-  display: none !important;
+.zone-top .kit-folder-switcher {
+  min-width: 0;
+  max-width: 100%;
 }
 
-/* Compact VS Code-style Zone 1 Bind to Workspace icon button & bound pill */
-.zone-top .kit-bind-toolbar {
-  flex-wrap: nowrap;
-  gap: 4px;
-}
-
-.zone-top .kit-bind-btn {
+.zone-top .kit-folder-pill {
   min-height: 24px;
-  width: 26px;
   height: 24px;
-  padding: 4px;
+  max-width: clamp(88px, 28cqi, 156px);
+  padding: 0 7px;
+  font-size: 11px;
   border-radius: 6px;
   border: 1px solid var(--ui-outline);
   background-color: var(--ui-card-bg);
-  color: var(--ui-icon-fg);
-  box-shadow: none;
-}
-
-.zone-top .kit-bind-btn:hover:not(:disabled) {
-  background-color: var(--ui-surface-high);
-  border-color: var(--ui-outline);
-  color: var(--ui-text-primary);
-}
-
-.zone-top .kit-bind-btn:disabled {
-  background-color: var(--ui-surface-subtle);
-  border-color: var(--ui-outline-subtle);
-  color: var(--ui-text-muted);
-  opacity: 0.65;
-}
-
-.zone-top .kit-bind-btn > span {
-  display: none;
-}
-
-.zone-top .kit-bind-btn .kit-icon {
-  width: 15px;
-  height: 15px;
-}
-
-.zone-top .kit-bind-pill {
-  min-height: 24px;
-  height: 24px;
-  max-width: 128px;
-  padding: 0 8px;
-  font-size: 11px;
-  border-radius: 6px;
-  background-color: var(--ui-bg);
-  border-color: var(--ui-outline-subtle);
   color: var(--ui-text-secondary);
   box-shadow: none;
 }
 
-.zone-top .kit-bind-pill .kit-icon {
-  width: 13px;
-  height: 13px;
+.zone-top .kit-folder-pill:hover:not(:disabled) {
+  background-color: var(--ui-surface-high);
+  color: var(--ui-text-primary);
 }
 
-.zone-top .kit-bind-inline-error {
-  position: fixed;
-  top: 46px;
-  left: 12px;
+.zone-top .kit-folder-menu {
   z-index: 210;
-  max-width: min(340px, calc(100vw - 24px));
-  box-shadow: var(--ui-shadow-md);
 }
 
 .worktree-branch-btn {
@@ -1975,10 +1924,6 @@ pre,
    @container Inline-Size Responsive Breakpoints (Zero Clipping at 380-600px)
    ========================================================================== */
 @container (max-width: 480px) {
-  .app-title {
-    display: none;
-  }
-
   .prop-label {
     display: none;
   }

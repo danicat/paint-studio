@@ -273,8 +273,8 @@ describe('Cross-Platform System & Credential Path Blocking + Worktree Detection'
   });
 });
 
-describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gating & Auth Tools', () => {
-  test('open_paint_studio({}) returns unbound state with zero fallback and hideFloatingComposer: true', async () => {
+describe('MCP Tool Contracts: Zero-Wall Launch, Folder Switcher Persistence, UI Capability Gating & Auth Tools', () => {
+  test('open_paint_studio({}) returns zero-wall blank canvas state with zero fallback and hideFloatingComposer: true', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-unbound-'));
     const pair = await connectInProcessPair({ dataDir: tempDir }, UI_CLIENT_CAPABILITIES);
 
@@ -290,8 +290,8 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const openPropKeys = Object.keys(openTool.inputSchema?.properties || {}).sort();
       assert.deepEqual(
         openPropKeys,
-        ['asLayer', 'bind_error', 'bind_token', 'height', 'target', 'width', 'workspace'],
-        'open_paint_studio must expose ONLY canonical schema properties (no workspaceDir or file aliases)'
+        ['asLayer', 'height', 'target', 'width', 'workspace'],
+        'open_paint_studio must expose ONLY canonical schema properties (no bind_token, bind_error, workspaceDir, or file aliases)'
       );
       const refineTool = tools.find((t) => t.name === 'paint_studio_refine_image');
       assert.ok(refineTool, 'paint_studio_refine_image must be registered');
@@ -305,7 +305,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         { type: 'aux_pane', title: 'Paint Studio', hideFloatingComposer: true },
       ]);
 
-      // Call with {} -> must stay unbound (no cwd/lastWorkspace fallback) and return document metadata
+      // Call with {} -> opens zero-wall blank canvas (no cwd/lastWorkspace fallback) and returns document metadata
       const res = await pair.client.callTool({ name: 'open_paint_studio', arguments: {} });
       assert.ok(!res.isError);
       assert.equal(
@@ -316,13 +316,11 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
       const sc = res.structuredContent;
       assert.deepEqual(Object.keys(sc).sort(), [
         'asLayer',
-        'bindError',
         'document',
         'hasExplicitCanvasDims',
         'height',
         'initialFile',
         'initialFileError',
-        'needsWorkspace',
         'target',
         'uiSupported',
         'width',
@@ -330,7 +328,6 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         'worktree',
       ]);
       assert.equal(sc.workspace, '');
-      assert.equal(sc.needsWorkspace, true);
       assert.equal(sc.worktree, null);
       assert.equal(sc.target, null);
       assert.equal(sc.initialFile, null);
@@ -344,7 +341,7 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         'loopback token must never appear in open_paint_studio response'
       );
 
-      // Calling open_paint_studio({ width: 1024, height: 1024 }) without a workspace resizes unbound store
+      // Calling open_paint_studio({ width: 1024, height: 1024 }) without a workspace resizes blank canvas store
       const sizedRes = await pair.client.callTool({
         name: 'open_paint_studio',
         arguments: { width: 1024, height: 1024 },
@@ -377,141 +374,70 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
     }
   });
 
-  test('bind_token rendezvous supports wait-before-fulfill, fulfill-before-wait, single-use deletion, invalid token rejection, and timeout', async () => {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-bind-'));
+  test('direct Folder Switcher persists recentFolders in PLUGIN_DATA settings.json and switches workspaces cleanly', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-folder-switcher-'));
     const dataDir = path.join(tempRoot, 'data');
-    const workspaceDir = path.join(tempRoot, 'repo');
+    const folderA = path.join(tempRoot, 'repo-a');
+    const folderB = path.join(tempRoot, 'repo-b');
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.mkdirSync(folderA, { recursive: true });
+    fs.mkdirSync(folderB, { recursive: true });
 
     const pair = await connectInProcessPair({ dataDir }, UI_CLIENT_CAPABILITIES);
     try {
-      // 1. Wait-before-fulfill
-      const token1 = 'bind_token_wait_before_0001';
-      const waitPromise1 = pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: token1, timeout_ms: 5000 },
-      });
-      // Wait deterministically for the wait RPC to register on bindStore
-      await waitForBindWaiter(pair.serverCtx.bindStore, token1);
-      const open1 = await pair.client.callTool({
+      // 1. Opening a workspace via open_paint_studio records it in recentFolders
+      const openA = await pair.client.callTool({
         name: 'open_paint_studio',
-        arguments: { workspace: workspaceDir, bind_token: token1 },
+        arguments: { workspace: folderA },
       });
-      assert.ok(!open1.isError);
+      assert.ok(!openA.isError);
+      const realA = fs.realpathSync(folderA);
+      const realB = fs.realpathSync(folderB);
 
-      const waitRes1 = await waitPromise1;
-      assert.ok(!waitRes1.isError);
-      assert.equal(waitRes1.structuredContent.status, 'bound');
-      assert.equal(waitRes1.structuredContent.bound, true);
-      assert.equal(waitRes1.structuredContent.payload.workspace, fs.realpathSync(workspaceDir));
-      assert.equal(waitRes1.structuredContent.payload.needsWorkspace, false);
-
-      // 1b. Wait-before-reject (#5 agent-callable bind_error unlocks UI immediately)
-      const rejectToken1 = 'bind_token_reject_wait_0001';
-      const rejectWaitPromise = pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: rejectToken1, timeout_ms: 5000 },
+      const stateA = await pair.client.callTool({
+        name: 'paint_studio_get_state',
+        arguments: { workspace: folderA },
       });
-      await waitForBindWaiter(pair.serverCtx.bindStore, rejectToken1);
-      const rejectOpen1 = await pair.client.callTool({
-        name: 'open_paint_studio',
-        arguments: {
-          bind_token: rejectToken1,
-          bind_error: 'No active workspace is open in this conversation.',
-        },
-      });
-      assert.ok(!rejectOpen1.isError);
-      assert.equal(
-        rejectOpen1.structuredContent.bindError,
-        'No active workspace is open in this conversation.'
-      );
-      const rejectWaitRes = await rejectWaitPromise;
-      assert.ok(!rejectWaitRes.isError);
-      assert.equal(rejectWaitRes.structuredContent.status, 'rejected');
-      assert.equal(rejectWaitRes.structuredContent.bound, false);
-      assert.equal(rejectWaitRes.structuredContent.rejected, true);
-      assert.equal(
-        rejectWaitRes.structuredContent.reason,
-        'No active workspace is open in this conversation.'
+      assert.ok(!stateA.isError);
+      assert.equal(stateA.structuredContent.workspace, realA);
+      assert.ok(
+        stateA.structuredContent.preferences.recentFolders.includes(realA),
+        'open_paint_studio should persist workspace in recentFolders'
       );
 
-      // 1c. Reject-before-wait via bind_token without workspace auto-rejects cleanly
-      const rejectToken2 = 'bind_token_reject_first_002';
-      const rejectOpen2 = await pair.client.callTool({
-        name: 'open_paint_studio',
-        arguments: { bind_token: rejectToken2 },
+      // 2. Switching to folderB via paint_studio_save_preferences({ addRecentFolder }) updates recentFolders (most recent first)
+      const saveB = await pair.client.callTool({
+        name: 'paint_studio_save_preferences',
+        arguments: { addRecentFolder: folderB },
       });
-      assert.ok(!rejectOpen2.isError);
-      const rejectWaitRes2 = await pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: rejectToken2, timeout_ms: 2000 },
+      assert.ok(!saveB.isError);
+      assert.deepEqual(
+        saveB.structuredContent.preferences.recentFolders.slice(0, 2),
+        [realB, realA]
+      );
+
+      // 3. paint_studio_get_state switches directly to folderB without any bind handshake
+      const stateB = await pair.client.callTool({
+        name: 'paint_studio_get_state',
+        arguments: { workspace: folderB },
       });
-      assert.equal(rejectWaitRes2.structuredContent.status, 'rejected');
-      assert.equal(rejectWaitRes2.structuredContent.rejected, true);
-      assert.match(rejectWaitRes2.structuredContent.reason, /No active workspace/i);
+      assert.ok(!stateB.isError);
+      assert.equal(stateB.structuredContent.workspace, realB);
 
-      // 2. Fulfill-before-wait
-      const token2 = 'bind_token_fulfill_first_0002';
-      const open2 = await pair.client.callTool({
-        name: 'open_paint_studio',
-        arguments: { workspace: workspaceDir, bind_token: token2 },
+      // 4. paint_studio_list_files({}) browses $HOME scope cleanly for Browse...
+      const homeList = await pair.client.callTool({
+        name: 'paint_studio_list_files',
+        arguments: {},
       });
-      assert.ok(!open2.isError);
-
-      const waitRes2 = await pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: token2, timeout_ms: 5000 },
-      });
-      assert.ok(!waitRes2.isError);
-      assert.equal(waitRes2.structuredContent.bound, true);
-      assert.equal(waitRes2.structuredContent.payload.workspace, fs.realpathSync(workspaceDir));
-
-      // 3. Single-use deletion: second wait on already-consumed token2 times out
-      const secondPickup = await pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: token2, timeout_ms: 500 },
-      });
-      assert.ok(!secondPickup.isError);
-      assert.equal(secondPickup.structuredContent.bound, false);
-      assert.equal(secondPickup.structuredContent.payload, null);
-
-      // 4. Invalid token rejection on both open_paint_studio and wait_workspace_bind (length must be 24..64)
-      for (const badToken of [
-        'short',
-        'a'.repeat(23),
-        'a'.repeat(65),
-        'has spaces inside token 0123456',
-        'bad$chars!01234567890123456789',
-      ]) {
-        const badOpen = await pair.client.callTool({
-          name: 'open_paint_studio',
-          arguments: { workspace: workspaceDir, bind_token: badToken },
-        });
-        assert.equal(badOpen.isError, true, `open_paint_studio must reject bad token "${badToken}"`);
-
-        const badWait = await pair.client.callTool({
-          name: 'paint_studio_wait_workspace_bind',
-          arguments: { bind_token: badToken, timeout_ms: 500 },
-        });
-        assert.equal(badWait.isError, true, `wait_workspace_bind must reject bad token "${badToken}"`);
-      }
-
-      // 5. Timeout on unfulfilled valid token
-      const timeoutRes = await pair.client.callTool({
-        name: 'paint_studio_wait_workspace_bind',
-        arguments: { bind_token: 'bind_token_never_fulfilled_999', timeout_ms: 500 },
-      });
-      assert.ok(!timeoutRes.isError);
-      assert.equal(timeoutRes.structuredContent.bound, false);
-      assert.equal(timeoutRes.structuredContent.payload, null);
+      assert.ok(!homeList.isError);
+      assert.equal(homeList.structuredContent.isHomeScope, true);
     } finally {
       await pair.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  test('server-side io.modelcontextprotocol/ui capability gating rejects non-UI clients on ALL 9 app-only tools and allows UI clients', async () => {
+  test('server-side io.modelcontextprotocol/ui capability gating rejects non-UI clients on ALL 8 app-only tools and allows UI clients', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-uigates-'));
     const dataDir = path.join(tempRoot, 'data');
     const workspaceDir = path.join(tempRoot, 'ws');
@@ -600,10 +526,6 @@ describe('MCP Tool Contracts: Unbound Launch, Bind Rendezvous, UI Capability Gat
         { name: 'app_configure_enterprise_auth', arguments: { project: 'my-proj' } },
         { name: 'app_refresh_auth', arguments: {} },
         { name: 'app_test_model', arguments: { model: 'gemini-nano-banana-3' } },
-        {
-          name: 'paint_studio_wait_workspace_bind',
-          arguments: { bind_token: 'valid_bind_token_0123456789', timeout_ms: 500 },
-        },
         { name: 'paint_studio_list_files', arguments: { workspace: workspaceDir } },
         {
           name: 'paint_studio_refine_image',
@@ -938,7 +860,7 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     }
   });
 
-  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 9 app-only tools, and all 19 model-visible tools', async () => {
+  test('tools/list exposes open_paint_studio with hideFloatingComposer: true, all 8 app-only tools, and all 19 model-visible tools', async () => {
     const { tools } = await client.listTools();
     const openTool = tools.find((t) => t.name === 'open_paint_studio');
     assert.ok(openTool, 'open_paint_studio must be registered');
@@ -957,7 +879,6 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     assert.ok(!entrypoints.some((e) => e.type === 'global'));
 
     for (const appOnlyName of [
-      'paint_studio_wait_workspace_bind',
       'paint_studio_get_state',
       'paint_studio_save_preferences',
       'paint_studio_list_files',
@@ -971,6 +892,11 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
       assert.ok(tool, `${appOnlyName} must be registered`);
       assert.deepEqual(tool._meta?.ui?.visibility, ['app']);
     }
+    assert.equal(
+      tools.find((t) => t.name === 'paint_studio_wait_workspace_bind'),
+      undefined,
+      'retired paint_studio_wait_workspace_bind must not be registered'
+    );
   });
 
   test('resources/read serves ui://paint-studio/app.html with bare loopback connectDomains CSP', async () => {
@@ -991,7 +917,6 @@ describe('Stdio MCP Server, Path Containment & Hardened Loopback Integration Tes
     });
     assert.ok(!openRes.isError);
     assert.equal(openRes.structuredContent.workspace, fs.realpathSync(workspaceA));
-    assert.equal(openRes.structuredContent.needsWorkspace, false);
     assert.deepEqual(openRes.structuredContent.worktree, {
       kind: 'primary',
       repo: 'workspace-a',

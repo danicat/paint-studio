@@ -21,6 +21,7 @@ import {
   attachToModelContext,
   clearModelContext,
   formatErrorMessage,
+  getActiveWorkspace,
   getActiveWorktree,
   getHostCapabilities,
   sendChatMessage,
@@ -51,6 +52,7 @@ export interface AgentDockDeps {
   attachContext?: typeof attachToModelContext;
   clearContext?: typeof clearModelContext;
   getDocumentName?: () => string | null;
+  getWorkspace?: () => string;
   getWorktree?: () => WorktreeInfo | null;
 }
 
@@ -720,6 +722,7 @@ export class AgentDock {
     try {
       const note = this.inputEl?.value.trim() || undefined;
       const docName = this.deps.getDocumentName?.() ?? null;
+      const workspace = (this.deps.getWorkspace ?? getActiveWorkspace)();
       const worktree = (this.deps.getWorktree ?? getActiveWorktree)();
       const stageFn = this.deps.stagePng ?? stageBinary;
 
@@ -756,6 +759,7 @@ export class AgentDock {
 
           const envelope = formatAgentMultiLayerMessage({
             layers: stagedRefs,
+            workspace,
             comment: note,
             intent: action,
             worktree,
@@ -824,6 +828,7 @@ export class AgentDock {
       const envelope = formatAgentArtworkMessage({
         filePath: staged.filePath,
         resourceUri: staged.resourceUri,
+        workspace,
         comment: note,
         width,
         height,

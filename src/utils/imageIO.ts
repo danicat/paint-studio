@@ -25,6 +25,7 @@ export type AgentEnvelopeIntent = 'attach' | 'send';
 export interface FormatArtworkEnvelopeOptions {
   filePath: string;
   resourceUri?: string;
+  workspace?: string | null;
   comment?: string;
   width?: number;
   height?: number;
@@ -178,7 +179,9 @@ export function assertPlainTextEnvelope(envelope: string): void {
 /**
  * Emit the canonical plain-text Antigravity Studio UI agent wire envelope.
  *
- * Distinct formats by intent so Attach (`ui/update-model-context`) and Send
+ * Follows one canonical pointer per staged binary (`File: <absStagedPath>`,
+ * falling back to `Resource:` only when no local file path is available) and
+ * distinct formats by intent so Attach (`ui/update-model-context`) and Send
  * (`ui/message`) never share identical text payloads:
  *
  * Send (`intent: 'send'`, default):
@@ -186,15 +189,15 @@ export function assertPlainTextEnvelope(envelope: string): void {
  *   <User note verbatim, omitted if empty>
  *
  *   File: <absStagedPath>
+ *   Workspace: <activeFolder>         # omitted when no project folder is open
  *   Worktree: <branch> (linked)       # omitted on primary checkout
- *   Resource: paint-studio://staged/<id>
  *   Target: Canvas <W>x<H> PNG (flattened visible layers)
  *
  * Attach (`intent: 'attach'`):
  *   [Paint Studio · Context]
  *   File: <absStagedPath>
+ *   Workspace: <activeFolder>         # omitted when no project folder is open
  *   Worktree: <branch> (linked)       # omitted on primary checkout
- *   Resource: paint-studio://staged/<id>
  *   Target: Canvas <W>x<H> PNG (flattened visible layers)
  *   Context: <User note or passive reference summary>
  */
@@ -222,13 +225,21 @@ export function formatAgentArtworkMessage(
   const targetPrefix = opts.isSelection ? 'Selection' : 'Canvas';
   const scopeLabel = opts.isSelection ? 'cropped marquee' : 'flattened visible layers';
 
-  const refLines = [`File: ${opts.filePath}`];
+  const trimmedFile = opts.filePath?.trim();
+  const trimmedUri = opts.resourceUri?.trim();
+  const trimmedWorkspace = opts.workspace?.trim();
+  const refLines: string[] = [];
+  // One canonical pointer per item: never mix File: and Resource: for the same staged binary
+  if (trimmedFile) {
+    refLines.push(`File: ${trimmedFile}`);
+  } else if (trimmedUri) {
+    refLines.push(`Resource: ${trimmedUri}`);
+  }
+  if (trimmedWorkspace) {
+    refLines.push(`Workspace: ${trimmedWorkspace}`);
+  }
   if (opts.worktree?.kind === 'linked' && opts.worktree.branch.trim()) {
     refLines.push(`Worktree: ${opts.worktree.branch.trim()} (linked)`);
-  }
-  const trimmedUri = opts.resourceUri?.trim();
-  if (trimmedUri) {
-    refLines.push(`Resource: ${trimmedUri}`);
   }
   if (
     typeof opts.width === 'number' &&
@@ -288,6 +299,7 @@ export interface StagedLayerRef {
 
 export function formatAgentMultiLayerMessage(options: {
   layers: StagedLayerRef[];
+  workspace?: string | null;
   comment?: string;
   intent?: AgentEnvelopeIntent;
   worktree?: { kind: 'primary' | 'linked'; repo: string; branch: string } | null;
@@ -295,6 +307,7 @@ export function formatAgentMultiLayerMessage(options: {
   const intent: AgentEnvelopeIntent = options.intent === 'attach' ? 'attach' : 'send';
   const count = options.layers.length;
   const trimmedNote = options.comment?.trim();
+  const trimmedWorkspace = options.workspace?.trim() || '';
   const linkedBranch =
     options.worktree?.kind === 'linked' && options.worktree.branch.trim()
       ? options.worktree.branch.trim()
@@ -303,19 +316,31 @@ export function formatAgentMultiLayerMessage(options: {
   const refLines: string[] = [];
   for (let i = 0; i < options.layers.length; i++) {
     const item = options.layers[i];
-    refLines.push(`File: ${item.filePath}`);
+    const trimmedFile = item.filePath?.trim();
+    const trimmedUri = item.resourceUri?.trim();
+    // One canonical pointer per item: never mix File: and Resource:
+    if (trimmedFile) {
+      refLines.push(`File: ${trimmedFile}`);
+    } else if (trimmedUri) {
+      refLines.push(`Resource: ${trimmedUri}`);
+    }
+    if (i === 0 && trimmedWorkspace) {
+      refLines.push(`Workspace: ${trimmedWorkspace}`);
+    }
     if (i === 0 && linkedBranch) {
       refLines.push(`Worktree: ${linkedBranch} (linked)`);
-    }
-    if (item.resourceUri?.trim()) {
-      refLines.push(`Resource: ${item.resourceUri.trim()}`);
     }
     refLines.push(
       `Target: Layer "${item.layerName}" (${Math.round(item.width)}x${Math.round(item.height)} PNG)`
     );
   }
-  if (options.layers.length === 0 && linkedBranch) {
-    refLines.push(`Worktree: ${linkedBranch} (linked)`);
+  if (options.layers.length === 0) {
+    if (trimmedWorkspace) {
+      refLines.push(`Workspace: ${trimmedWorkspace}`);
+    }
+    if (linkedBranch) {
+      refLines.push(`Worktree: ${linkedBranch} (linked)`);
+    }
   }
 
   if (intent === 'attach') {

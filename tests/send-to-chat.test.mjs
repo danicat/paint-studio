@@ -298,7 +298,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     }
   });
 
-  test('formatAgentArtworkMessage and formatAgentMultiLayerMessage emit distinct Attach vs Send plain-text envelopes with canonical Worktree ordering', () => {
+  test('formatAgentArtworkMessage and formatAgentMultiLayerMessage emit distinct Attach vs Send plain-text envelopes with canonical single pointers', () => {
     const withNote = formatAgentArtworkMessage({
       filePath: '/data/staged/art.png',
       resourceUri: 'paint-studio://staged/art.png',
@@ -310,8 +310,9 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       withNote,
-      '[Paint Studio · Request]\nMake the hat blue\n\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: Canvas 800x600 PNG (flattened visible layers)'
+      '[Paint Studio · Request]\nMake the hat blue\n\nFile: /data/staged/art.png\nTarget: Canvas 800x600 PNG (flattened visible layers)'
     );
+    assert.equal(withNote.includes('Resource:'), false, 'Never mix File: and Resource: for the same staged binary');
     assert.equal(PLAIN_TEXT_ENVELOPE_FORBIDDEN_RE.test(withNote), false);
     assertPlainTextEnvelope(withNote);
 
@@ -326,10 +327,24 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       attachWithSameNote,
-      '[Paint Studio · Context]\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: Canvas 800x600 PNG (flattened visible layers)\nContext: Make the hat blue'
+      '[Paint Studio · Context]\nFile: /data/staged/art.png\nTarget: Canvas 800x600 PNG (flattened visible layers)\nContext: Make the hat blue'
     );
     assert.notEqual(attachWithSameNote, withNote, 'Attach and Send must never emit identical text payloads');
     assertPlainTextEnvelope(attachWithSameNote);
+
+    // Scratch-only fallback emits Resource: when no local filePath is present
+    const scratchOnly = formatAgentArtworkMessage({
+      filePath: '',
+      resourceUri: 'paint-studio://scratch/draft-1',
+      width: 800,
+      height: 600,
+      intent: 'attach',
+    });
+    assert.equal(
+      scratchOnly,
+      '[Paint Studio · Context]\nResource: paint-studio://scratch/draft-1\nTarget: Canvas 800x600 PNG (flattened visible layers)\nContext: Active Paint Studio canvas attached for reference.'
+    );
+    assert.equal(scratchOnly.includes('File:'), false);
 
     const attachWithoutNote = formatAgentArtworkMessage({
       filePath: '/data/staged/art.png',
@@ -341,7 +356,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       attachWithoutNote,
-      '[Paint Studio · Context]\nFile: /data/staged/art.png\nResource: paint-studio://staged/art.png\nTarget: Canvas 1024x768 PNG (flattened visible layers)\nContext: Active Paint Studio canvas attached for reference.'
+      '[Paint Studio · Context]\nFile: /data/staged/art.png\nTarget: Canvas 1024x768 PNG (flattened visible layers)\nContext: Active Paint Studio canvas attached for reference.'
     );
     assertPlainTextEnvelope(attachWithoutNote);
 
@@ -356,14 +371,15 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       selectionMsg,
-      '[Paint Studio · Request]\nTighten this spacing\n\nFile: /data/staged/crop.png\nResource: paint-studio://staged/crop.png\nTarget: Selection 320x180 PNG (cropped marquee)'
+      '[Paint Studio · Request]\nTighten this spacing\n\nFile: /data/staged/crop.png\nTarget: Selection 320x180 PNG (cropped marquee)'
     );
     assertPlainTextEnvelope(selectionMsg);
 
-    // Linked worktree places Worktree: <branch> (linked) immediately after File:; primary omits it
+    // Linked worktree places Workspace: and Worktree: <branch> (linked) immediately after File:; primary omits Worktree:
     const linkedWorktreeMsg = formatAgentArtworkMessage({
       filePath: '/data/staged/art.png',
       resourceUri: 'paint-studio://staged/art.png',
+      workspace: '/Users/dev/worktrees/feat-v023',
       comment: 'Review branch sketch',
       width: 800,
       height: 600,
@@ -372,7 +388,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       linkedWorktreeMsg,
-      '[Paint Studio · Request]\nReview branch sketch\n\nFile: /data/staged/art.png\nWorktree: feat/v023 (linked)\nResource: paint-studio://staged/art.png\nTarget: Canvas 800x600 PNG (flattened visible layers)'
+      '[Paint Studio · Request]\nReview branch sketch\n\nFile: /data/staged/art.png\nWorkspace: /Users/dev/worktrees/feat-v023\nWorktree: feat/v023 (linked)\nTarget: Canvas 800x600 PNG (flattened visible layers)'
     );
     assertPlainTextEnvelope(linkedWorktreeMsg);
 
@@ -386,7 +402,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     assert.equal(primaryWorktreeMsg.includes('Worktree:'), false);
     assertPlainTextEnvelope(primaryWorktreeMsg);
 
-    // Multi-layer envelopes use canonical File/Worktree/Resource/Target/Context labels and stay distinct
+    // Multi-layer envelopes use canonical single File: pointer + Worktree/Target/Context labels and stay distinct
     const multiSend = formatAgentMultiLayerMessage({
       layers: [
         { layerName: 'Lineart', filePath: '/data/staged/l1.png', resourceUri: 'paint-studio://staged/l1.png', width: 800, height: 600 },
@@ -398,7 +414,7 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       multiSend,
-      '[Paint Studio · Request]\nClean up overlap\n\nFile: /data/staged/l1.png\nWorktree: feat/v023 (linked)\nResource: paint-studio://staged/l1.png\nTarget: Layer "Lineart" (800x600 PNG)\nFile: /data/staged/l2.png\nResource: paint-studio://staged/l2.png\nTarget: Layer "Color" (800x600 PNG)'
+      '[Paint Studio · Request]\nClean up overlap\n\nFile: /data/staged/l1.png\nWorktree: feat/v023 (linked)\nTarget: Layer "Lineart" (800x600 PNG)\nFile: /data/staged/l2.png\nTarget: Layer "Color" (800x600 PNG)'
     );
     const multiAttach = formatAgentMultiLayerMessage({
       layers: [
@@ -411,10 +427,11 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     });
     assert.equal(
       multiAttach,
-      '[Paint Studio · Context]\nFile: /data/staged/l1.png\nWorktree: feat/v023 (linked)\nResource: paint-studio://staged/l1.png\nTarget: Layer "Lineart" (800x600 PNG)\nFile: /data/staged/l2.png\nResource: paint-studio://staged/l2.png\nTarget: Layer "Color" (800x600 PNG)\nContext: Clean up overlap'
+      '[Paint Studio · Context]\nFile: /data/staged/l1.png\nWorktree: feat/v023 (linked)\nTarget: Layer "Lineart" (800x600 PNG)\nFile: /data/staged/l2.png\nTarget: Layer "Color" (800x600 PNG)\nContext: Clean up overlap'
     );
     assert.notEqual(multiAttach, multiSend);
     assert.equal(multiSend.includes('Layer:'), false, 'Multi-layer envelope must use canonical Target: label');
+    assert.equal(multiSend.includes('Resource:'), false, 'Never mix File: and Resource: in multi-layer envelope');
     assertPlainTextEnvelope(multiSend);
     assertPlainTextEnvelope(multiAttach);
 
@@ -494,7 +511,8 @@ describe('Agent Wire Envelope & Zone 4 Unified AgentDock', () => {
     assert.equal(calls.attach.length, 0, 'Send must NEVER call updateModelContext');
     assert.match(calls.send[0].text, /^\[Paint Studio · Request\]/);
     assert.match(calls.send[0].text, /Adjust sidebar padding/);
-    assert.match(calls.send[0].text, /File: .+\nWorktree: feat\/v023 \(linked\)\nResource:/);
+    assert.match(calls.send[0].text, /File: .+\nWorktree: feat\/v023 \(linked\)\nTarget:/);
+    assert.equal(calls.send[0].text.includes('Resource:'), false, 'Send envelope must emit File: only for staged PNG');
     assert.match(calls.send[0].text, /Target: Canvas 800x600 PNG \(flattened visible layers\)/);
     assertPlainTextEnvelope(calls.send[0].text);
     assert.equal(dockEls.input.value, '');

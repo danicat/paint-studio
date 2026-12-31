@@ -926,6 +926,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   toolbarLayout: 'wrap',
   refineModel: DEFAULT_AI_MODEL,
   recentFiles: [],
+  recentFolders: [],
 });
 
 const TIERED_PREF_KEYS = new Set([
@@ -1157,7 +1158,7 @@ export class PreferencesStore {
 
   _readGlobalRaw() {
     if (!fs.existsSync(this.filePath)) {
-      return { partial: {}, recentFiles: [] };
+      return { partial: {}, recentFiles: [], recentFolders: [] };
     }
     const raw = fs.readFileSync(this.filePath, 'utf-8');
     let parsed;
@@ -1179,6 +1180,15 @@ export class PreferencesStore {
       partial: sanitizePartialPreferences(parsed),
       recentFiles: Array.isArray(parsed.recentFiles)
         ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
+        : [],
+      recentFolders: Array.isArray(parsed.recentFolders)
+        ? Array.from(
+            new Set(
+              parsed.recentFolders
+                .filter((f) => typeof f === 'string' && f.trim())
+                .map((f) => path.resolve(expandInputPath(f.trim())))
+            )
+          ).slice(0, 8)
         : [],
     };
   }
@@ -1216,7 +1226,7 @@ export class PreferencesStore {
 
   readTwoTier(workspaceDir = '', { envModel = '' } = {}) {
     const hasWorkspace = typeof workspaceDir === 'string' && workspaceDir.trim().length > 0;
-    const { partial: globalPartial, recentFiles } = this._readGlobalRaw();
+    const { partial: globalPartial, recentFiles, recentFolders } = this._readGlobalRaw();
     let workspacePartial = {};
     let workspacePath = '';
 
@@ -1235,6 +1245,7 @@ export class PreferencesStore {
       ...DEFAULT_PREFERENCES,
       refineModel: effectiveDefaultModel,
       recentFiles: [],
+      recentFolders: [],
     };
 
     const effective = {
@@ -1242,6 +1253,7 @@ export class PreferencesStore {
       ...globalPartial,
       ...(hasWorkspace ? workspacePartial : {}),
       recentFiles,
+      recentFolders,
     };
 
     const overrides = hasWorkspace
@@ -1264,7 +1276,7 @@ export class PreferencesStore {
   }
 
   read({ envModel = '' } = {}) {
-    const { partial, recentFiles } = this._readGlobalRaw();
+    const { partial, recentFiles, recentFolders } = this._readGlobalRaw();
     const effectiveDefaultModel =
       typeof envModel === 'string' && isValidModelId(envModel)
         ? envModel.trim()
@@ -1274,6 +1286,7 @@ export class PreferencesStore {
       refineModel: effectiveDefaultModel,
       ...partial,
       recentFiles,
+      recentFolders,
     };
   }
 
@@ -1282,9 +1295,14 @@ export class PreferencesStore {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       throw createAppError('Settings update must be a JSON object.', 400);
     }
-    const { partial: currentPartial, recentFiles: currentRecent } = this._readGlobalRaw();
+    const {
+      partial: currentPartial,
+      recentFiles: currentRecent,
+      recentFolders: currentFolders,
+    } = this._readGlobalRaw();
     const nextStored = { ...currentPartial };
     let nextRecent = [...currentRecent];
+    let nextFolders = [...currentFolders];
     let hasVisualSettingChange = false;
 
     for (const key of TIERED_PREF_KEYS) {
@@ -1304,9 +1322,39 @@ export class PreferencesStore {
       nextRecent = [file, ...currentRecent.filter((f) => f !== file)].slice(0, 10);
     }
 
+    if (Array.isArray(patch.recentFolders)) {
+      const normalizeRecentFolder = (raw) => {
+        const resolved = path.resolve(expandInputPath(raw.trim()));
+        try {
+          return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+        } catch {
+          return resolved;
+        }
+      };
+      nextFolders = Array.from(
+        new Set(
+          patch.recentFolders
+            .filter((f) => typeof f === 'string' && f.trim())
+            .map(normalizeRecentFolder)
+        )
+      ).slice(0, 8);
+    }
+
+    if ('addRecentFolder' in patch && typeof patch.addRecentFolder === 'string' && patch.addRecentFolder.trim()) {
+      const resolved = path.resolve(expandInputPath(patch.addRecentFolder.trim()));
+      let folder = resolved;
+      try {
+        if (fs.existsSync(resolved)) folder = fs.realpathSync(resolved);
+      } catch {
+        // Keep lexical path
+      }
+      nextFolders = [folder, ...nextFolders.filter((f) => f !== folder)].slice(0, 8);
+    }
+
     const toPersist = {
       ...nextStored,
       ...(nextRecent.length > 0 ? { recentFiles: nextRecent } : {}),
+      ...(nextFolders.length > 0 ? { recentFolders: nextFolders } : {}),
     };
     writeAtomicSecureFile(this.filePath, JSON.stringify(toPersist, null, 2), 'utf-8');
     if (notify && hasVisualSettingChange) {
@@ -1316,6 +1364,7 @@ export class PreferencesStore {
       ...DEFAULT_PREFERENCES,
       ...nextStored,
       recentFiles: nextRecent,
+      recentFolders: nextFolders,
     };
   }
 

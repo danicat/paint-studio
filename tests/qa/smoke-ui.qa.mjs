@@ -980,15 +980,12 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')
       );
 
-      // Zone 1 Bind to Workspace lock + Cancel
-      await frame.locator('.kit-bind-btn').click();
-      const locked = await appFrame.evaluate(() => Boolean(document.getElementById('app-root')?.inert));
-      assert.equal(locked, true);
-      await appFrame.evaluate(() => {
-        document.querySelector('.kit-bind-overlay-host')?.shadowRoot?.querySelector('button')?.click();
-      });
-      const unlocked = await appFrame.evaluate(() => Boolean(document.getElementById('app-root')?.inert));
-      assert.equal(unlocked, false);
+      // Zone 1 Folder Switcher opens and closes cleanly with Browse... + Recent folders
+      await frame.locator('.kit-folder-pill').click();
+      await frame.locator('.kit-folder-menu').waitFor({ state: 'visible' });
+      assert.equal(await frame.locator('.kit-folder-browse-btn').isVisible(), true);
+      await page.keyboard.press('Escape');
+      await frame.locator('.kit-folder-menu').waitFor({ state: 'hidden' });
 
       assert.deepEqual(runtimeErrors, [], `Expected zero runtime errors, got: ${runtimeErrors.join('; ')}`);
       await context.close();
@@ -998,7 +995,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
     }
   });
 
-  test('lazy App AI auth (#7) and bind rejection (#5): unconfigured launch opens blank canvas, Gemini Refine opens Shadow-DOM auth dialog, and bind_error unlocks UI inline', async (t) => {
+  test('lazy App AI auth (#7) and Folder Switcher: unconfigured launch opens blank canvas with draft recovery banner and Gemini Refine opens Shadow-DOM auth dialog', async (t) => {
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
     const detected = await detectHeadlessBrowser();
     if (detected.kind !== 'playwright' || !detected.executablePath) {
@@ -1012,7 +1009,6 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
     const hostServer = await startMockHostServer({
       configured: false,
       theme: 'light',
-      rejectBindReason: 'No active workspace is attached to this conversation.',
       unsavedDraft: {
         scope: 'unbound',
         documentName: 'cat-sketch',
@@ -1037,10 +1033,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       const appFrame = await frameHandle.contentFrame();
 
       await appFrame.waitForFunction(
-        () => {
-          const bindBtn = document.querySelector('.kit-bind-btn');
-          return Boolean(bindBtn && !bindBtn.disabled);
-        },
+        () => Boolean(document.querySelector('.kit-folder-pill')),
         { timeout: 5000 }
       );
 
@@ -1050,7 +1043,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       );
       assert.equal(authOpenOnBoot, false);
 
-      // Built-In Zone 1 Notice Slot: non-intrusive kit inline notice banner auto-mounts right below .kit-zone-header
+      // Built-In Zone 1 Notice Slot: non-intrusive kit inline notice banner mounts right below .kit-zone-header
       await frame.locator('.kit-notice-banner-slot .kit-notice-banner').waitFor({ state: 'visible' });
       const noticeSlotNextToHeader = await appFrame.evaluate(() => {
         const header = document.querySelector('.kit-zone-header');
@@ -1061,7 +1054,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       assert.equal(await frame.locator('.kit-notice-banner-slot button:has-text("Open draft")').isVisible(), true);
       assert.equal(await frame.locator('.kit-notice-banner-slot button:has-text("Dismiss")').isVisible(), true);
 
-      // Clicking Gemini Refine lazily opens Shadow-DOM Configure AI support modal with dismiss allowed
+      // Clicking Gemini Refine lazily opens Shadow-DOM Configure App AI modal with dismiss allowed
       await frame.locator('#ai-refine-toggle-btn').click();
       await appFrame.waitForFunction(() =>
         Boolean(document.querySelector('.kit-auth-dialog-host')?.shadowRoot?.querySelector('dialog')?.open)
@@ -1070,28 +1063,13 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await appFrame.waitForFunction(
         () => !document.querySelector('.kit-auth-dialog-host')?.shadowRoot?.querySelector('dialog')?.open
       );
-
-      // #5: Agent-callable bind rejection unlocks UI immediately and displays inline rejection notice in built-in Zone 1 Notice Slot
-      await frame.locator('.kit-bind-btn').click();
-      await appFrame.waitForFunction(
-        () => {
-          const slot = document.querySelector('.kit-notice-banner-slot');
-          const appRoot = document.getElementById('app-root');
-          return Boolean(
-            slot &&
-              slot.textContent?.includes('No active workspace is attached to this conversation.') &&
-              !appRoot?.inert
-          );
-        },
-        { timeout: 5000 }
-      );
     } finally {
       await browser.close();
       await hostServer.close();
     }
   });
 
-  test('linked Git worktree Zone 1 layout at 380px width: bare document name + branch icon with repo · branch tooltip and zero duplicate workspace pill', async (t) => {
+  test('linked Git worktree Zone 1 layout at 380px width: anti-stutter icon + bare document name + Folder Switcher + branch icon with repo · branch tooltip', async (t) => {
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
     const detected = await detectHeadlessBrowser();
     if (detected.kind !== 'playwright' || !detected.executablePath) {
@@ -1137,20 +1115,18 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       const layout = await appFrame.evaluate(() => {
         const header = document.getElementById('header-bar');
         const pill = document.getElementById('active-file-pill');
-        const bindSlot = document.getElementById('workspace-bind-slot');
-        const kitPill = document.querySelector('.kit-bind-pill');
+        const appTitle = document.querySelector('.app-title');
+        const folderPill = document.querySelector('.kit-folder-pill');
         const wtBtn = document.getElementById('worktree-branch-btn');
         const settingsBtn = document.getElementById('settings-btn');
         const headerRect = header?.getBoundingClientRect();
         const wtRect = wtBtn?.getBoundingClientRect();
         const settingsRect = settingsBtn?.getBoundingClientRect();
-        const bindSlotStyle = bindSlot ? getComputedStyle(bindSlot) : null;
-        const kitPillRect = kitPill ? kitPill.getBoundingClientRect() : null;
+        const folderPillRect = folderPill ? folderPill.getBoundingClientRect() : null;
         return {
           docName: pill?.textContent?.trim() || '',
-          bindSlotHidden: Boolean(bindSlot?.hidden),
-          bindSlotDisplay: bindSlotStyle?.display || '',
-          kitPillVisible: Boolean(kitPillRect && kitPillRect.width > 0 && kitPillRect.height > 0),
+          hasAppTitle: Boolean(appTitle),
+          folderPillVisible: Boolean(folderPillRect && folderPillRect.width > 0 && folderPillRect.height > 0),
           wtVisible: Boolean(wtRect && wtRect.width > 0 && wtRect.height > 0),
           wtTooltip: wtBtn?.getAttribute('data-kit-tooltip') || '',
           wtHasSvg: Boolean(wtBtn?.querySelector('svg')),
@@ -1160,9 +1136,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       });
 
       assert.equal(layout.docName, 'Untitled');
-      assert.equal(layout.bindSlotHidden, true, 'Bound Zone 1 header must hide #workspace-bind-slot');
-      assert.equal(layout.bindSlotDisplay, 'none', '#workspace-bind-slot[hidden] must compute to display: none');
-      assert.equal(layout.kitPillVisible, false, 'Duplicate .kit-bind-pill must NOT be visible on linked worktrees');
+      assert.equal(layout.hasAppTitle, false, 'Zone 1 header must not repeat app name beneath host tab bar');
+      assert.equal(layout.folderPillVisible, true, 'Zone 1 Folder Switcher pill must remain visible');
       assert.equal(layout.wtVisible, true, '#worktree-branch-btn must be visible on linked worktrees');
       assert.equal(layout.wtTooltip, 'paint-studio · feat/isolation');
       assert.equal(layout.wtHasSvg, true, '#worktree-branch-btn must render monochrome branch SVG');

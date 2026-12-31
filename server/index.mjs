@@ -29,11 +29,6 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { DEFAULT_MODEL, GeminiService } from './services/gemini.mjs';
 import { runSetupAuthCli } from './cli/setup-auth.mjs';
-import {
-  DEFAULT_BIND_REJECT_REASON,
-  WorkspaceBindStore,
-  isValidBindToken,
-} from './lib/bind-store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { DocumentStore, DocumentStoreRegistry } from './lib/document.mjs';
 import { startLoopbackServer } from './lib/loopback.mjs';
@@ -137,7 +132,6 @@ export async function createPaintStudioMcpServer(options = {}) {
       maxStores: options.maxDocumentStores,
       initialUnboundStore: options.documentStore || null,
     });
-  const bindStore = new WorkspaceBindStore(options.bindStoreOptions);
 
   function resolveScopedDocument(rawWorkspace) {
     const trimmed = typeof rawWorkspace === 'string' ? rawWorkspace.trim() : '';
@@ -357,7 +351,7 @@ export async function createPaintStudioMcpServer(options = {}) {
       title: 'Paint Studio',
       description:
         'Open the interactive multi-layer Paint Studio canvas in the Antigravity side pane. ' +
-        'Pass the active workspace directory (and optional target path or bind_token), or call with {} to open a blank scratch canvas in unbound mode.',
+        'Pass the active workspace directory and optional target path, or call with {} to open a blank canvas right away.',
       inputSchema: z.object({
         workspace: z
           .string()
@@ -367,16 +361,6 @@ export async function createPaintStudioMcpServer(options = {}) {
           .string()
           .optional()
           .describe('Optional relative file path within workspace (or absolute path) to a .psd or raster image file to open.'),
-        bind_token: z
-          .string()
-          .optional()
-          .describe('Optional single-use bind token from a [Paint Studio · Connect Workspace] request.'),
-        bind_error: z
-          .string()
-          .optional()
-          .describe(
-            'Optional plain-English rejection reason when replying to a [Paint Studio · Connect Workspace] request with no active workspace available.'
-          ),
         width: z
           .number()
           .int()
@@ -416,15 +400,6 @@ export async function createPaintStudioMcpServer(options = {}) {
       try {
         const rawWorkspace = typeof args.workspace === 'string' ? args.workspace.trim() : '';
         const rawTarget = typeof args.target === 'string' ? args.target.trim() : '';
-        const rawBindToken = typeof args.bind_token === 'string' ? args.bind_token.trim() : '';
-        const rawBindError = typeof args.bind_error === 'string' ? args.bind_error.trim() : '';
-
-        if (rawBindToken && !isValidBindToken(rawBindToken)) {
-          throw createAppError(
-            'Invalid bind_token: must be 24 to 64 URL-safe characters ([A-Za-z0-9_-]).',
-            400
-          );
-        }
 
         const hasExplicitCanvasDims =
           typeof args.width === 'number' || typeof args.height === 'number';
@@ -433,44 +408,10 @@ export async function createPaintStudioMcpServer(options = {}) {
         const asLayer = Boolean(args.asLayer);
         const uiSupported = hasUiCapability();
 
-        // Explicit agent-callable bind rejection (#5): unlock UI immediately with inline reason
-        if (rawBindError) {
-          if (rawBindToken) {
-            bindStore.reject(rawBindToken, rawBindError);
-          }
-          const rejectedPayload = {
-            workspace: '',
-            needsWorkspace: true,
-            bindError: rawBindError,
-            worktree: null,
-            target: null,
-            initialFile: null,
-            initialFileError: null,
-            asLayer,
-            width,
-            height,
-            hasExplicitCanvasDims,
-            uiSupported,
-          };
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `Workspace bind rejected: ${rawBindError}`,
-              },
-            ],
-            structuredContent: rejectedPayload,
-          };
-        }
-
-        // Unbound mode: no workspace and no target -> zero fallback to cwd or lastWorkspace
+        // Zero-wall launch on {}: open a blank canvas right away with no cwd or lastWorkspace fallback
         if (!rawWorkspace && !rawTarget) {
-          if (rawBindToken) {
-            bindStore.reject(rawBindToken, DEFAULT_BIND_REJECT_REASON);
-          }
           const unboundStore = documentRegistry.get('');
           if (
-            !rawBindToken &&
             hasExplicitCanvasDims &&
             !unboundStore.dirty &&
             (width !== unboundStore.width || height !== unboundStore.height)
@@ -479,8 +420,6 @@ export async function createPaintStudioMcpServer(options = {}) {
           }
           const unboundPayload = {
             workspace: '',
-            needsWorkspace: true,
-            bindError: rawBindToken ? DEFAULT_BIND_REJECT_REASON : null,
             worktree: null,
             target: null,
             initialFile: null,
@@ -496,9 +435,7 @@ export async function createPaintStudioMcpServer(options = {}) {
             content: [
               {
                 type: 'text',
-                text: rawBindToken
-                  ? `Workspace bind rejected: ${DEFAULT_BIND_REJECT_REASON}`
-                  : `Paint Studio opened with a blank ${unboundStore.width}x${unboundStore.height} scratch canvas in unbound mode. Pass an explicit workspace directory to bind a project.`,
+                text: `Paint Studio opened with a blank ${unboundStore.width}x${unboundStore.height} canvas. Use the Folder Switcher or pass a workspace directory to open a project folder.`,
               },
             ],
             structuredContent: unboundPayload,
@@ -598,9 +535,12 @@ export async function createPaintStudioMcpServer(options = {}) {
           docStore.createCanvas({ width, height, background: 'white' });
         }
 
+        if (workspaceDir) {
+          prefsStore.update({ addRecentFolder: workspaceDir }, { notify: false });
+        }
+
         const structuredPayload = {
           workspace: workspaceDir,
-          needsWorkspace: false,
           worktree,
           target: normalizedTarget,
           initialFile,
@@ -613,10 +553,6 @@ export async function createPaintStudioMcpServer(options = {}) {
           document: docStore.getMetadata(),
         };
 
-        if (rawBindToken) {
-          bindStore.fulfill(rawBindToken, structuredPayload);
-        }
-
         const summaryParts = ['Paint Studio opened in the side pane.', `Workspace: ${workspaceDir}`];
         if (worktree) {
           summaryParts.push(
@@ -627,9 +563,6 @@ export async function createPaintStudioMcpServer(options = {}) {
           summaryParts.push(`Loaded file: ${initialFile.path}`);
         } else if (initialFileError) {
           summaryParts.push(`Requested file was not found: ${initialFileError.filePath}`);
-        }
-        if (rawBindToken) {
-          summaryParts.push('Workspace bind token fulfilled.');
         }
 
         // Security: never return loopback transfer credentials or secrets in model-visible tool results
@@ -652,63 +585,7 @@ export async function createPaintStudioMcpServer(options = {}) {
     }
   );
 
-  // 4. App-only tool: paint_studio_wait_workspace_bind (single-use bind token rendezvous)
-  registerAppTool(
-    mcpServer,
-    'paint_studio_wait_workspace_bind',
-    {
-      title: 'Wait for Paint Studio Workspace Bind',
-      description: 'Wait for a single-use workspace bind_token to be fulfilled by open_paint_studio.',
-      inputSchema: z.object({
-        bind_token: z.string(),
-        timeout_ms: z.number().int().min(1).max(15000).optional(),
-      }),
-      _meta: {
-        ui: { visibility: ['app'] },
-      },
-    },
-    async (args) => {
-      const uiErr = requireUiCapability('paint_studio_wait_workspace_bind');
-      if (uiErr) return uiErr;
-
-      try {
-        const result = await bindStore.wait(args.bind_token, args.timeout_ms);
-        const status = result.bound ? 'bound' : result.rejected ? 'rejected' : 'pending';
-        return {
-          content: [
-            {
-              type: 'text',
-              text: result.bound
-                ? `Workspace bound: ${result.payload?.workspace || ''}`
-                : result.rejected
-                  ? `Workspace bind rejected: ${result.reason}`
-                  : 'Workspace bind timed out.',
-            },
-          ],
-          structuredContent: {
-            status,
-            bound: result.bound,
-            rejected: Boolean(result.rejected),
-            reason: result.reason ?? null,
-            payload: result.payload,
-          },
-        };
-      } catch (err) {
-        logger.error('paint_studio_wait_workspace_bind failed', err);
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: err?.message || 'Failed waiting for workspace bind.',
-            },
-          ],
-        };
-      }
-    }
-  );
-
-  // 5. App-only tool: paint_studio_get_state (delivers loopback transfer token strictly to the UI)
+  // 4. App-only tool: paint_studio_get_state (delivers loopback transfer token strictly to the UI)
   registerAppTool(
     mcpServer,
     'paint_studio_get_state',
@@ -794,6 +671,8 @@ export async function createPaintStudioMcpServer(options = {}) {
         refineModel: z.string().max(256).nullable().optional(),
         aiModel: z.string().max(256).nullable().optional(),
         addRecentFile: z.string().optional(),
+        addRecentFolder: z.string().optional(),
+        recentFolders: z.array(z.string()).max(16).optional(),
       }),
       _meta: {
         ui: { visibility: ['app'] },
@@ -2553,11 +2432,9 @@ export async function createPaintStudioMcpServer(options = {}) {
     draftStore,
     documentRegistry,
     documentStore: documentRegistry.get(''),
-    bindStore,
     geminiService,
     logger,
     async close() {
-      bindStore.clear();
       prefsStore.dispose();
       documentRegistry.disposeAll();
       await loopback.close();

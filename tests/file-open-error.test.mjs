@@ -292,19 +292,6 @@ describe('File-open error parsing, plain-English error guards, and 404 overlay',
     }
   });
 
-  test('isScratchWorkspacePath mechanical guard prevents scratch directories from binding as workspaces', () => {
-    assert.equal(apiMod.isScratchWorkspacePath('/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1'), true);
-    assert.equal(apiMod.isScratchWorkspacePath('/Users/test/projects/paint-studio'), false);
-    assert.equal(
-      apiMod.extractWorkspaceFromPayload({
-        workspace: '/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1',
-      }),
-      ''
-    );
-    apiMod.setActiveWorkspaceState('/Users/test/.gemini/plugin_data/paint-studio/scratch/sess-1');
-    assert.equal(apiMod.getActiveWorkspace(), '');
-  });
-
   test('NotificationManager.fileNotFound renders dedicated 404 card and invokes onOpenBlankCanvas once', () => {
     NotificationManager.info('Opening "logo.svg.png"...');
 

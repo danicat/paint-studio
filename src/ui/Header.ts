@@ -59,7 +59,7 @@ export interface HeaderOptions {
   onResizeDrawerVisibilityChange?: (open: boolean) => void;
   onFileTracked?: (info: { path: string | null; name: string | null; mtimeMs?: number | null }) => void;
   onFileSaved?: () => void;
-  workspaceBindElement?: HTMLElement | null;
+  folderSwitcherElement?: HTMLElement | null;
 }
 
 function resolveSaveFormatAndName(
@@ -87,15 +87,17 @@ function resolveSaveFormatAndName(
 /**
  * Zone 1: Compact Single-Row Top Bar (40px).
  *
- * Left: Logo SVG + wordmark (hidden <480px) + inline-renameable filename pill + Bind button (+ linked worktree icon button).
+ * Left: Logo SVG + inline-renameable bare filename pill + direct Folder Switcher (+ linked worktree branch icon).
  * Right: Icon-only toolbar [Undo, Redo | New, Open, Save, Layers, Fullscreen?, Settings].
- * Coordinates exclusive inline Zone 3 drawers (new / resize / layers) and shared ModalStack File Picker (open / save).
+ * Coordinates exclusive inline Zone 3 drawers (new / resize / layers) and shared ModalStack File/Folder Picker.
  */
 export class Header {
   private engine: CanvasEngine;
   private container: HTMLElement;
   private canvasDrawer: CanvasDrawer;
   private filePicker: FilePickerDialogHandle;
+  private folderPicker: FilePickerDialogHandle;
+  private pendingFolderResolve: ((folderPath: string | null) => void) | null = null;
   private activePickerMode: FilePickerMode | null = null;
   private pendingSaveFormat: SaveFormat = 'psd';
   private saveExportState: SaveExportState = {
@@ -110,7 +112,7 @@ export class Header {
   private onResizeDrawerVisibilityChange: ((open: boolean) => void) | null = null;
   private onFileTracked: HeaderOptions['onFileTracked'] | null = null;
   private onFileSaved: (() => void) | null = null;
-  private workspaceBindElement: HTMLElement | null = null;
+  private folderSwitcherElement: HTMLElement | null = null;
   private isEditingDocumentName = false;
   private isFullscreen = false;
   private activeDrawer: StageDrawerName | null = null;
@@ -123,7 +125,7 @@ export class Header {
     this.onResizeDrawerVisibilityChange = options.onResizeDrawerVisibilityChange ?? null;
     this.onFileTracked = options.onFileTracked ?? null;
     this.onFileSaved = options.onFileSaved ?? null;
-    this.workspaceBindElement = options.workspaceBindElement ?? null;
+    this.folderSwitcherElement = options.folderSwitcherElement ?? null;
 
     this.render();
 
@@ -253,6 +255,47 @@ export class Header {
       },
     });
 
+    this.folderPicker = createFilePickerDialog({
+      mode: 'folder',
+      title: 'Select Folder',
+      workspaceBound: false,
+      modalStack: getDefaultModalStack(),
+      autoCloseOnConfirm: true,
+      listDirectory: async (dirPath) => {
+        const res = await callListFiles(dirPath || undefined, { homeScope: true });
+        return {
+          currentDir: res.currentDir,
+          parentDir: res.parentDir,
+          rootLabel: 'Home ($HOME)',
+          entries: res.entries
+            .filter((entry) => entry.kind === 'dir')
+            .map((entry) => ({
+              name: entry.name,
+              path: entry.path,
+              kind: 'directory' as const,
+              modifiedAt:
+                entry.modifiedTime > 0 ? new Date(entry.modifiedTime).toISOString() : undefined,
+            })),
+        };
+      },
+      onConfirm: async (targetPath, meta) => {
+        const selected = (targetPath || meta.dir || '').trim();
+        const resolve = this.pendingFolderResolve;
+        this.pendingFolderResolve = null;
+        resolve?.(selected || null);
+      },
+      onCancel: () => {
+        const resolve = this.pendingFolderResolve;
+        this.pendingFolderResolve = null;
+        resolve?.(null);
+      },
+      onClose: () => {
+        const resolve = this.pendingFolderResolve;
+        this.pendingFolderResolve = null;
+        resolve?.(null);
+      },
+    });
+
     this.bindEvents();
 
     this.engine.addHistoryChangeListener(() => {
@@ -367,7 +410,6 @@ export class Header {
   private syncWorkspaceControls(): void {
     const bound = this.isWorkspaceBound();
     const pill = this.container.querySelector('#active-file-pill') as HTMLButtonElement | null;
-    const bindSlot = this.container.querySelector('#workspace-bind-slot') as HTMLElement | null;
     const worktreeBtn = this.container.querySelector('#worktree-branch-btn') as HTMLButtonElement | null;
 
     if (pill) {
@@ -376,10 +418,6 @@ export class Header {
       pill.setAttribute('data-kit-tooltip', `Click to rename "${bareName}"`);
       pill.setAttribute('data-kit-tooltip-placement', 'bottom');
       pill.setAttribute('aria-label', `Rename document: ${bareName}`);
-    }
-
-    if (bindSlot) {
-      bindSlot.hidden = bound;
     }
 
     if (worktreeBtn) {
@@ -432,6 +470,33 @@ export class Header {
     if (this.filePicker.isOpen()) {
       this.filePicker.close();
     }
+    if (this.folderPicker.isOpen()) {
+      this.folderPicker.close();
+    }
+  }
+
+  public openFolderPicker(): Promise<string | null> {
+    this.setDrawer(null);
+    if (this.filePicker.isOpen()) {
+      this.filePicker.close();
+    }
+    return new Promise<string | null>((resolve) => {
+      if (this.pendingFolderResolve) {
+        this.pendingFolderResolve(null);
+      }
+      this.pendingFolderResolve = resolve;
+      void this.folderPicker
+        .open({
+          mode: 'folder',
+          title: 'Select Folder',
+          initialDir: getActiveWorkspace() || null,
+        })
+        .catch(() => {
+          const done = this.pendingFolderResolve;
+          this.pendingFolderResolve = null;
+          done?.(null);
+        });
+    });
   }
 
   public toggleResizeDrawer(): void {
@@ -568,7 +633,6 @@ export class Header {
       <div class="header-left">
         <div class="app-brand" data-kit-tooltip="Paint Studio" data-kit-tooltip-placement="bottom">
           <div class="brand-logo">${logoSvg}</div>
-          <span class="app-title">Paint Studio</span>
         </div>
         <span class="active-file-slot">
           <button
@@ -589,7 +653,7 @@ export class Header {
             hidden
           />
         </span>
-        <span id="workspace-bind-slot" class="workspace-bind-slot"></span>
+        <span id="folder-switcher-slot" class="folder-switcher-slot"></span>
         <button
           type="button"
           id="worktree-branch-btn"
@@ -686,9 +750,9 @@ export class Header {
         >${ICONS.settings}</button>
       </div>
     `;
-    if (this.workspaceBindElement) {
-      const slot = this.container.querySelector('#workspace-bind-slot');
-      slot?.replaceChildren(this.workspaceBindElement);
+    if (this.folderSwitcherElement) {
+      const slot = this.container.querySelector('#folder-switcher-slot');
+      slot?.replaceChildren(this.folderSwitcherElement);
     }
   }
 

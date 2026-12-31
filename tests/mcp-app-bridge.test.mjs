@@ -327,15 +327,8 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
     );
   });
 
-  test('iframe-memory canonical store, bind tokens, auth snapshot mapping, and path helpers', async () => {
-    // generateBindToken produces 32 URL-safe chars
-    const t1 = apiMod.generateBindToken();
-    const t2 = apiMod.generateBindToken();
-    assert.match(t1, /^[A-Za-z0-9_-]{32}$/);
-    assert.match(t2, /^[A-Za-z0-9_-]{32}$/);
-    assert.notEqual(t1, t2);
-
-    // Starts unbound and formats $HOME scope cleanly without requiring a workspace
+  test('iframe-memory canonical store, auth snapshot mapping, and path helpers', async () => {
+    // Starts with no active folder and formats $HOME scope cleanly without requiring a workspace
     apiMod.setActiveWorkspaceState('', null);
     assert.equal(apiMod.getActiveWorkspace(), '');
     assert.equal(apiMod.getActiveWorktree(), null);
@@ -435,79 +428,6 @@ describe('MCP App Bridge Utilities: RPC Queue, Chunked Base64, Downloads & Modal
       location: 'global',
       detail: 'Not configured',
     });
-  });
-
-  test('callWaitWorkspaceBind aborts immediately via AbortSignal (pre-aborted and in-flight)', async () => {
-    // 1. Pre-aborted signal rejects without invoking callServerTool
-    const preAborted = new AbortController();
-    preAborted.abort();
-    let called = 0;
-    await assert.rejects(
-      apiMod.callWaitWorkspaceBind('bind-tok-1', 12_000, {
-        signal: preAborted.signal,
-        app: {
-          callServerTool: async () => {
-            called++;
-            return { structuredContent: { bound: false, payload: null } };
-          },
-        },
-      }),
-      { name: 'AbortError' }
-    );
-    assert.equal(called, 0);
-
-    // 2. Direct AbortSignal overload also rejects when aborted before dispatch
-    await assert.rejects(
-      apiMod.callWaitWorkspaceBind('bind-tok-direct', 12_000, preAborted.signal),
-      { name: 'AbortError' }
-    );
-
-    // 3. In-flight abort cancels immediately via forwarded signal
-    const inFlightAc = new AbortController();
-    let observedSignal = null;
-    let notifyDispatched;
-    const dispatched = new Promise((resolve) => {
-      notifyDispatched = resolve;
-    });
-    const pendingBind = apiMod.callWaitWorkspaceBind('bind-tok-2', 12_000, {
-      signal: inFlightAc.signal,
-      app: {
-        callServerTool: (_params, opts) => {
-          observedSignal = opts?.signal ?? null;
-          notifyDispatched();
-          return new Promise((_resolve, reject) => {
-            opts?.signal?.addEventListener(
-              'abort',
-              () => {
-                const err = new Error('Bind wait cancelled');
-                err.name = 'AbortError';
-                reject(err);
-              },
-              { once: true }
-            );
-          });
-        },
-      },
-    });
-
-    await dispatched;
-    assert.equal(observedSignal, inFlightAc.signal);
-    inFlightAc.abort();
-    await assert.rejects(pendingBind, { name: 'AbortError' });
-
-    // 4. Subsequent normal bind succeeds cleanly (slot freed)
-    const boundRes = await apiMod.callWaitWorkspaceBind('bind-tok-3', 12_000, {
-      app: {
-        callServerTool: async () => ({
-          structuredContent: {
-            bound: true,
-            payload: { workspace: '/repo/bound', needsWorkspace: false },
-          },
-        }),
-      },
-    });
-    assert.equal(boundRes.bound, true);
-    assert.equal(boundRes.payload?.workspace, '/repo/bound');
   });
 
   test('setUserThemePreference and applyHostContext isolate explicit Light/Dark overrides from host variables and css', () => {

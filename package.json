@@ -31,7 +31,7 @@
   "author": "Google LLC",
   "license": "Apache-2.0",
   "dependencies": {
-    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.4.0/mcp-app-kit-ui-0.4.0.tgz",
+    "@danicat/mcp-app-kit-ui": "https://github.com/danicat/mcp-app-kit/releases/download/v0.6.0/mcp-app-kit-ui-0.6.0.tgz",
     "@google/genai": "^3.8.0",
     "@jsquash/webp": "^1.5.0",
     "@modelcontextprotocol/ext-apps": "^2.0.4",

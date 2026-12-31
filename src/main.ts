@@ -26,13 +26,17 @@ import {
   type ConfigureAISupportDialogHandle,
 } from '@danicat/mcp-app-kit-ui/auth-setup';
 import {
-  DEFAULT_BIND_REJECT_REASON,
-  createWorkspaceBindControl,
-  isScratchWorkspacePath,
-  type WorkspaceBindControlHandle,
-} from '@danicat/mcp-app-kit-ui/bind';
+  createFolderSwitcher,
+  type FolderState,
+  type FolderSwitcherHandle,
+} from '@danicat/mcp-app-kit-ui/folder-switcher';
+import {
+  createInlineNoticeBanner,
+  type InlineNoticeBannerHandle,
+} from '@danicat/mcp-app-kit-ui/notice-banner';
 import {
   filterDraftsForScope,
+  showDraftRecoveryBanner as renderKitDraftRecoveryBanner,
   type DraftSummary,
 } from '@danicat/mcp-app-kit-ui/drafts';
 import { initKitTooltips } from '@danicat/mcp-app-kit-ui/feedback';
@@ -56,22 +60,20 @@ import {
   callGetState,
   callRefreshAuth,
   callSavePreferences,
-  callWaitWorkspaceBind,
   discardUnsavedDraft,
   extractWorkspaceFromPayload,
   fetchCanonicalDocumentSnapshot,
   fetchUnsavedDraft,
   formatErrorMessage,
+  getActiveHomeDir,
   getActiveWorkspace,
   getActiveWorktree,
   getAppState,
   getAuthSettings,
-  getHostCapabilities,
   getHostContext,
   initMcpApp,
   openFileBinary,
   persistUnsavedDraft,
-  sendChatMessage,
   setActiveWorkspaceState,
   setPreferencesSnapshot,
   setToolbarLayoutMode,
@@ -85,6 +87,7 @@ import {
   type PaintStudioOpenPayload,
   type PaintStudioPreferences,
   type UnsavedDraftInfo,
+  type WorktreeInfo,
 } from './utils/api.ts';
 
 function parseCanvasPreset(
@@ -194,7 +197,6 @@ async function initStudio(): Promise<void> {
     let applyingInitialPrefs = false;
     let connected = false;
     let startupReady = false;
-    let handlingExternalBind = false;
 
     let currentFilePath: string | null = null;
     let currentFileMtimeMs: number | null = null;
@@ -214,10 +216,13 @@ async function initStudio(): Promise<void> {
     let syncNoticeVisible = false;
     let triggerAcceptedRefineSave: (() => void) | null = null;
 
-    let workspaceBindControlRef: WorkspaceBindControlHandle<PaintStudioOpenPayload> | null = null;
+    const noticeBanner: InlineNoticeBannerHandle = createInlineNoticeBanner();
+    headerBar.insertAdjacentElement('afterend', noticeBanner.element);
 
     const hideDraftRecoveryBanner = () => {
-      workspaceBindControlRef?.hideNotice();
+      if (!syncNoticeVisible) {
+        noticeBanner.hide();
+      }
     };
 
     const clearScopedDraftOnDisk = () => {
@@ -267,45 +272,51 @@ async function initStudio(): Promise<void> {
       userHasEdited = false;
     };
 
-    let applyPayloadRef: ((payload: PaintStudioOpenPayload) => Promise<void>) | null = null;
-    const appRootEl = document.getElementById('app-root');
+    let switchToFolderRef: ((folderPath: string) => Promise<FolderState>) | null = null;
+    let openFolderPickerRef: (() => Promise<string | null>) | null = null;
 
-    const workspaceBindControl: WorkspaceBindControlHandle<PaintStudioOpenPayload> =
-      createWorkspaceBindControl<PaintStudioOpenPayload>({
-        appName: 'Paint Studio',
-        entrypointTool: 'open_paint_studio',
-        canSendMessage: Boolean(getHostCapabilities()?.message),
-        unboundMode: 'scratch-resource',
-        lockTarget: appRootEl,
-        overlayParent: document.body,
-        autoMountNoticeSlot: true,
-        sendMessage: async (text) => {
-          await sendChatMessage(text);
-        },
-        callWaitTool: async ({ bind_token, timeout_ms }, signal) => {
-          const res = await callWaitWorkspaceBind(bind_token, timeout_ms, signal);
-          if (res.bound && res.payload) {
-            return { status: 'bound', payload: res.payload };
+    const toFolderState = (
+      folderPath: string,
+      worktree?: WorktreeInfo | null,
+      homeDir?: string
+    ): FolderState => ({
+      path: folderPath,
+      homeDir: homeDir || getActiveHomeDir() || undefined,
+      worktree: worktree
+        ? {
+            kind: worktree.kind,
+            repoName: worktree.repo,
+            branch: worktree.branch,
           }
-          if (res.rejected || res.status === 'rejected') {
-            return {
-              status: 'rejected',
-              reason: res.reason || DEFAULT_BIND_REJECT_REASON,
-            };
-          }
-          return { status: 'pending' };
-        },
-        onBound: (payload) => {
-          if (handlingExternalBind) return;
-          void applyPayloadRef?.(payload);
-        },
-      });
-    workspaceBindControlRef = workspaceBindControl;
+        : null,
+    });
+
+    const folderSwitcher: FolderSwitcherHandle = createFolderSwitcher({
+      placeholder: 'Select folder',
+      ariaLabel: 'Switch project folder',
+      browseLabel: 'Browse...',
+      storageKey: 'paint-studio:recent-folders',
+      onSelectFolder: async (folderPath) => {
+        if (!switchToFolderRef) {
+          throw new Error('Paint Studio is still starting up. Try again in a moment.');
+        }
+        return await switchToFolderRef(folderPath);
+      },
+      onBrowse: async () => {
+        if (!connected) {
+          throw new Error(
+            'Folder browsing requires an active MCP host connection.'
+          );
+        }
+        if (!openFolderPickerRef) return null;
+        return await openFolderPickerRef();
+      },
+    });
 
     const header = new Header(engine, headerBar, {
       onDocumentReset: resetDocumentEditState,
       onOpenSettings: () => settingsDialog?.open(),
-      workspaceBindElement: workspaceBindControl.element,
+      folderSwitcherElement: folderSwitcher.element,
       onResizeDrawerVisibilityChange: (open) => {
         toolbar?.setResizeActive(open);
       },
@@ -335,6 +346,8 @@ async function initStudio(): Promise<void> {
         NotificationManager.success(`Resized canvas to ${w}×${h}`);
       },
     });
+
+    openFolderPickerRef = () => header.openFolderPicker();
 
     const hydrateAuthController = (settings?: AuthSettingsState | null): void => {
       if (!settings) return;
@@ -577,7 +590,7 @@ async function initStudio(): Promise<void> {
         return;
       }
 
-      workspaceBindControl.showDraftRecovery(scoped[0], {
+      renderKitDraftRecoveryBanner(noticeBanner, scoped[0], {
         onOpen: () => {
           restoringDraft = true;
           void fetchUnsavedDraft()
@@ -653,12 +666,12 @@ async function initStudio(): Promise<void> {
     const clearLiveSyncNotice = () => {
       if (!syncNoticeVisible) return;
       syncNoticeVisible = false;
-      workspaceBindControl.hideNotice();
+      noticeBanner.hide();
     };
 
     const showLiveSyncReconnectNotice = (reason: string, onRetry: () => void) => {
       syncNoticeVisible = true;
-      workspaceBindControl.showNotice({
+      noticeBanner.show({
         tone: 'warning',
         message: reason,
         actions: [
@@ -809,7 +822,6 @@ async function initStudio(): Promise<void> {
     };
 
     const flushPendingSaves = async (): Promise<void> => {
-      workspaceBindControl.cancelBind();
       if (liveSyncAbort) {
         liveSyncAbort.abort();
         liveSyncAbort = null;
@@ -909,38 +921,76 @@ async function initStudio(): Promise<void> {
       }
     };
 
+    const switchToFolder = async (folderPath: string): Promise<FolderState> => {
+      if (!connected) {
+        throw new Error(
+          'Folder switching requires an active MCP host connection.'
+        );
+      }
+      const previousWorkspace = getActiveWorkspace();
+      const refreshed = await callGetState(folderPath);
+      const nextWorkspace = refreshed.workspace;
+      if (!nextWorkspace) {
+        throw new Error('Choose a valid project folder under your home directory.');
+      }
+
+      setActiveWorkspaceState(nextWorkspace, refreshed.worktree ?? null);
+      const folderState = toFolderState(nextWorkspace, refreshed.worktree, refreshed.homeDir);
+      folderSwitcher.setFolder(folderState, { recordRecent: true });
+      applyPreferences(refreshed.preferences);
+      settingsDialog?.setWorkspaceBound(true, refreshed.worktree?.repo);
+      settingsDialog?.syncFromExternalUpdate();
+
+      void callSavePreferences({
+        addRecentFolder: nextWorkspace,
+        recentFolders: folderSwitcher.getRecentFolders(),
+      }).catch(() => {});
+
+      if (!userHasEdited) {
+        showDraftRecoveryBanner(refreshed.unsavedDraft);
+      } else {
+        hideDraftRecoveryBanner();
+      }
+
+      if (nextWorkspace !== previousWorkspace) {
+        if (liveSyncAbort) {
+          liveSyncAbort.abort();
+          liveSyncAbort = null;
+        }
+        syncedRevision = -1;
+        if (!userHasEdited) {
+          await applyRemoteDocumentSnapshot(false, true).catch(() => {
+            liveSyncAvailable = false;
+          });
+        }
+        startLiveDocSyncLoop();
+      }
+
+      header.refreshWorkspaceHeader();
+      return folderState;
+    };
+
+    switchToFolderRef = switchToFolder;
+
     const applyPayload = async (payload: PaintStudioOpenPayload) => {
-      const rawWorkspace = typeof payload.workspace === 'string' ? payload.workspace.trim() : '';
       const incomingWorkspace = extractWorkspaceFromPayload(payload);
-      if (rawWorkspace && isScratchWorkspacePath(rawWorkspace)) {
-        handlingExternalBind = true;
-        try {
-          workspaceBindControl.notifyExternalBound(payload);
-        } finally {
-          handlingExternalBind = false;
-        }
-        header.refreshWorkspaceHeader();
-      } else if (incomingWorkspace) {
+      if (incomingWorkspace) {
         const previousWorkspace = getActiveWorkspace();
-        handlingExternalBind = true;
-        try {
-          workspaceBindControl.notifyExternalBound(payload);
-        } finally {
-          handlingExternalBind = false;
-        }
         setActiveWorkspaceState(incomingWorkspace, payload.worktree ?? null);
-        workspaceBindControl.setState({
-          bound: true,
-          workspace: incomingWorkspace,
-          repoName: payload.worktree?.repo,
-          branch: payload.worktree?.branch,
-          isLinkedWorktree: payload.worktree?.kind === 'linked',
-        });
+        folderSwitcher.setFolder(
+          toFolderState(incomingWorkspace, payload.worktree ?? null),
+          { recordRecent: true }
+        );
         settingsDialog?.setWorkspaceBound(true, payload.worktree?.repo);
         if (connected) {
           const refreshed = await callGetState(incomingWorkspace);
+          folderSwitcher.setFolder(
+            toFolderState(refreshed.workspace || incomingWorkspace, refreshed.worktree, refreshed.homeDir),
+            { recordRecent: true }
+          );
           applyPreferences(refreshed.preferences);
-          settingsDialog?.setWorkspaceBound(true, payload.worktree?.repo);
+          settingsDialog?.setWorkspaceBound(true, refreshed.worktree?.repo);
+          settingsDialog?.syncFromExternalUpdate();
           if (!payload.initialFile && !userHasEdited) {
             showDraftRecoveryBanner(refreshed.unsavedDraft);
           } else {
@@ -960,9 +1010,6 @@ async function initStudio(): Promise<void> {
             startLiveDocSyncLoop();
           }
         }
-        header.refreshWorkspaceHeader();
-      } else if (payload.bindError) {
-        workspaceBindControl.failBind(payload.bindError);
         header.refreshWorkspaceHeader();
       } else {
         header.refreshWorkspaceHeader();
@@ -1055,9 +1102,7 @@ async function initStudio(): Promise<void> {
       }
     };
 
-    applyPayloadRef = applyPayload;
-
-    // Blank canvas is ready immediately (Lazy App AI Auth: no upfront workspace or auth wall)
+    // Blank canvas is ready immediately (zero-wall launch, lazy App AI auth)
     header.refreshWorkspaceHeader();
 
     // Register all MCP App v2 listeners and teardown handler BEFORE connect()
@@ -1098,8 +1143,6 @@ async function initStudio(): Promise<void> {
         header.syncHostContext(ctx);
         agentDock?.syncCapabilities();
         NotificationManager.syncToastBottomOffset();
-        const canSend = Boolean(getHostCapabilities()?.message);
-        workspaceBindControl.setCanSendMessage(canSend);
         if (ctx.displayMode !== undefined) {
           requestAnimationFrame(() => {
             engine.fitToViewport();
@@ -1114,8 +1157,12 @@ async function initStudio(): Promise<void> {
       header.syncHostContext(null);
       agentDock.syncCapabilities();
       NotificationManager.syncToastBottomOffset();
-      workspaceBindControl.setCanSendMessage(false);
       header.refreshWorkspaceHeader();
+      noticeBanner.show({
+        tone: 'info',
+        message: 'Standalone preview: open Paint Studio inside an MCP host to browse local files, chat with Host AI, or run Gemini Refine.',
+        dismissible: true,
+      });
       return;
     }
 
@@ -1123,8 +1170,6 @@ async function initStudio(): Promise<void> {
     header.syncHostContext(getHostContext());
     agentDock.syncCapabilities();
     NotificationManager.syncToastBottomOffset();
-    const initialCanSend = Boolean(getHostCapabilities()?.message);
-    workspaceBindControl.setCanSendMessage(initialCanSend);
 
     // Single startup RPC bootstrapping transfer, settings, preferences, and staged state
     const appState = await callGetState();
@@ -1134,14 +1179,18 @@ async function initStudio(): Promise<void> {
     if (typeof initialSettingsRev === 'number') {
       syncedSettingsRevision = initialSettingsRev;
     }
+    if (Array.isArray(appState.preferences?.recentFolders) && appState.preferences.recentFolders.length > 0) {
+      const mergedRecents = [
+        ...appState.preferences.recentFolders,
+        ...folderSwitcher.getRecentFolders(),
+      ];
+      folderSwitcher.setRecentFolders(mergedRecents);
+    }
     if (appState.workspace) {
-      workspaceBindControl.setState({
-        bound: true,
-        workspace: appState.workspace,
-        repoName: appState.worktree?.repo,
-        branch: appState.worktree?.branch,
-        isLinkedWorktree: appState.worktree?.kind === 'linked',
-      });
+      folderSwitcher.setFolder(
+        toFolderState(appState.workspace, appState.worktree, appState.homeDir),
+        { recordRecent: true }
+      );
       settingsDialog?.setWorkspaceBound(true, appState.worktree?.repo);
     }
 

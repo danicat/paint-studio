@@ -192,14 +192,14 @@ export class SettingsDialog {
 
     this.shortcutHandler = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key !== ',') return;
-      // Never raise Settings over active App AI Auth, File Picker, Bind lock, or error overlays
+      // Never raise Settings over active App AI Auth, File Picker, or error overlays
       const otherDialogOpen = Array.from(
         document.querySelectorAll('.kit-auth-dialog-host, .kit-file-picker-host, .kit-modal-host')
       ).some((host) => Boolean(host.shadowRoot?.querySelector('dialog[open]')));
       if (
         otherDialogOpen ||
         document.querySelector(
-          '.kit-auth-host:not([hidden]), .kit-auth-setup:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"], .modal-overlay, .ps-overlay-host'
+          '.kit-auth-host:not([hidden]), .kit-auth-setup:not([hidden]), .modal-overlay, .ps-overlay-host'
         )
       ) {
         return;

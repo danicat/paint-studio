@@ -26,7 +26,6 @@ import {
   type McpUiUpdateModelContextRequest,
 } from '@modelcontextprotocol/ext-apps';
 import type { AuthBackend, AuthStatusSnapshot } from '@danicat/mcp-app-kit-ui/auth-setup';
-import { generateBindToken, isScratchWorkspacePath } from '@danicat/mcp-app-kit-ui/bind';
 import {
   fetchLoopback,
   LoopbackFetchError,
@@ -42,11 +41,12 @@ import {
   applyHostContext as applyKitHostContext,
   applyTheme,
   clearHostThemeVariables,
+  type HostContextLike,
   type HostStyleVariables,
 } from '@danicat/mcp-app-kit-ui/theme';
 import type { ToolbarLayout } from '@danicat/mcp-app-kit-ui/toolbar';
 
-export { fetchLoopback, generateBindToken, isScratchWorkspacePath, LoopbackFetchError };
+export { fetchLoopback, LoopbackFetchError };
 export type {
   AuthBackend,
   AuthStatusSnapshot,
@@ -189,6 +189,7 @@ export interface PaintStudioPreferences {
   refineModel?: string;
   aiModel?: string;
   recentFiles: string[];
+  recentFolders?: string[];
   [key: string]: unknown;
 }
 
@@ -204,6 +205,7 @@ export const DEFAULT_PAINT_STUDIO_PREFERENCES: PaintStudioPreferences = {
   toolbarLayout: 'wrap',
   refineModel: DEFAULT_AI_MODEL,
   recentFiles: [],
+  recentFolders: [],
 };
 
 export interface InitialFileSpec {
@@ -256,8 +258,6 @@ export interface ListFilesResult {
  */
 export interface PaintStudioOpenPayload {
   workspace?: string;
-  needsWorkspace?: boolean;
-  bindError?: string | null;
   worktree?: WorktreeInfo | null;
   target?: string | null;
   initialFile?: InitialFileSpec | null;
@@ -283,14 +283,6 @@ export interface PaintStudioStatePayload {
   staged: StagedFileInfo[];
   unsavedDraft?: UnsavedDraftInfo | null;
   settings: AuthSettingsState | null;
-}
-
-export interface WaitWorkspaceBindResponse {
-  status: 'bound' | 'rejected' | 'pending';
-  bound: boolean;
-  rejected: boolean;
-  reason: string | null;
-  payload: PaintStudioOpenPayload | null;
 }
 
 export class FileOpenError extends Error {
@@ -625,11 +617,7 @@ export function setAuthSettings(settings: AuthSettingsState | null): void {
 }
 
 function sanitizeBoundWorkspacePath(raw: string | null | undefined): string {
-  const trimmed = typeof raw === 'string' ? raw.trim() : '';
-  if (!trimmed || isScratchWorkspacePath(trimmed)) {
-    return '';
-  }
-  return trimmed;
+  return typeof raw === 'string' ? raw.trim() : '';
 }
 
 export function setActiveWorkspaceState(
@@ -659,6 +647,13 @@ export function getUserThemePreference(): ThemePreference {
   return userThemePreference;
 }
 
+function toKitHostCss(
+  css?: NonNullable<McpUiHostContext['styles']>['css'] | null
+): NonNullable<HostContextLike['styles']>['css'] {
+  if (!css) return undefined;
+  return { ...(css as Record<string, string | undefined>) };
+}
+
 export function setUserThemePreference(theme: ThemePreference): void {
   userThemePreference = theme;
   if (typeof document === 'undefined' || !document.documentElement) return;
@@ -666,20 +661,28 @@ export function setUserThemePreference(theme: ThemePreference): void {
     document.documentElement.dataset.themeSource = 'host';
     const hostTheme = lastHostTheme ?? mcpApp.getHostContext()?.theme;
     const hostVars = lastHostStyleVariables ?? mcpApp.getHostContext()?.styles?.variables;
-    const hostCss = lastHostCss ?? mcpApp.getHostContext()?.styles?.css;
+    const hostCss = toKitHostCss(lastHostCss ?? mcpApp.getHostContext()?.styles?.css);
     if (hostTheme === 'light' || hostTheme === 'dark') {
-      applyKitHostContext({
-        theme: hostTheme,
-        styles: hostVars || hostCss ? { variables: hostVars, css: hostCss } : undefined,
-      });
+      applyKitHostContext(
+        {
+          theme: hostTheme,
+          styles: hostVars || hostCss ? { variables: hostVars, css: hostCss } : undefined,
+        },
+        document.documentElement,
+        'system'
+      );
       recordHostStyleVariables(hostVars);
     } else {
       document.documentElement.removeAttribute('data-theme');
       document.documentElement.style.colorScheme = 'light dark';
       if (hostVars || hostCss) {
-        applyKitHostContext({
-          styles: { variables: hostVars, css: hostCss },
-        });
+        applyKitHostContext(
+          {
+            styles: { variables: hostVars, css: hostCss },
+          },
+          document.documentElement,
+          'system'
+        );
         recordHostStyleVariables(hostVars);
       }
     }
@@ -719,17 +722,30 @@ export function applyHostContext(ctx?: McpUiHostContext | null): void {
       userThemePreference === 'host' ? 'host' : 'user';
   }
   if (userThemePreference === 'host') {
-    applyKitHostContext({
-      theme: effectiveTheme,
-      styles: ctx.styles,
-    });
+    applyKitHostContext(
+      {
+        theme: effectiveTheme,
+        styles: ctx.styles
+          ? {
+              variables: ctx.styles.variables,
+              css: toKitHostCss(ctx.styles.css),
+            }
+          : undefined,
+      },
+      typeof document !== 'undefined' ? document.documentElement : null,
+      'system'
+    );
     recordHostStyleVariables(ctx.styles?.variables);
   } else {
     // Explicit Light/Dark override: ignore both ctx.styles.variables and ctx.styles.css
     clearHostInlineStyleVariables();
-    applyKitHostContext({
-      theme: effectiveTheme,
-    });
+    applyKitHostContext(
+      {
+        theme: effectiveTheme,
+      },
+      typeof document !== 'undefined' ? document.documentElement : null,
+      userThemePreference
+    );
   }
 }
 
@@ -990,64 +1006,6 @@ export async function callTestModel(
   };
 }
 
-export async function callWaitWorkspaceBind(
-  bindToken: string,
-  timeoutMs = 12_000,
-  signalOrOptions?:
-    | AbortSignal
-    | (ServerToolRequestOptions & { app?: Pick<App, 'callServerTool'> })
-): Promise<WaitWorkspaceBindResponse> {
-  const rawOptions: ServerToolRequestOptions & { app?: Pick<App, 'callServerTool'> } =
-    signalOrOptions && 'aborted' in signalOrOptions
-      ? { signal: signalOrOptions }
-      : { ...(signalOrOptions ?? {}) };
-  const { app: appClient, ...requestOptions } = rawOptions;
-  const clampedTimeoutMs = Math.max(500, Math.min(15_000, Math.round(timeoutMs)));
-  const mergedOptions: ServerToolRequestOptions = {
-    ...requestOptions,
-    timeout: requestOptions.timeout ?? Math.max(clampedTimeoutMs + 10_000, 25_000),
-  };
-  const params = {
-    name: 'paint_studio_wait_workspace_bind',
-    arguments: {
-      bind_token: bindToken,
-      timeout_ms: clampedTimeoutMs,
-    },
-  };
-  const res = appClient
-    ? await serverRpcQueue.enqueue(
-        () => appClient.callServerTool(params, mergedOptions),
-        mergedOptions.signal
-      )
-    : await callServerToolQueued(params, mergedOptions);
-  if (res.isError) {
-    throw new Error(extractToolTextError(res));
-  }
-  const structured = res.structuredContent as unknown as
-    | {
-        status?: 'bound' | 'rejected' | 'pending';
-        bound?: boolean;
-        rejected?: boolean;
-        reason?: string | null;
-        payload?: PaintStudioOpenPayload | null;
-      }
-    | undefined;
-  const bound = Boolean(structured?.bound);
-  const rejected = Boolean(structured?.rejected || structured?.status === 'rejected');
-  const status: 'bound' | 'rejected' | 'pending' = bound
-    ? 'bound'
-    : rejected
-      ? 'rejected'
-      : 'pending';
-  return {
-    status,
-    bound,
-    rejected,
-    reason: typeof structured?.reason === 'string' && structured.reason.trim() ? structured.reason.trim() : null,
-    payload: structured?.payload ?? null,
-  };
-}
-
 export async function callGetState(
   workspace?: string,
   options?: ServerToolRequestOptions
@@ -1077,12 +1035,12 @@ export async function callGetState(
       }
     | undefined;
   const transfer = normalizeTransferConfig(raw?.transfer);
-  const resolvedWs = extractWorkspaceFromPayload(raw) || appStore.workspace;
+  const resolvedWs = extractWorkspaceFromPayload(raw) || (workspace === undefined ? appStore.workspace : '');
   const resolvedHomeDir =
     typeof raw?.homeDir === 'string' && raw.homeDir.trim()
       ? raw.homeDir.trim()
       : appStore.homeDir;
-  const resolvedWorktree = resolvedWs ? (raw?.worktree ?? appStore.worktree ?? null) : null;
+  const resolvedWorktree = resolvedWs ? (raw?.worktree ?? null) : null;
   const staged = Array.isArray(raw?.staged) ? raw.staged : [];
 
   const normalized: PaintStudioStatePayload = {
@@ -1104,6 +1062,8 @@ export type PreferencePatch = {
   [K in keyof PaintStudioPreferences]?: PaintStudioPreferences[K] | null;
 } & {
   addRecentFile?: string;
+  addRecentFolder?: string;
+  recentFolders?: string[];
 };
 
 export async function callSavePreferences(
@@ -1154,9 +1114,10 @@ export async function callSavePreferences(
 
 export async function callListFiles(
   dir?: string,
-  options?: ServerToolRequestOptions
+  options?: ServerToolRequestOptions & { homeScope?: boolean }
 ): Promise<ListFilesResult> {
-  const workspace = appStore.workspace.trim();
+  const useHomeScope = Boolean(options?.homeScope);
+  const workspace = useHomeScope ? '' : appStore.workspace.trim();
   const trimmedDir = typeof dir === 'string' ? dir.trim() : '';
   const args: Record<string, string> = {};
   if (workspace) {

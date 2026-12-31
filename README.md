@@ -27,7 +27,7 @@ For project-only use, place the folder at `.agents/plugins/paint-studio` in your
 ### Launch in a conversation
 
 1. Open **Customizations** in the left sidebar (or run `/plugin` in chat) and make sure **Paint Studio** is enabled.
-2. Click **+** in the side pane and choose **Paint Studio**, or ask **Host AI** to open it with `open_paint_studio` (passing `workspace` and an optional `target` file path). When opened unbound, Paint Studio opens directly into a blank canvas and you can click **Bind to Workspace** anytime to bind it to your conversation's active repository or Git worktree.
+2. Click **+** in the side pane and choose **Paint Studio**, or ask **Host AI** to open it with `open_paint_studio` (passing `workspace` and an optional `target` file path). Paint Studio opens straight into a ready-to-draw blank canvas with a top-bar **Folder Switcher** (`Browse...` + Recent folders) so you can switch to any project folder under `$HOME` anytime.
 3. App AI is configured lazily: click **Gemini Refine** (`R`) or open **Settings (`⌘,`) -> App AI Authentication -> Configure App AI** to connect Google Cloud ADC or a Gemini API key.
 4. Draw on the canvas, then click **Attach** (`⇧⌘↵`) or **Send** (`⌘↵`) in the bottom **Agent Dock** to share the flattened PNG, marquee selection, or selected layers with **Host AI**.
 
@@ -39,7 +39,7 @@ Paint Studio ships with zero bundled skills and no `/paint-studio` slash launche
 
 Paint Studio uses a four-zone layout built to fit narrow side panes (`380px` to `500px`) without horizontal clipping:
 
-1. **Top bar**: Pastel app logo, active filename, and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Layers, Save (`⌘S`), Fullscreen (when supported by the host), and Settings (`⌘,`).
+1. **Top bar**: Pastel app icon, bare active filename (inline-renameable), **Folder Switcher** (`Browse...` + Recent folders), and icon buttons for Undo, Redo, Canvas (`⌘N`), Open (`⌘O`), Save (`⌘S`), Layers, Fullscreen (when supported by the host), and Settings (`⌘,`).
 2. **Tool strip**: Responsive tool size, opacity, quick color swatches (wrapping or horizontally scrollable via Settings), contextual selection actions, and a toggle (`R`) for the collapsible **Gemini Refine** (**App AI**) strip with style presets, **Strict / Balanced / Creative** faithfulness, **Cancel**, and inline **Accept / Reject** preview.
 3. **Canvas stage**: Left vertical tool palette with custom SVG icons and tooltips, plus a full-height canvas. Inline drawers handle **Canvas** (resize, new blank canvas, flatten, clear layer), **Layers** (with inline rename), **Open File**, and **Save** inside the bound workspace (or `$HOME` when unbound).
 4. **Agent Dock**: Bottom bar dedicated to **Host AI**. It shows a live `Canvas` PNG thumbnail chip, a `Layers` picker chip, an optional `Selection` chip when a marquee is active, and a note box. Click **Attach** (`⇧⌘↵`) to queue passive reference context for your next message with a **Clear** banner, or **Send** (`⌘↵`) to send an actionable plain-text request right away without clearing attached items.
@@ -53,12 +53,12 @@ Paint Studio keeps credentials outside the browser iframe and binds each tab to 
 | Area | Stored in | What it controls |
 | :--- | :--- | :--- |
 | **App AI Authentication** | `${PLUGIN_DATA}/.env` (private owner-only file) | Gemini backend (`Enterprise / ADC` or `API Key`), GCP project, location, and optional `MODEL` override. Managed through **Configure App AI** or the `setup auth` CLI. |
-| **Workspace binding** | Active conversation (`open_paint_studio`) | Scopes file browsing and saving strictly to the bound repository or linked Git worktree (`workspace` and optional `target`). Closing the side pane opens a clean blank canvas next time. |
-| **General Settings** | `${PLUGIN_DATA}/settings.json` | Theme (`System`, `Light`, `Dark`), toolbar layout, default new canvas size, App AI model (`refineModel`), brush size, opacity, foreground and background colors, and recent files. |
+| **Folder scope** | Top-bar **Folder Switcher** or `open_paint_studio` | Scopes file browsing, saving, drafts, and workspace overrides to the active folder or linked Git worktree under `$HOME`. |
+| **General Settings** | `${PLUGIN_DATA}/settings.json` | Theme (`System`, `Light`, `Dark`), toolbar layout, default new canvas size, App AI model (`refineModel`), brush size, opacity, foreground and background colors, recent files, and recent folders. |
 
-### Bind to Workspace handshake
+### Direct Folder Switcher
 
-Paint Studio opens directly onto a ready-to-draw `800×600` white canvas so drawing, `$HOME` open/save via the local MCP server, Gemini Refine (**App AI**), and **Attach** / **Send** (**Host AI**) work immediately without binding a project workspace. When you want to save or open directly inside a repository, click the **Bind to Workspace** link button in the top bar to send a bind request to **Host AI** (`open_paint_studio` with `workspace` and `bind_token`).
+Paint Studio opens directly onto a ready-to-draw `800×600` white canvas so drawing, `$HOME` open/save via the local MCP server, Gemini Refine (**App AI**), and **Attach** / **Send** (**Host AI**) work right away with zero setup wall. Use the top-bar **Folder Switcher** (`Browse...` + Recent folders) anytime to open or switch to any project folder or linked Git worktree under `$HOME`.
 
 ### Gemini image refinement auth
 
@@ -151,7 +151,7 @@ agy plugin validate --strict .
 paint-studio/
 ├── plugin.json             # Plugin manifest, version, and logo path
 ├── mcp_config.json         # Stdio MCP server config (${PLUGIN_ROOT}, ${PLUGIN_DATA})
-├── rules/AGENTS.md         # Standing workspace-binding and credential rules
+├── rules/AGENTS.md         # Standing folder-routing and credential rules
 ├── assets/logo.svg         # Pastel palette plugin icon
 ├── dist/
 │   ├── index.html          # Single-file MCP App UI bundle (ui://paint-studio/app.html)
@@ -159,7 +159,7 @@ paint-studio/
 ├── server/
 │   ├── index.mjs           # MCP tools, ui:// & paint-studio://staged/{id} resources
 │   ├── cli/setup-auth.mjs  # Cross-platform setup auth CLI subcommand
-│   ├── lib/                # Dotenv, bind store, logger, loopback transfer & storage
+│   ├── lib/                # Dotenv, logger, loopback transfer & storage
 │   └── services/gemini.mjs # Gemini / Enterprise refine service and .env auth probe
 ├── src/                    # Canvas engine, PSD parser, ext-apps bridge, 4-zone UI
 └── tests/                  # Node test suites (tools, PSD, Gemini, Agent Dock, MCP server)
