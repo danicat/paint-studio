@@ -29,7 +29,7 @@ export function isOverlayBlocking(): boolean {
   if (typeof document === 'undefined') return false;
   if (
     document.querySelector(
-      'dialog[open], .modal-overlay, .ps-overlay-host, #auth-setup-root:not([hidden]), #connect-workspace-view:not([hidden]), .kit-auth-setup:not([hidden]), .kit-auth-host:not([hidden]), .kit-bind-overlay-host:not([hidden]), [data-kit-bind-locked="true"]'
+      'dialog[open], .modal-overlay, .ps-overlay-host, #auth-setup-root:not([hidden]), .kit-auth-setup:not([hidden]), .kit-auth-host:not([hidden])'
     )
   ) {
     return true;

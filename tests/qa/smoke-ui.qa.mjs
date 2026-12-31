@@ -42,6 +42,9 @@ async function startMockHostServer(options = {}) {
         : null;
   const unsavedDraft = options.unsavedDraft ?? null;
   const hostStyles = options.hostStyles ?? null;
+  const worktreesByPath = options.worktreesByPath ?? {};
+  const rejectWorkspaces = options.rejectWorkspaces ?? [];
+  const listFilesDirs = options.listFilesDirs ?? null;
   const appHtml = fs.readFileSync(DIST_HTML, 'utf-8');
 
   let boundOrigin = '';
@@ -96,13 +99,32 @@ async function startMockHostServer(options = {}) {
     if (msg.method === 'tools/call') {
       const name = msg.params?.name;
       if (name === 'paint_studio_get_state') {
+        const requestedWs = String(msg.params?.arguments?.workspace || '').trim();
+        window.__recordedGetStateCalls = window.__recordedGetStateCalls || [];
+        window.__recordedGetStateCalls.push(requestedWs);
+        const rejectedList = ${JSON.stringify(rejectWorkspaces)};
+        if (requestedWs && rejectedList.includes(requestedWs)) {
+          reply({
+            isError: true,
+            content: [{ type: 'text', text: 'Folder is outside your home directory.' }],
+          });
+          return;
+        }
+        const activeWs = requestedWs || ${JSON.stringify(workspace)};
+        const worktreesMap = ${JSON.stringify(worktreesByPath)};
+        const activeWt =
+          requestedWs && Object.prototype.hasOwnProperty.call(worktreesMap, requestedWs)
+            ? worktreesMap[requestedWs]
+            : requestedWs
+              ? null
+              : ${JSON.stringify(worktree)};
         reply({
           content: [{ type: 'text', text: 'ok' }],
           structuredContent: {
             transfer: { origin: ${JSON.stringify(boundOrigin)}, token: 'smoke-test-token-0123456789abcdef' },
-            workspace: ${JSON.stringify(workspace)},
+            workspace: activeWs,
             homeDir: '/Users/smoke-user',
-            worktree: ${JSON.stringify(worktree)},
+            worktree: activeWt,
             preferences: {
               lastSaveBasename: null,
               lastFormat: 'psd',
@@ -146,9 +168,9 @@ async function startMockHostServer(options = {}) {
                 recentFiles: [],
               },
               overrides: [],
-              workspaceBound: ${JSON.stringify(Boolean(workspace))},
+              workspaceBound: Boolean(activeWs),
               globalPath: '/tmp/paint-studio-smoke/settings.json',
-              workspacePath: ${JSON.stringify(workspace ? `${workspace}/.paint-studio/settings.json` : '')},
+              workspacePath: activeWs ? activeWs + '/.paint-studio/settings.json' : '',
             },
             staged: [],
             unsavedDraft: ${JSON.stringify(unsavedDraft)},
@@ -169,6 +191,23 @@ async function startMockHostServer(options = {}) {
         return;
       }
       if (name === 'paint_studio_list_files') {
+        const requestedDir = String(msg.params?.arguments?.dir || '').trim() || '/Users/smoke-user';
+        const customDirs = ${JSON.stringify(listFilesDirs)};
+        if (customDirs && Object.prototype.hasOwnProperty.call(customDirs, requestedDir)) {
+          const listing = customDirs[requestedDir];
+          reply({
+            content: [{ type: 'text', text: 'Listed ' + listing.entries.length + ' items in ' + listing.currentDir }],
+            structuredContent: {
+              workspace: '/Users/smoke-user',
+              isHomeScope: true,
+              currentDir: listing.currentDir,
+              parentDir: listing.parentDir ?? null,
+              entries: listing.entries,
+              staged: [],
+            },
+          });
+          return;
+        }
         reply({
           content: [{ type: 'text', text: 'Listed 2 items in /Users/smoke-user' }],
           structuredContent: {
@@ -255,6 +294,8 @@ async function startMockHostServer(options = {}) {
       }
       if (name === 'paint_studio_save_preferences') {
         const args = msg.params?.arguments || {};
+        window.__recordedSavePrefsCalls = window.__recordedSavePrefsCalls || [];
+        window.__recordedSavePrefsCalls.push(args);
         const nextEff = {
           lastSaveBasename: args.lastSaveBasename ?? null,
           lastFormat: args.lastFormat || 'psd',
@@ -2616,6 +2657,129 @@ describe('UI Bundle Smoke Audit & Interactive Chromium QA', () => {
       });
       assert.equal(panReleasedCursor.containerCursor, 'default', 'Releasing Space must restore container cursor');
       assert.notEqual(panReleasedCursor.overlayCursor, 'grab', 'Releasing Space must restore tool cursor on overlay');
+
+      assert.deepEqual(consoleErrors, [], `Unexpected page errors: ${consoleErrors.join('; ')}`);
+    } finally {
+      if (browser) await browser.close();
+      await hostServer.close();
+    }
+  });
+
+  test('T-0386: Folder Switcher Browse... switches workspace via server state and surfaces validation errors', async (t) => {
+    const requireBrowser = process.env.REQUIRE_BROWSER === '1';
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const hostServer = await startMockHostServer({
+      configured: true,
+      theme: 'light',
+      workspace: '',
+      worktreesByPath: {
+        '/Users/smoke-user/art-project': {
+          kind: 'linked',
+          repo: 'art-project',
+          branch: 'feat/brush',
+        },
+      },
+      rejectWorkspaces: ['/Users/smoke-user/blocked-folder'],
+      listFilesDirs: {
+        '/Users/smoke-user': {
+          currentDir: '/Users/smoke-user',
+          parentDir: null,
+          entries: [
+            { name: 'art-project', path: '/Users/smoke-user/art-project', kind: 'dir', ext: '', size: 0, modifiedTime: 0 },
+            { name: 'blocked-folder', path: '/Users/smoke-user/blocked-folder', kind: 'dir', ext: '', size: 0, modifiedTime: 0 },
+          ],
+        },
+        '/Users/smoke-user/art-project': {
+          currentDir: '/Users/smoke-user/art-project',
+          parentDir: '/Users/smoke-user',
+          entries: [],
+        },
+        '/Users/smoke-user/blocked-folder': {
+          currentDir: '/Users/smoke-user/blocked-folder',
+          parentDir: '/Users/smoke-user',
+          entries: [],
+        },
+      },
+    });
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
+    });
+
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+      const page = await context.newPage();
+      const consoleErrors = [];
+      page.on('pageerror', (err) => consoleErrors.push(err.message));
+
+      await page.goto(hostServer.url, { waitUntil: 'networkidle' });
+      const appFrame = page.frame({ url: /\/app\.html$/ });
+      assert.ok(appFrame, 'Paint Studio iframe must mount');
+      await appFrame.waitForSelector('.kit-folder-pill', { timeout: 10000 });
+
+      // 1. Open Folder Switcher -> click Browse... -> navigate to /Users/smoke-user/art-project -> confirm
+      await appFrame.locator('.kit-folder-pill').click();
+      await appFrame.locator('.kit-folder-browse-btn').click();
+      await appFrame.locator('dialog[open] .kit-file-picker-item[data-path="/Users/smoke-user/art-project"]').click();
+      await appFrame.locator('dialog[open] [data-kit-file-picker-confirm="true"]').click();
+
+      // Verify workspace actually switched via paint_studio_get_state and persisted to recent folders
+      await page.waitForFunction(
+        () => (window.__recordedGetStateCalls || []).includes('/Users/smoke-user/art-project'),
+        undefined,
+        { timeout: 5000 }
+      );
+      await page.waitForFunction(
+        () => (window.__recordedSavePrefsCalls || []).some((c) => c.addRecentFolder === '/Users/smoke-user/art-project'),
+        undefined,
+        { timeout: 5000 }
+      );
+
+      const pillAfterSwitch = await appFrame.evaluate(() => {
+        const pill = document.querySelector('.kit-folder-pill');
+        return {
+          text: pill?.textContent?.trim() || '',
+          folderPath: pill?.getAttribute('data-folder-path') || '',
+        };
+      });
+      assert.equal(pillAfterSwitch.folderPath, '/Users/smoke-user/art-project');
+      assert.equal(pillAfterSwitch.text, 'art-project · feat/brush', 'Pill must reflect resolved worktree metadata from switchToFolder');
+
+      // 2. Browse to a rejected folder -> verify validation error toast surfaces cleanly and active folder is preserved
+      await appFrame.locator('.kit-folder-pill').click();
+      await appFrame.locator('.kit-folder-browse-btn').click();
+      // Folder picker starts at current workspace (/Users/smoke-user/art-project); go up to /Users/smoke-user via parent/up button or breadcrumb
+      await appFrame.locator('dialog[open] .kit-file-picker-up, dialog[open] [data-kit-file-picker-up], dialog[open] button:has-text("Up")').first().click();
+      await appFrame.locator('dialog[open] .kit-file-picker-item[data-path="/Users/smoke-user/blocked-folder"]').click();
+      await appFrame.locator('dialog[open] [data-kit-file-picker-confirm="true"]').click();
+
+      await appFrame.waitForFunction(
+        () => {
+          const text = document.body.innerText || '';
+          return text.includes('Folder is outside your home directory.');
+        },
+        undefined,
+        { timeout: 5000 }
+      );
+
+      const pillAfterError = await appFrame.evaluate(() => {
+        const pill = document.querySelector('.kit-folder-pill');
+        return {
+          text: pill?.textContent?.trim() || '',
+          folderPath: pill?.getAttribute('data-folder-path') || '',
+        };
+      });
+      assert.equal(pillAfterError.folderPath, '/Users/smoke-user/art-project', 'Rejected Browse folder must not overwrite active workspace');
+      assert.equal(pillAfterError.text, 'art-project · feat/brush');
 
       assert.deepEqual(consoleErrors, [], `Unexpected page errors: ${consoleErrors.join('; ')}`);
     } finally {

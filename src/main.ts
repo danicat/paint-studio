@@ -309,7 +309,23 @@ async function initStudio(): Promise<void> {
           );
         }
         if (!openFolderPickerRef) return null;
-        return await openFolderPickerRef();
+        const picked = await openFolderPickerRef();
+        if (!picked) return null;
+        if (!switchToFolderRef) {
+          const msg = 'Paint Studio is still starting up. Try again in a moment.';
+          NotificationManager.error(msg);
+          throw new Error(msg);
+        }
+        try {
+          return await switchToFolderRef(picked);
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : 'Could not open that folder. Check the path and try again.';
+          NotificationManager.error(msg);
+          throw err;
+        }
       },
     });
 
