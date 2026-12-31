@@ -148,7 +148,11 @@ export function expandInputPath(rawPath, homeDir = os.homedir()) {
     return path.join(homeDir, trimmed.slice(2));
   }
   if (trimmed.startsWith('file://')) {
-    return fileURLToPath(trimmed);
+    const parsed = new URL(trimmed);
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      throw createAppError('Invalid file URL: remote hosts are not allowed.', 400);
+    }
+    return fileURLToPath(parsed);
   }
   return trimmed;
 }
