@@ -943,7 +943,6 @@ async function initStudio(): Promise<void> {
 
       void callSavePreferences({
         addRecentFolder: nextWorkspace,
-        recentFolders: folderSwitcher.getRecentFolders(),
       }).catch(() => {});
 
       if (!userHasEdited) {

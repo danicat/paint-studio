@@ -36,7 +36,7 @@ import {
   type SaveFormat,
 } from '../utils/api.ts';
 import { encodeArtworkBytes, loadBlobOrFileIntoEngine } from '../utils/imageIO.ts';
-import { importPsdFile, parsePsd } from '../utils/psd.ts';
+import { parsePsd } from '../utils/psd.ts';
 import { installToolbarFocusgroupFallback } from './a11y.ts';
 import { CanvasDrawer, type CanvasBackgroundFill } from './CanvasDrawer.ts';
 import { ICONS } from './icons.ts';
@@ -87,7 +87,7 @@ function resolveSaveFormatAndName(
 /**
  * Zone 1: Compact Single-Row Top Bar (40px).
  *
- * Left: Logo SVG + inline-renameable bare filename pill + direct Folder Switcher (+ linked worktree branch icon).
+ * Left: Logo SVG + inline-renameable bare filename pill + direct Folder Switcher.
  * Right: Icon-only toolbar [Undo, Redo | New, Open, Save, Layers, Fullscreen?, Settings].
  * Coordinates exclusive inline Zone 3 drawers (new / resize / layers) and shared ModalStack File/Folder Picker.
  */
@@ -408,9 +408,7 @@ export class Header {
   }
 
   private syncWorkspaceControls(): void {
-    const bound = this.isWorkspaceBound();
     const pill = this.container.querySelector('#active-file-pill') as HTMLButtonElement | null;
-    const worktreeBtn = this.container.querySelector('#worktree-branch-btn') as HTMLButtonElement | null;
 
     if (pill) {
       const bareName = this.getBareDocumentName();
@@ -418,20 +416,6 @@ export class Header {
       pill.setAttribute('data-kit-tooltip', `Click to rename "${bareName}"`);
       pill.setAttribute('data-kit-tooltip-placement', 'bottom');
       pill.setAttribute('aria-label', `Rename document: ${bareName}`);
-    }
-
-    if (worktreeBtn) {
-      const wt = getActiveWorktree();
-      if (bound && wt && wt.kind === 'linked' && wt.branch) {
-        const tip = `${wt.repo} · ${wt.branch}`;
-        worktreeBtn.hidden = false;
-        worktreeBtn.setAttribute('data-kit-tooltip', tip);
-        worktreeBtn.setAttribute('data-kit-tooltip-placement', 'bottom');
-        worktreeBtn.setAttribute('aria-label', `Worktree: ${tip}`);
-        worktreeBtn.innerHTML = ICONS.gitBranch;
-      } else {
-        worktreeBtn.hidden = true;
-      }
     }
   }
 
@@ -654,15 +638,7 @@ export class Header {
           />
         </span>
         <span id="folder-switcher-slot" class="folder-switcher-slot"></span>
-        <button
-          type="button"
-          id="worktree-branch-btn"
-          class="worktree-branch-btn"
-          data-kit-tooltip-placement="bottom"
-          hidden
-        ></button>
 
-        <input type="file" id="hidden-open-any-input" accept="image/*,.psd,application/octet-stream" style="display: none;">
         <input type="file" id="hidden-import-layer-input" accept="image/*" style="display: none;">
       </div>
 
@@ -793,12 +769,6 @@ export class Header {
       }
     });
 
-    this.container.querySelector('#worktree-branch-btn')?.addEventListener('click', () => {
-      if (this.isWorkspaceBound()) {
-        void this.openFilePicker('open');
-      }
-    });
-
     this.container.querySelector('#new-canvas-btn')?.addEventListener('click', () => {
       this.toggleDrawer('new');
     });
@@ -839,30 +809,7 @@ export class Header {
       }
     });
 
-    const openAnyInput = this.container.querySelector('#hidden-open-any-input') as HTMLInputElement | null;
     const importLayerInput = this.container.querySelector('#hidden-import-layer-input') as HTMLInputElement | null;
-
-    openAnyInput?.addEventListener('change', async (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-      try {
-        if (file.name.toLowerCase().endsWith('.psd')) {
-          await importPsdFile(file, this.engine);
-          this.setCurrentDocumentName(file.name);
-          this.onFileTracked?.({ path: null, name: file.name, mtimeMs: null });
-          this.notifyDocumentReset();
-          this.closeAllDrawers();
-          NotificationManager.success(`Opened PSD "${file.name}" (${this.engine.layers.length} layers)`);
-        } else {
-          await this.handleImageUpload(file, false);
-          this.closeAllDrawers();
-        }
-      } catch (err: unknown) {
-        NotificationManager.error('Failed to Open File', err instanceof Error ? err.message : String(err));
-      } finally {
-        openAnyInput.value = '';
-      }
-    });
 
     importLayerInput?.addEventListener('change', (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];

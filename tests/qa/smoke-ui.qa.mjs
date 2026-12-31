@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectHeadlessBrowser, runSmokeChecks } from '@danicat/mcp-app-kit-ui/smoke';
+import { detectHeadlessBrowser } from '../helpers/browser.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,7 +40,6 @@ async function startMockHostServer(options = {}) {
       : workspace
         ? { kind: 'primary', repo: 'demo-repo', branch: 'main' }
         : null;
-  const rejectBindReason = options.rejectBindReason ?? '';
   const unsavedDraft = options.unsavedDraft ?? null;
   const hostStyles = options.hostStyles ?? null;
   const appHtml = fs.readFileSync(DIST_HTML, 'utf-8');
@@ -202,28 +201,6 @@ async function startMockHostServer(options = {}) {
             },
           },
         });
-        return;
-      }
-      if (name === 'paint_studio_wait_workspace_bind') {
-        setTimeout(() => {
-          if (${JSON.stringify(Boolean(rejectBindReason))}) {
-            reply({
-              content: [{ type: 'text', text: 'rejected' }],
-              structuredContent: {
-                status: 'rejected',
-                bound: false,
-                rejected: true,
-                reason: ${JSON.stringify(rejectBindReason)},
-                payload: null,
-              },
-            });
-          } else {
-            reply({
-              content: [{ type: 'text', text: 'pending' }],
-              structuredContent: { status: 'pending', bound: false, rejected: false, reason: null, payload: null },
-            });
-          }
-        }, ${rejectBindReason ? 60 : 400});
         return;
       }
       if (name === 'app_test_model') {
@@ -492,98 +469,100 @@ async function startMockHostServer(options = {}) {
   };
 }
 
-describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
-  test('dist/index.html passes single-pass kit HTML/CSS audit and headless checks with zero errors or warnings', async () => {
+describe('UI Bundle Smoke Audit & Interactive Chromium QA', () => {
+  test('dist/index.html passes bundle integrity and headless interaction smoke checks with zero errors', async (t) => {
     assert.equal(
       fs.existsSync(DIST_HTML),
       true,
       `Expected built single-file UI bundle at ${DIST_HTML}. Run "npm run build" first.`
     );
 
+    const html = fs.readFileSync(DIST_HTML, 'utf-8');
+    assert.ok(html.includes('<!DOCTYPE html>') || html.includes('<!doctype html>'), 'Expected HTML5 doctype');
+    assert.doesNotMatch(
+      html,
+      /<(?:script|link)\b[^>]+(?:src|href)\s*=\s*["']https?:\/\//i,
+      'Single-file UI bundle must not reference external CDN scripts or stylesheets'
+    );
+
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
-    const screenshotsDir = process.env.SCREENSHOTS_DIR?.trim() || undefined;
-    const report = await runSmokeChecks(DIST_HTML, {
-      requireBrowser,
-      requireSettingsDialog: true,
-      screenshotsDir,
-      screenshotPrefix: 'paint-studio',
-      interactions: [
-        {
-          name: 'Open New Canvas drawer when unbound',
-          click: '#new-canvas-btn',
-          expectVisible: '#canvas-drawer',
-          expectText: 'New Canvas',
-        },
-        {
-          name: 'Close New Canvas drawer when unbound',
-          click: '#new-canvas-btn',
-          expectHidden: '#canvas-drawer',
-        },
-        {
-          name: 'Open Resize Canvas drawer from left tool sidebar',
-          click: '#tool-resize-canvas',
-          expectVisible: '#canvas-drawer',
-          expectText: 'Resize Canvas',
-        },
-        {
-          name: 'Close Resize Canvas drawer from left tool sidebar',
-          click: '#tool-resize-canvas',
-          expectHidden: '#canvas-drawer',
-        },
-        {
-          name: 'Open Layers drawer when unbound',
-          click: '#layers-toggle-btn',
-          expectVisible: '#layers-container',
-        },
-        {
-          name: 'Collapse Layers drawer when unbound',
-          click: '#layers-toggle-btn',
-          expectHidden: '#layers-container',
-        },
-        {
-          name: 'Open Settings dialog and verify App AI Model Picker + Tool bar layout',
-          click: '#settings-btn',
-          expectVisible: '.kit-model-picker',
-          expectText: 'App AI Model',
-        },
-        {
-          name: 'Close Settings dialog via Cancel button',
-          click: '[data-kit-settings-action="cancel"]',
-          expectHidden: '.kit-settings-dialog',
-        },
-      ],
+    const detected = await detectHeadlessBrowser();
+    if (detected.kind !== 'playwright' || !detected.executablePath) {
+      if (requireBrowser) {
+        assert.fail('REQUIRE_BROWSER=1 is set, but Playwright or Chromium executable is unavailable.');
+      }
+      t.skip('Playwright Chromium executable not found in this environment');
+      return;
+    }
+
+    const hostServer = await startMockHostServer({ configured: true, theme: 'light' });
+    const pw = await import(detected.packageName || 'playwright-core');
+    const browser = await pw.chromium.launch({
+      headless: true,
+      executablePath: detected.executablePath,
     });
 
-    const formattedIssues = report.audit.issues
-      .map((i) => `[${i.severity}] ${i.code}: ${i.message}${i.detail ? ` (${i.detail})` : ''}`)
-      .join('\n');
+    try {
+      const page = await browser.newPage({ viewport: { width: 720, height: 800 } });
+      const runtimeErrors = [];
+      page.on('pageerror', (err) => runtimeErrors.push(String(err)));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') runtimeErrors.push(msg.text());
+      });
 
-    assert.equal(
-      report.audit.issues.filter((i) => i.severity === 'error').length,
-      0,
-      `Expected zero audit errors, got:\n${formattedIssues}`
-    );
-    assert.equal(
-      report.audit.issues.length,
-      0,
-      `Expected zero audit warnings/issues, got:\n${formattedIssues}`
-    );
-    assert.equal(report.audit.ok, true);
-    if (requireBrowser) {
-      assert.equal(
-        report.browser.status,
-        'passed',
-        `Expected fail-closed browser smoke pass, got status=${report.browser.status}: ${report.browser.details.join('; ')}`
+      await page.goto(hostServer.url, { waitUntil: 'load' });
+      const frame = page.frameLocator('#app-frame');
+      const frameHandle = await page.locator('#app-frame').elementHandle();
+      const appFrame = await frameHandle.contentFrame();
+      assert.ok(appFrame);
+      await frame.locator('.kit-folder-pill').waitFor({ state: 'visible', timeout: 5000 });
+
+      // New Canvas drawer open/close
+      await frame.locator('#new-canvas-btn').click();
+      await frame.locator('#canvas-drawer').waitFor({ state: 'visible' });
+      assert.match(await frame.locator('#canvas-drawer').textContent(), /New Canvas/);
+      await frame.locator('#new-canvas-btn').click();
+      await frame.locator('#canvas-drawer').waitFor({ state: 'hidden' });
+
+      // Resize Canvas drawer open/close
+      await frame.locator('#tool-resize-canvas').click();
+      await frame.locator('#canvas-drawer').waitFor({ state: 'visible' });
+      assert.match(await frame.locator('#canvas-drawer').textContent(), /Resize Canvas/);
+      await frame.locator('#tool-resize-canvas').click();
+      await frame.locator('#canvas-drawer').waitFor({ state: 'hidden' });
+
+      // Layers drawer open/close
+      await frame.locator('#layers-toggle-btn').click();
+      await frame.locator('#layers-container').waitFor({ state: 'visible' });
+      await frame.locator('#layers-toggle-btn').click();
+      await frame.locator('#layers-container').waitFor({ state: 'hidden' });
+
+      // Settings dialog open/close + App AI Model picker
+      await frame.locator('#settings-btn').click();
+      await appFrame.waitForFunction(
+        () => Boolean(document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]')),
+        undefined,
+        { timeout: 5000 }
       );
+      await frame.locator('.kit-model-picker').waitFor({ state: 'visible' });
+      assert.match(await frame.locator('.kit-model-picker').textContent(), /App AI Model/);
+      await appFrame.evaluate(() => {
+        document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('[data-kit-settings-action="cancel"]')?.click();
+      });
+      await appFrame.waitForFunction(
+        () => !document.querySelector('.kit-settings-host')?.shadowRoot?.querySelector('dialog[open]'),
+        undefined,
+        { timeout: 5000 }
+      );
+
+      assert.deepEqual(runtimeErrors, [], `Expected zero runtime errors, got: ${runtimeErrors.join('; ')}`);
+    } finally {
+      await browser.close();
+      await hostServer.close();
     }
-    assert.equal(
-      report.ok,
-      true,
-      `Expected smoke check ok=true (browser=${report.browser.status}: ${report.browser.details.join('; ')})`
-    );
   });
 
-  test('unbound interactive Chromium QA: white canvas, New/Transparent, Resize sidebar, Header order, Cut/Copy icons, Wrap/Scroll, Layers pill, $HOME Save, Lazy Auth, and Bind lock', async (t) => {
+  test('unbound interactive Chromium QA: white canvas, New/Transparent, Resize sidebar, Header order, Cut/Copy icons, Wrap/Scroll, Layers pill, $HOME Save, Lazy Auth, and Folder Switcher', async (t) => {
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
     const detected = await detectHeadlessBrowser();
     if (detected.kind !== 'playwright' || !detected.executablePath) {
@@ -632,8 +611,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       await frame.locator('#active-file-pill').waitFor({ state: 'visible' });
       await appFrame.waitForFunction(
         () => {
-          const bindBtn = document.querySelector('.kit-bind-btn');
-          return Boolean(bindBtn && !bindBtn.disabled);
+          const folderPill = document.querySelector('.kit-folder-pill');
+          return Boolean(folderPill && !folderPill.disabled);
         },
         { timeout: 5000 }
       );
@@ -1069,7 +1048,7 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
     }
   });
 
-  test('linked Git worktree Zone 1 layout at 380px width: anti-stutter icon + bare document name + Folder Switcher + branch icon with repo · branch tooltip', async (t) => {
+  test('linked Git worktree Zone 1 layout at 380px width: anti-stutter icon + bare document name + Folder Switcher showing repo · branch without duplicate branch button', async (t) => {
     const requireBrowser = process.env.REQUIRE_BROWSER === '1';
     const detected = await detectHeadlessBrowser();
     if (detected.kind !== 'playwright' || !detected.executablePath) {
@@ -1105,8 +1084,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
 
       await appFrame.waitForFunction(
         () => {
-          const btn = document.getElementById('worktree-branch-btn');
-          return Boolean(btn && !btn.hidden);
+          const pill = document.querySelector('.kit-folder-pill');
+          return Boolean(pill && pill.textContent?.includes('paint-studio'));
         },
         undefined,
         { timeout: 5000 }
@@ -1117,19 +1096,17 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
         const pill = document.getElementById('active-file-pill');
         const appTitle = document.querySelector('.app-title');
         const folderPill = document.querySelector('.kit-folder-pill');
-        const wtBtn = document.getElementById('worktree-branch-btn');
+        const duplicateWtBtn = document.getElementById('worktree-branch-btn');
         const settingsBtn = document.getElementById('settings-btn');
         const headerRect = header?.getBoundingClientRect();
-        const wtRect = wtBtn?.getBoundingClientRect();
         const settingsRect = settingsBtn?.getBoundingClientRect();
         const folderPillRect = folderPill ? folderPill.getBoundingClientRect() : null;
         return {
           docName: pill?.textContent?.trim() || '',
           hasAppTitle: Boolean(appTitle),
           folderPillVisible: Boolean(folderPillRect && folderPillRect.width > 0 && folderPillRect.height > 0),
-          wtVisible: Boolean(wtRect && wtRect.width > 0 && wtRect.height > 0),
-          wtTooltip: wtBtn?.getAttribute('data-kit-tooltip') || '',
-          wtHasSvg: Boolean(wtBtn?.querySelector('svg')),
+          folderPillText: folderPill?.textContent?.trim() || '',
+          hasDuplicateWtBtn: Boolean(duplicateWtBtn),
           headerOverflowX: header ? header.scrollWidth > header.clientWidth : true,
           settingsClipped: Boolean(headerRect && settingsRect && settingsRect.right > headerRect.right + 1),
         };
@@ -1138,9 +1115,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
       assert.equal(layout.docName, 'Untitled');
       assert.equal(layout.hasAppTitle, false, 'Zone 1 header must not repeat app name beneath host tab bar');
       assert.equal(layout.folderPillVisible, true, 'Zone 1 Folder Switcher pill must remain visible');
-      assert.equal(layout.wtVisible, true, '#worktree-branch-btn must be visible on linked worktrees');
-      assert.equal(layout.wtTooltip, 'paint-studio · feat/isolation');
-      assert.equal(layout.wtHasSvg, true, '#worktree-branch-btn must render monochrome branch SVG');
+      assert.match(layout.folderPillText, /paint-studio\s*·\s*feat\/isolation/);
+      assert.equal(layout.hasDuplicateWtBtn, false, 'Duplicate #worktree-branch-btn must be removed');
       assert.equal(layout.headerOverflowX, false, 'Zone 1 header must not overflow horizontally at 380px');
       assert.equal(layout.settingsClipped, false, 'Settings button must not clip past right edge at 380px');
     } finally {
@@ -1253,8 +1229,8 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
 
       await appFrame.waitForFunction(
         () => {
-          const bindBtn = document.querySelector('.kit-bind-btn');
-          return Boolean(bindBtn && !bindBtn.disabled);
+          const folderPill = document.querySelector('.kit-folder-pill');
+          return Boolean(folderPill && !folderPill.disabled);
         },
         undefined,
         { timeout: 5000 }
@@ -1637,9 +1613,9 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
 
       await appFrame.waitForFunction(
         () => {
-          const bindBtn = document.querySelector('.kit-bind-btn');
+          const folderPill = document.querySelector('.kit-folder-pill');
           const dock = document.getElementById('agent-dock');
-          return Boolean(bindBtn && !bindBtn.disabled && dock && !dock.hidden);
+          return Boolean(folderPill && !folderPill.disabled && dock && !dock.hidden);
         },
         undefined,
         { timeout: 5000 }
@@ -2029,9 +2005,9 @@ describe('Kit UI Bundle Smoke Audit (@danicat/mcp-app-kit-ui/smoke)', () => {
 
           await appFrame.waitForFunction(
             () => {
-              const bindBtn = document.querySelector('.kit-bind-btn');
+              const folderPill = document.querySelector('.kit-folder-pill');
               const dock = document.getElementById('agent-dock');
-              return Boolean(bindBtn && !bindBtn.disabled && dock && !dock.hidden);
+              return Boolean(folderPill && !folderPill.disabled && dock && !dock.hidden);
             },
             undefined,
             { timeout: 5000 }

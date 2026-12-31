@@ -29,6 +29,7 @@ import { createPaintStudioMcpServer } from '../server/index.mjs';
 import {
   detectGitWorktree,
   isBlockedSystemPath,
+  PreferencesStore,
   StagedStore,
 } from '../server/lib/storage.mjs';
 import { DocumentStore } from '../server/lib/document.mjs';
@@ -121,14 +122,6 @@ async function connectInProcessPair(serverOptions = {}, clientCapabilities = UI_
     fs.rmSync(fakeHome, { recursive: true, force: true });
     throw err;
   }
-}
-
-async function waitForBindWaiter(bindStore, token) {
-  for (let i = 0; i < 200; i++) {
-    if (bindStore.waiters.has(token)) return;
-    await new Promise((r) => setImmediate(r));
-  }
-  throw new Error(`Timed out waiting for bind waiter "${token}" to register`);
 }
 
 describe('Cross-Platform System & Credential Path Blocking + Worktree Detection', () => {
@@ -1698,6 +1691,50 @@ describe('Loopback Server HTTP 500 Hardening (TB-0084)', () => {
       assert.deepEqual(http500Logs, [], `Expected zero HTTP 500 logs, got: ${JSON.stringify(http500Logs)}`);
     } finally {
       await loopback.close().catch(() => {});
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('PreferencesStore ignores malformed recentFolders entries and deduplicates valid folders', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paint-studio-recent-folders-'));
+    const folderA = path.join(tempDir, 'project-a');
+    const folderB = path.join(tempDir, 'project-b');
+    fs.mkdirSync(folderA, { recursive: true });
+    fs.mkdirSync(folderB, { recursive: true });
+
+    try {
+      const store = new PreferencesStore(tempDir);
+      fs.writeFileSync(
+        path.join(tempDir, 'settings.json'),
+        JSON.stringify({
+          theme: 'dark',
+          recentFolders: [
+            folderA,
+            `${folderA}/`,
+            'bad\0null-byte',
+            'file://invalid-host/path',
+            42,
+            null,
+            '   ',
+            folderB,
+          ],
+        }),
+        'utf-8'
+      );
+
+      const prefs = store.read();
+      assert.deepEqual(prefs.recentFolders, [fs.realpathSync(folderA), fs.realpathSync(folderB)]);
+
+      const updated = store.update({
+        addRecentFolder: `${folderB}/`,
+      });
+      assert.deepEqual(updated.recentFolders, [fs.realpathSync(folderB), fs.realpathSync(folderA)]);
+
+      const withBadPatch = store.update({
+        recentFolders: ['bad\0path', folderA, `${folderA}/`],
+      });
+      assert.deepEqual(withBadPatch.recentFolders, [fs.realpathSync(folderA)]);
+    } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

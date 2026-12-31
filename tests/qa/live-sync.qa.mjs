@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
-import { detectHeadlessBrowser } from '@danicat/mcp-app-kit-ui/smoke';
+import { detectHeadlessBrowser } from '../helpers/browser.mjs';
 import { createPaintStudioMcpServer } from '../../server/index.mjs';
 import { installHermeticProcessEnv } from '../helpers/hermetic-env.mjs';
 

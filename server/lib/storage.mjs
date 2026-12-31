@@ -1065,6 +1065,37 @@ function validatePreferenceValue(key, value) {
   }
 }
 
+function normalizeRecentFolderEntry(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const resolved = path.resolve(expandInputPath(trimmed));
+    try {
+      return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    } catch {
+      return resolved;
+    }
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRecentFolders(entries) {
+  if (!Array.isArray(entries)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const normalized = normalizeRecentFolderEntry(entry);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= 8) break;
+    }
+  }
+  return out;
+}
+
 export class PreferencesStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -1181,15 +1212,7 @@ export class PreferencesStore {
       recentFiles: Array.isArray(parsed.recentFiles)
         ? parsed.recentFiles.filter((f) => typeof f === 'string').slice(0, 10)
         : [],
-      recentFolders: Array.isArray(parsed.recentFolders)
-        ? Array.from(
-            new Set(
-              parsed.recentFolders
-                .filter((f) => typeof f === 'string' && f.trim())
-                .map((f) => path.resolve(expandInputPath(f.trim())))
-            )
-          ).slice(0, 8)
-        : [],
+      recentFolders: normalizeRecentFolders(parsed.recentFolders),
     };
   }
 
@@ -1323,32 +1346,14 @@ export class PreferencesStore {
     }
 
     if (Array.isArray(patch.recentFolders)) {
-      const normalizeRecentFolder = (raw) => {
-        const resolved = path.resolve(expandInputPath(raw.trim()));
-        try {
-          return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
-        } catch {
-          return resolved;
-        }
-      };
-      nextFolders = Array.from(
-        new Set(
-          patch.recentFolders
-            .filter((f) => typeof f === 'string' && f.trim())
-            .map(normalizeRecentFolder)
-        )
-      ).slice(0, 8);
+      nextFolders = normalizeRecentFolders(patch.recentFolders);
     }
 
-    if ('addRecentFolder' in patch && typeof patch.addRecentFolder === 'string' && patch.addRecentFolder.trim()) {
-      const resolved = path.resolve(expandInputPath(patch.addRecentFolder.trim()));
-      let folder = resolved;
-      try {
-        if (fs.existsSync(resolved)) folder = fs.realpathSync(resolved);
-      } catch {
-        // Keep lexical path
+    if ('addRecentFolder' in patch && typeof patch.addRecentFolder === 'string') {
+      const folder = normalizeRecentFolderEntry(patch.addRecentFolder);
+      if (folder) {
+        nextFolders = [folder, ...nextFolders.filter((f) => f !== folder)].slice(0, 8);
       }
-      nextFolders = [folder, ...nextFolders.filter((f) => f !== folder)].slice(0, 8);
     }
 
     const toPersist = {
